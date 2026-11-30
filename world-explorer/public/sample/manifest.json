@@ -1,0 +1,6 @@
+{
+  "splat": "bonsai-7k-mini.splat",
+  "label": "Sample: Bonsai (Mip-NeRF 360 bonsai scene, 7k training, mini)",
+  "source": "Hugging Face dataset dylanebert/3dgs, file bonsai/bonsai-7k-mini.splat — a real INRIA/Mip-NeRF 360 capture, not generated test data",
+  "sourceUrl": "https://huggingface.co/datasets/dylanebert/3dgs/resolve/main/bonsai/bonsai-7k-mini.splat"
+}

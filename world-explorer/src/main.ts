@@ -1,0 +1,189 @@
+import * as THREE from 'three';
+import { SparkRenderer, SplatMesh } from '@sparkjsdev/spark';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { createMovement } from './movement.js';
+
+const $ = (id: string) => document.getElementById(id)!;
+const params = new URLSearchParams(location.search);
+
+type SceneCfg = { splat: string | null; splatFallbacks: string[]; mesh: string | null; collision: string | null; metadataUrl: string | null; label: string; sampleNote?: string };
+
+async function resolveScene(): Promise<SceneCfg> {
+  const scene = params.get('scene');
+  const out: SceneCfg = { splat: params.get('splat'), splatFallbacks: [], mesh: params.get('mesh'), collision: params.get('collision'), metadataUrl: null, label: '' };
+  if (scene) {
+    if (/\.(ply|ksplat|splat|spz|sog)$/i.test(scene)) { out.splat = scene; out.label = scene; }
+    else {
+      const base = scene.replace(/\/?$/, '/');
+      out.splat = out.splat || base + 'visuals/scene.ply';
+      // Spark reads .spz natively: a compressed scene.spz next to the .ply is the fallback
+      // (raw .ply is ~250 MB per million splats, .spz is ~10x smaller).
+      out.splatFallbacks = [base + 'visuals/scene.spz', base + 'visuals/scene.splat', base + 'visuals/scene.ksplat'];
+      out.mesh = out.mesh === '' ? null : (out.mesh || base + 'geometry/high_quality_mesh.glb');
+      out.collision = out.collision === '' ? null : (out.collision || base + 'geometry/collision_mesh.glb');
+      out.metadataUrl = base + 'metadata.json'; out.label = scene;
+    }
+  } else {
+    try {
+      const m = await (await fetch('sample/manifest.json')).json();
+      out.splat = 'sample/' + m.splat; out.label = m.label || m.splat; out.sampleNote = m.source;
+    } catch { out.label = 'no scene'; }
+  }
+  return out;
+}
+
+const cfg = await resolveScene();
+$('h-scene').textContent = cfg.label + (cfg.sampleNote ? ` (${cfg.sampleNote})` : '');
+
+let metadata: any = null;
+if (cfg.metadataUrl) { try { metadata = await (await fetch(cfg.metadataUrl)).json(); } catch {} }
+
+// --- three setup (glue only; rendering is three + Spark)
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setSize(innerWidth, innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+$('app').appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x87a5c4);
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 2000);
+camera.position.set(0, 1.6, 5); camera.up.set(0, 1, 0);
+scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(20, 40, 10); scene.add(sun);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// --- Spark splat rendering: SparkRenderer + SplatMesh are real three.js objects in the same scene as the GLB meshes
+const spark = new SparkRenderer({ renderer });
+scene.add(spark);
+
+const setProgress = (pct: number, msg?: string) => { $('bar').style.width = pct + '%'; if (msg) $('loadmsg').textContent = msg; };
+
+let highQualityMesh: THREE.Object3D | null = null, collisionMesh: THREE.Object3D | null = null;
+let splatMesh: SplatMesh | null = null;
+const api: any = { THREE, scene, camera, renderer, sparkRenderer: spark, splatMesh: null, get highQualityMesh() { return highQualityMesh; }, get collisionMesh() { return collisionMesh; },
+  setCollisionMesh(obj: THREE.Object3D | null) { if (collisionMesh && collisionMesh !== obj) scene.remove(collisionMesh); collisionMesh = obj; if (obj) { obj.visible = false; if (!obj.parent) scene.add(obj); } },
+  setHighQualityMesh(obj: THREE.Object3D | null) { if (highQualityMesh && highQualityMesh !== obj) scene.remove(highQualityMesh); highQualityMesh = obj; if (obj && !obj.parent) scene.add(obj); } };
+(window as any).__worldExplorer = api;
+
+const gltf = new GLTFLoader();
+async function loadGlb(url: string | null, isCollision: boolean): Promise<THREE.Object3D | null> {
+  if (!url) return null;
+  try {
+    const g = await gltf.loadAsync(url);
+    const obj = g.scene as THREE.Object3D;
+    if (isCollision) { obj.visible = false; collisionMesh = obj; }
+    else {
+      obj.traverse((o: any) => { if (o.isMesh) o.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, transparent: true, opacity: 0.35, wireframe: false }); });
+      highQualityMesh = obj;
+    }
+    scene.add(obj); return obj;
+  } catch (e: any) { console.warn('GLB not loaded (optional):', url, e.message); return null; }
+}
+
+async function loadSplat(urls: string[]): Promise<SplatMesh> {
+  let lastErr: any = null;
+  for (const url of urls) {
+    try {
+      setProgress(5, 'Loading splat: ' + url);
+      const mesh = new SplatMesh({ url, onProgress: (e: ProgressEvent) => { if (e.lengthComputable) setProgress(Math.round(100 * e.loaded / e.total), `Loading splat… ${Math.round(100 * e.loaded / e.total)}%`); } });
+      // .splat files (antimatter15 format) keep the INRIA Y-down axis; Spark converts .ply
+      // automatically but not .splat, so flip those 180 degrees around X to stand upright.
+      if (/\.splat($|\?)/i.test(url)) mesh.rotation.x = Math.PI;
+      scene.add(mesh);
+      await mesh.initialized;
+      return mesh;
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('no splat URL worked');
+}
+
+let movement: any;
+try {
+  const meshP = Promise.all([loadGlb(cfg.mesh, false), loadGlb(cfg.collision, true)]);
+  splatMesh = await loadSplat([cfg.splat!, ...cfg.splatFallbacks].filter(Boolean));
+  api.splatMesh = splatMesh;
+  await meshP;
+  const count = (splatMesh.packedSplats as any)?.getNumSplats?.() || (splatMesh.splats as any)?.getNumSplats?.() || metadata?.gaussian_count;
+  $('h-splats').textContent = count ? Number(count).toLocaleString() : 'unknown';
+
+  let spawn: any = null;
+  const seed = metadata?.seed_pos || metadata?.seed_position;
+  if (Array.isArray(seed)) spawn = { x: seed[0], y: seed[1], z: seed[2] };
+  else {
+    try {
+      const box = splatMesh.getBoundingBox(true);
+      if (box && !box.isEmpty()) { const c = box.getCenter(new THREE.Vector3()); const size = box.getSize(new THREE.Vector3()); spawn = { x: c.x, y: box.max.y + Math.max(2, size.y * 0.25), z: c.z + Math.max(3, size.z * 0.25) }; camera.lookAt(c); }
+    } catch {}
+  }
+  movement = createMovement({ scene, camera, renderer, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn, eyeHeight: 1.6 } as any);
+  if (params.get('mode') === 'walk') movement.setMode('walk');
+  $('loading').style.display = 'none';
+} catch (e: any) {
+  $('loadmsg').textContent = 'Failed to load splat: ' + e.message; $('clickToPlay').textContent = 'Check the ?scene= URL and browser console.'; console.error(e);
+  movement = createMovement({ scene, camera, renderer, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn: null, eyeHeight: 1.6 } as any);
+}
+
+renderer.domElement.addEventListener('click', () => movement?.controls.lock());
+
+function setWire(on: boolean) { highQualityMesh?.traverse((o: any) => { if (o.isMesh) o.material.wireframe = on; }); $('b-wire').classList.toggle('on', on); }
+let wire = false;
+function toggleMode() { const m = movement.getMode() === 'fly' ? 'walk' : 'fly'; movement.setMode(m); $('h-mode').textContent = m; }
+($('b-mode') as HTMLButtonElement).onclick = toggleMode;
+($('b-mesh') as HTMLButtonElement).onclick = () => { if (highQualityMesh) { highQualityMesh.visible = !highQualityMesh.visible; $('b-mesh').classList.toggle('on', highQualityMesh.visible); } };
+($('b-wire') as HTMLButtonElement).onclick = () => { wire = !wire; setWire(wire); };
+($('b-splat') as HTMLButtonElement).onclick = () => { if (splatMesh) { splatMesh.visible = !splatMesh.visible; $('b-splat').classList.toggle('on', splatMesh.visible); } };
+addEventListener('keydown', (e) => {
+  if (e.code === 'KeyF') toggleMode();
+  if (e.code === 'KeyM') ($('b-mesh') as HTMLButtonElement).click();
+  if (e.code === 'KeyN') ($('b-wire') as HTMLButtonElement).click();
+  if (e.code === 'KeyB') ($('b-splat') as HTMLButtonElement).click();
+});
+if (!highQualityMesh) { $('b-mesh').textContent = 'Mesh (none loaded)'; ($('b-wire') as HTMLButtonElement).disabled = true; }
+
+// Demo fly-through (?demo=1): camera flies a slow circle around the scene centre without
+// pointer lock — for recordings and kiosk-style display. Normal control is unaffected.
+const demoMode = params.get('demo') === '1';
+let demoCentre: THREE.Vector3 | null = null, demoRadius = 6, demoHeight = 3;
+if (demoMode && splatMesh) { try { const box = splatMesh.getBoundingBox(true); if (!box.isEmpty()) { demoCentre = box.getCenter(new THREE.Vector3()); const s = box.getSize(new THREE.Vector3()); demoRadius = Math.max(3, Math.max(s.x, s.z) * 0.45); demoHeight = demoCentre.y + Math.max(1.5, s.y * 0.3); } } catch {} }
+if (params.get('wire') === '1' && highQualityMesh) { wire = true; setWire(true); }
+
+// In-page recording (?record=1&recordSeconds=18): captures the WebGL canvas itself
+// (captureStream + MediaRecorder) during the demo fly-through and downloads the clip.
+// No operating-system screen permission needed. Canvas only — the HUD panel is DOM and
+// is not in the clip. Sets window.__recordState for automation to poll.
+if (params.get('record') === '1') {
+  const seconds = Math.min(60, Math.max(3, Number(params.get('recordSeconds') || 18)));
+  (window as any).__recordState = 'arming';
+  setTimeout(() => {
+    try {
+      const stream = (renderer.domElement as any).captureStream(60);
+      const mime = ['video/mp4', 'video/webm;codecs=vp9', 'video/webm'].find((m) => (window as any).MediaRecorder?.isTypeSupported?.(m)) || '';
+      const rec = new MediaRecorder(stream, mime ? { mimeType: mime, videoBitsPerSecond: 12_000_000 } : { videoBitsPerSecond: 12_000_000 });
+      const chunks: Blob[] = [];
+      rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+      rec.onstop = () => {
+        const type = rec.mimeType || mime || 'video/webm';
+        const blob = new Blob(chunks, { type });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'world-explorer-clip.' + (type.includes('mp4') ? 'mp4' : 'webm');
+        document.body.appendChild(a); a.click();
+        (window as any).__recordState = 'downloaded:' + blob.size;
+      };
+      rec.start(500);
+      (window as any).__recordState = 'recording:' + (rec.mimeType || mime);
+      setTimeout(() => { try { rec.stop(); } catch {} }, seconds * 1000);
+    } catch (e: any) { (window as any).__recordState = 'error:' + e.message; }
+  }, 1500);
+}
+
+const clock = new THREE.Clock(); let frames = 0, fpsT = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  if (demoMode && demoCentre) { const t = clock.elapsedTime * 0.12; camera.position.set(demoCentre.x + Math.cos(t) * demoRadius, demoHeight, demoCentre.z + Math.sin(t) * demoRadius); camera.lookAt(demoCentre); }
+  else movement?.update(dt);
+  renderer.render(scene, camera);
+  frames++; fpsT += dt;
+  if (fpsT >= 0.5) { $('h-fps').textContent = String(Math.round(frames / fpsT)); frames = 0; fpsT = 0;
+    const p = camera.position; $('h-cam').textContent = `${p.x.toFixed(1)}, ${p.y.toFixed(1)}, ${p.z.toFixed(1)}`;
+    if (movement) { $('h-mode').textContent = movement.getMode(); $('h-speed').textContent = movement.getSpeed().toFixed(1) + ' /s'; } }
+}
+animate();

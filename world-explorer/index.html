@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>splat2world — World Explorer</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#111;color:#eee;font-family:system-ui,sans-serif}
+  #app{position:fixed;inset:0} canvas{display:block}
+  #hud{position:fixed;top:12px;left:12px;background:rgba(0,0,0,.72);padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.55;max-width:340px;z-index:10}
+  #hud b{font-size:14px} #hud button{margin:2px 2px 2px 0;padding:5px 9px;border-radius:6px;border:1px solid #555;background:#222;color:#eee;cursor:pointer}
+  #hud button.on{background:#2b6cb0;border-color:#63b3ed}
+  #loading{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:rgba(0,0,0,.55);z-index:20;text-align:center;padding:20px}
+  #barwrap{width:min(480px,80vw);height:14px;background:#333;border-radius:7px;overflow:hidden}
+  #bar{height:100%;width:0%;background:#63b3ed;transition:width .15s}
+  #clickToPlay{font-size:15px;color:#bee3f8}
+  .muted{color:#a0aec0} kbd{background:#2d3748;padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="hud">
+  <b>splat2world World Explorer</b><br/>
+  <span class="muted">Scene:</span> <span id="h-scene">—</span><br/>
+  <span class="muted">Splats:</span> <span id="h-splats">—</span>
+  <span class="muted">FPS:</span> <span id="h-fps">—</span><br/>
+  <span class="muted">Camera:</span> <span id="h-cam">—</span><br/>
+  <span class="muted">Mode:</span> <span id="h-mode">fly</span>
+  <span class="muted">Speed:</span> <span id="h-speed">—</span><br/>
+  <div>
+    <button id="b-mode">Fly / Walk (F)</button>
+    <button id="b-mesh" class="on">Mesh (M)</button>
+    <button id="b-wire">Wireframe (N)</button>
+    <button id="b-splat" class="on">Splat (B)</button>
+  </div>
+  <span class="muted">Click world to lock pointer. <kbd>W A S D</kbd> move, <kbd>Space/Ctrl</kbd> up/down in fly, <kbd>Shift</kbd> fast, wheel changes speed, <kbd>Esc</kbd> unlock.</span>
+</div>
+<div id="loading">
+  <div id="loadmsg">Loading world…</div>
+  <div id="barwrap"><div id="bar"></div></div>
+  <div id="clickToPlay">Loading…</div>
+</div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>
