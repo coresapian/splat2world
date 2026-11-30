@@ -65,6 +65,18 @@ Notes against the plan's Output Specification (Section 8):
 
 ## metadata.json: top-level keys
 
+WARNING, the one meaning change in the whole contract: on the
+Phase 1 base and on every branch except Phase 6,
+`outputs.high_quality_mesh` is the path of
+`geometry/high_quality_mesh.ply`. On the Phase 6 branch, and in any
+merged run that includes Phase 6, the same key points at
+`geometry/high_quality_mesh.glb` instead. The key name does not
+change; its value's file type does. Any consumer written against
+the Phase 1 meaning (quality checks and validation are the obvious
+ones) will silently read a GLB path after such a merge unless it
+switches to `outputs.high_quality_mesh_ply` for the PLY. See the
+Phase 6 section for the full record.
+
 Every key below is written by exactly the branches named. A key owned
 by another phase branch is absent from a run whose branch does not
 include that phase, until the branches are merged. "Always" means
