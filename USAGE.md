@@ -5,7 +5,8 @@ Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training), Phase 3 
 The orchestrator takes an iPhone video, or a folder of images, and runs
 the whole pipeline in order: frame extraction (video only), COLMAP,
 Gaussian Opacity Fields training, Gaussian Opacity Fields mesh
-extraction, VCAR segmentation (only when `--segment` is passed),
+extraction, PLY to GLB conversion of that mesh, VCAR segmentation
+(only when `--segment` is passed),
 splat-transform collision generation, and a final set of quality checks
 on everything the run produced. One command, no manual steps between
 stages, except starting VCAR's SAM3 service before a segmentation run
@@ -44,7 +45,8 @@ python orchestrator.py --input capture.mov --output-dir output --gof-dir /path/t
 
 This extracts frames from the video at 2 frames per second (the default
 `--fps`), runs COLMAP on them, trains for 30,000 iterations (the default
-`--iterations`), extracts the mesh, and builds the collision mesh. Training
+`--iterations`), extracts the mesh, converts it to GLB, and builds the
+collision mesh. Training
 is the long stage. Expect it to take a while on a 4060 Ti; the orchestrator
 prints each stage as it starts so progress is visible.
 
@@ -114,9 +116,9 @@ Every option, with its default and what it means in plain English:
 | `--vram-poll-interval` | `1.0` | Seconds between video memory polls during training. Must be greater than zero. Smaller values sample more often and add a little more overhead; larger values can miss a short peak. |
 | `--segment` | off | Turn on the VCAR segmentation stage, which runs after mesh extraction and before collision generation. Off by default: without it, no VCAR tool is checked or run and `segmentation/` is created empty. |
 | `--vcar-dir` | (required with `--segment`) | The path to your clone of the VCAR repository. The orchestrator runs its `eval_utils/run_lerf_ovs.py` from there and checks its SAM3 service program exists there. |
-| `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 5. |
-| `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 5. |
-| `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 5); the orchestrator does not start it. |
+| `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 6. |
+| `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 6. |
+| `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 6); the orchestrator does not start it. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. With `--segment` and a readable configuration file, the dry-run metadata lists the per-object files a real run would produce. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |
@@ -133,6 +135,7 @@ A completed run writes this layout under the `--output-dir` folder:
 ```
 output/
 ├── geometry/
+│   ├── high_quality_mesh.glb
 │   ├── high_quality_mesh.ply
 │   ├── collision_mesh.glb
 │   ├── scene.voxel.json
@@ -145,11 +148,23 @@ output/
 └── metadata.json
 ```
 
+This matches the engineering plan's output layout: the primary faithful
+mesh is `geometry/high_quality_mesh.glb`. The `high_quality_mesh.ply`
+file beside it is the one deliberate addition to that layout, kept for
+two stated reasons: it is the mesh exactly as Gaussian Opacity Fields
+extracted it, so it is the lossless source the GLB was converted from
+and the file to go back to if a GLB ever needs regenerating; and Blender
+edits PLY natively, so the editing workflow Phase 1 already documented
+keeps working unchanged. The GLB is converted from that PLY with vertex
+and face counts preserved exactly, so the two files describe the same
+mesh in two formats, not two different meshes.
+
 What each output is for:
 
 | File | What it is | What it is for |
 | --- | --- | --- |
-| `geometry/high_quality_mesh.ply` | The mesh extracted from the trained Gaussian Opacity Fields model | The geometry source of truth. Edit it in Blender. It is the reference the collision and gameplay geometry should match. |
+| `geometry/high_quality_mesh.glb` | The mesh extracted from the trained Gaussian Opacity Fields model, converted from PLY to the GLB form of glTF 2.0 by the orchestrator's own `mesh_to_glb` stage | The primary faithful mesh in the plan's layout, and the geometry source of truth. Import it into Blender or Unreal Engine. It is the reference the collision and gameplay geometry should match. |
+| `geometry/high_quality_mesh.ply` | The same mesh exactly as Gaussian Opacity Fields extracted it, retained beside the GLB (see the note under the layout above) | The lossless conversion source, and the form to edit in Blender if you prefer its native PLY import. Same vertices and faces as the GLB. |
 | `geometry/collision_mesh.glb` | The collision mesh built by splat-transform (its `.collision.glb` output, renamed) | Unreal Engine collision. Import it as the static collision for the scene so a player can walk through the space and collide with walls and objects. |
 | `geometry/scene.voxel.json` and `geometry/scene.voxel.bin` | The voxel data the collision mesh was built from, kept as a pair | Raycast and broad-phase collision queries, and rebuilding the collision mesh at a different setting without re-running the whole pipeline. The two files belong together; keep both. |
 | `visuals/scene.ply` | The trained Gaussian splat, the point cloud file from the trained model | Photoreal visual appearance in Unreal Engine, rendered through NanoGS or StarLightGS. This is what the scene looks like; it is not used for collision or gameplay geometry. |
@@ -173,7 +188,7 @@ than asking one format to do both jobs.
   not a fallback and is not used.
 - **The SAM3 service is not started for you.** It is a long-running
   service VCAR expects to find already running; start it by hand as
-  SETUP.md section 5 describes.
+  SETUP.md section 6 describes.
 - **Not yet run for real.** No machine with the target graphics card has
   run this stage against VCAR yet, and whether a Gaussian Opacity Fields
   model loads in VCAR's runner unchanged is untested. A dry run and the
@@ -292,10 +307,11 @@ no outputs to check.
   The checks are proven by unit tests with fixture files. They have not
   yet run against a real capture on the 4060 Ti machine, because that
   machine is not set up yet.
-- **No .glb conversion of the high-quality mesh yet.** The high-quality
-  mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
-  Opacity Fields extracts it. Only the collision mesh is a `.glb` in
-  Phase 1.
+  high-quality mesh is delivered as `high_quality_mesh.glb`, the primary
+  form in the plan's layout, converted from the Gaussian Opacity Fields
+  PLY by the orchestrator itself with no extra tool to install. The PLY
+  is retained beside it, for the reasons given in the output layout
+  section above.
 - **No Blender or Unreal automation.** The outputs are files ready to
   import. Importing them, and any manual cleanup, happens in Blender and
   Unreal as normal.

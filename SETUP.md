@@ -240,6 +240,50 @@ has tested this yet. Treat the first real segmentation run as that test.
 ## Final check
 
 With the Phase 1 tools in place (and VCAR too, for a segmentation run), first run the orchestrator in dry-run mode.
+
+## 7. Mesh to GLB conversion (no install)
+
+What it does here: the plan's primary faithful mesh is a GLB file, but
+Gaussian Opacity Fields extracts a PLY file. After the export step, the
+orchestrator converts that PLY to `geometry/high_quality_mesh.glb` itself,
+in a stage named `mesh_to_glb`.
+
+Install: nothing. The converter is part of `orchestrator.py` and uses only
+the Python standard library, the same Python that is already required
+above. There is no Assimp install and no Blender install for this stage.
+Two external routes were evaluated and rejected for this project:
+
+- Assimp (`assimp export mesh.ply mesh.glb`) would add a native program
+  to install and keep current on the target machine, and its own README
+  lists its glTF 2.0 exporter as partial.
+- Blender in background mode (`blender -b --python ...`) would add a
+  multi-gigabyte install whose PLY importer and glTF exporter run a full
+  scene pipeline of their own, and headless Blender is a separate
+  runtime that can fail independently of this pipeline.
+
+The converter reads ASCII and binary PLY (the GOF mesh is binary little
+endian), preserves vertex and face counts exactly, keeps per-vertex
+normals, colours, and texture coordinates when the PLY carries them,
+computes normals from the faces when it does not, and writes a glTF 2.0
+binary container (GLB). Its check runs at the start of every real run,
+with the other tool checks: it verifies the standard library pieces it
+is built from and stops, naming anything missing, before any stage runs.
+If the exported PLY is missing when the stage runs, the stage stops and
+names it.
+
+Verify: no separate command. Run the unit tests from the repository
+root; the conversion tests build a GLB from PLY fixtures and parse the
+container back, checking the magic bytes, the JSON chunk, the declared
+lengths, and that the counts survive:
+
+```
+python -m unittest discover -s tests
+```
+
+## Final check
+
+With all four external tools in place (the GLB conversion needs no
+tool), first run the orchestrator in dry-run mode.
 It prints the full command for every stage and runs nothing, so you can
 check the paths and settings:
 
@@ -289,9 +333,9 @@ records itself as not run and changes nothing.
 | --- | --- | --- |
 | Orchestrator stops with a "tool not found" error naming `colmap`, `ffmpeg`, or `splat-transform` | That program is not installed, or it is installed but not on your path | Install it as described above, confirm its verify command works in the same terminal, then run again |
 | Orchestrator stops because `train.py` or `extract_mesh.py` is missing | The path passed as `--gof-dir` is wrong, or the GOF clone is incomplete | Check the path points at the root of the GOF clone, and re-clone or complete the clone if a file is missing |
-| A segmentation run stops because a VCAR file, the configuration file, or the data root is missing | The path passed as `--vcar-dir` is wrong, the VCAR clone is incomplete, or the `--vcar-config` / `--vcar-data-root` inputs were not prepared | Check the paths, complete the clone, and prepare the configuration and data root in VCAR's formats as section 5 describes |
+| A segmentation run stops because a VCAR file, the configuration file, or the data root is missing | The path passed as `--vcar-dir` is wrong, the VCAR clone is incomplete, or the `--vcar-config` / `--vcar-data-root` inputs were not prepared | Check the paths, complete the clone, and prepare the configuration and data root in VCAR's formats as section 6 describes |
 | A segmentation run stops with a segmentation error naming `--segment` and a missing option | `--segment` was passed without all three VCAR inputs | Add `--vcar-dir`, `--vcar-config`, and `--vcar-data-root`; all three are required for a segmentation run |
-| The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 5 |
+| The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 6 |
 | CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
