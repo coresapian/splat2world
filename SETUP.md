@@ -43,8 +43,8 @@ This should print the COLMAP help text with its list of commands, including
 What it does here: video frame extraction only. When the input is a video
 file, ffmpeg pulls still frames out of it at the rate set by `--fps`, and
 COLMAP works on those frames. When the input is a folder of images, ffmpeg
-is not used, but the orchestrator still checks for it at startup so a later
-video run does not fail halfway through setup.
+is not used, and the orchestrator does not check for it on an image-folder
+run. It is checked at the start of every video run, before any stage runs.
 
 Install: the standard ffmpeg install for your operating system, from the
 ffmpeg site or your package manager. The program must be on your path under
@@ -129,15 +129,19 @@ folder described in USAGE.md.
 
 ## Final check
 
-With all four tools in place, run the orchestrator in dry-run mode. It
-checks every tool, prints the full command for every stage, and runs
-nothing:
+With all four tools in place, first run the orchestrator in dry-run mode.
+It prints the full command for every stage and runs nothing, so you can
+check the paths and settings:
 
 ```
 python orchestrator.py --input <video-or-image-folder> --output-dir <dir> --gof-dir <path-to-GOF-clone> --dry-run
 ```
 
-If this completes with no missing-tool error, the machine is ready.
+A dry run does not check that the tools are installed. The tool check
+happens at the start of a real run: if any tool above is missing, the real
+run stops immediately and names it, before any stage runs. So the machine
+is proven ready when a real run gets past that opening check and starts
+its first stage.
 
 ## Troubleshooting
 
