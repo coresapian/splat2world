@@ -168,6 +168,8 @@ def good_metadata(**overrides) -> dict:
                  "measured": 0.95, "thresholds": {}, "detail": "ok"},
                 {"name": "high_quality_mesh_ply", "passed": True, "skipped": False,
                  "measured": {}, "thresholds": {}, "detail": "ok"},
+                {"name": "high_quality_mesh_glb", "passed": True, "skipped": False,
+                 "measured": {}, "thresholds": {}, "detail": "ok"},
                 {"name": "splat_gaussian_count", "passed": True, "skipped": False,
                  "measured": 120000, "thresholds": {}, "detail": "ok"},
                 {"name": "collision_mesh_glb", "passed": True, "skipped": False,
@@ -188,6 +190,10 @@ def good_metadata(**overrides) -> dict:
                 "segmentation_enabled": True,
                 "segmentation_expected_objects": 1,
                 "segmentation_present_objects": 1,
+                "mesh_glb_vertex_count": 50000,
+                "mesh_glb_triangle_count": 90000,
+                "mesh_glb_size_bytes": 2048,
+                "mesh_counts_match": True,
             },
         },
     }
@@ -453,10 +459,27 @@ class PassingFixtureTests(unittest.TestCase):
             report = validate_run(output_dir, work_dir=work_dir)
             self.assertEqual(check_status(report, "mesh_glb"), PASS)
 
+    def test_mesh_glb_phase4_summary_disagreement_warns(self):
+        quality = good_metadata()["quality_checks"]
+        summary = dict(quality["summary"], mesh_counts_match=False)
+        quality = dict(quality, summary=summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_glb"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
+
     def test_mesh_glb_fan_triangulated_faces_pass_parity(self):
         """Non-triangle PLY faces: GLB triangles = sum(face size - 2)."""
+        quality = good_metadata()["quality_checks"]
+        summary = dict(quality["summary"], mesh_glb_triangle_count=60000)
+        quality = dict(quality, summary=summary)
         with tempfile.TemporaryDirectory() as tmp:
-            output_dir, work_dir = build_run(Path(tmp))
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
             header = (
                 "ply\nformat ascii 1.0\n"
                 "element vertex 50000\n"

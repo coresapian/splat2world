@@ -468,6 +468,19 @@ Measured: the top level `quality_checks` object Phase 4 writes (see
 | Warn | No `quality_checks` key (a pre Phase 4 run), or `skipped` is true, or `passed` is null without skipped |
 | Fail | `passed` is false; the verdict names the failed Phase 4 checks |
 
+Second follow on (Phase 4 commit fa51db4, verified against its
+code): a sixth check, `high_quality_mesh_glb`, inserted third,
+grades Phase 6's primary mesh GLB against the same floors as the
+PLY check plus an exact GLB to PLY count cross-check. It is
+unconditional and never skipped. New summary keys:
+`mesh_glb_vertex_count`, `mesh_glb_triangle_count`,
+`mesh_glb_size_bytes`, and `mesh_counts_match` (true, false, or
+null when either file could not be read). Check 12 cross-checks
+the two counts and the match verdict against its own GLB reading;
+a disagreement warns. The gate needs no change: the new entry
+flows through the generic `passed` is False filter like the
+others.
+
 Follow on (Phase 4 commit 8d568a1, verified against its code):
 `quality_checks` gained a fifth check, `segmentation_outputs`,
 conditional on Phase 3's segmentation. Per check entries now also

@@ -781,8 +781,32 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                     f"{ply_header['face']} faces: conversion parity broken)"
                 )
                 checks.append(Check("mesh_glb", FAIL, detail))
-            elif g_vertices >= MESH_VERTICES_PASS and g_faces >= MESH_FACES_PASS:
-                checks.append(Check("mesh_glb", PASS, detail))
+                return report
+            # Cross-check against Phase 4's GLB summary (commit
+            # fa51db4): mesh_glb_vertex_count and
+            # mesh_glb_triangle_count under quality_checks.summary,
+            # plus their mesh_counts_match verdict. Two records of
+            # the same file that disagree warn, never silently pass.
+            p4_vertices = find_number(metadata, ("mesh_glb_vertex_count",))
+            p4_triangles = find_number(metadata, ("mesh_glb_triangle_count",))
+            records_disagree = (
+                (p4_vertices is not None and int(p4_vertices) != g_vertices)
+                or (p4_triangles is not None and int(p4_triangles) != g_faces)
+            )
+            quality_obj = metadata.get("quality_checks") if metadata else None
+            p4_match = None
+            if isinstance(quality_obj, dict) and isinstance(quality_obj.get("summary"), dict):
+                p4_match = quality_obj["summary"].get("mesh_counts_match")
+            if p4_match is False:
+                records_disagree = True
+                detail += " (Phase 4 mesh_counts_match is false)"
+            elif records_disagree:
+                detail += (
+                    f" (Phase 4 summary says {p4_vertices} vertices, "
+                    f"{p4_triangles} triangles: mismatch)"
+                )
+            if g_vertices >= MESH_VERTICES_PASS and g_faces >= MESH_FACES_PASS:
+                checks.append(Check("mesh_glb", WARN if records_disagree else PASS, detail))
             elif g_vertices >= MESH_VERTICES_WARN and g_faces >= MESH_FACES_WARN:
                 checks.append(Check("mesh_glb", WARN, f"{detail} (pass is {MESH_VERTICES_PASS}+ vertices, {MESH_FACES_PASS}+ faces)"))
             else:
