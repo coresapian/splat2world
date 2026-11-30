@@ -102,16 +102,19 @@ def good_metadata(**overrides) -> dict:
                 "quality_min_mesh_faces": 1000,
                 "quality_min_gaussians": 10000,
                 "quality_min_collision_mesh_bytes": 1024,
+                "quality_min_segment_gaussians": 1,
             },
             "checks": [
-                {"name": "colmap_registered_fraction", "passed": True,
+                {"name": "colmap_registered_fraction", "passed": True, "skipped": False,
                  "measured": 0.95, "thresholds": {}, "detail": "ok"},
-                {"name": "high_quality_mesh_ply", "passed": True,
+                {"name": "high_quality_mesh_ply", "passed": True, "skipped": False,
                  "measured": {}, "thresholds": {}, "detail": "ok"},
-                {"name": "splat_gaussian_count", "passed": True,
+                {"name": "splat_gaussian_count", "passed": True, "skipped": False,
                  "measured": 120000, "thresholds": {}, "detail": "ok"},
-                {"name": "collision_mesh_glb", "passed": True,
+                {"name": "collision_mesh_glb", "passed": True, "skipped": False,
                  "measured": 4096, "thresholds": {}, "detail": "ok"},
+                {"name": "segmentation_outputs", "passed": True, "skipped": False,
+                 "measured": {}, "thresholds": {}, "detail": "ok"},
             ],
             "summary": {
                 "colmap_extracted_images": 60,
@@ -123,6 +126,9 @@ def good_metadata(**overrides) -> dict:
                 "gaussian_count": 120000,
                 "splat_size_bytes": 2048,
                 "collision_mesh_size_bytes": 4096,
+                "segmentation_enabled": True,
+                "segmentation_expected_objects": 1,
+                "segmentation_present_objects": 1,
             },
         },
     }
@@ -336,6 +342,40 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertIn("splat_gaussian_count", report.checks[-1].detail)
             self.assertEqual(report.verdict, FAIL)
             self.assertEqual(report.exit_code(), 1)
+
+    def test_gate_counts_skipped_check_as_not_applicable(self):
+        """segmentation_outputs skipped (passed null) never fails the gate."""
+        quality = good_metadata()["quality_checks"]
+        checks = [
+            dict(entry, passed=None, skipped=True)
+            if entry["name"] == "segmentation_outputs" else entry
+            for entry in quality["checks"]
+        ]
+        quality = dict(quality, checks=checks)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "quality_checks_gate"), PASS)
+            gate = [c for c in report.checks if c.name == "quality_checks_gate"][0]
+            self.assertIn("1 skipped", gate.detail)
+
+    def test_segmentation_phase4_count_conflict_fails(self):
+        """Phase 4 summary present < expected fails check 9."""
+        quality = good_metadata()["quality_checks"]
+        summary = dict(
+            quality["summary"],
+            segmentation_expected_objects=2,
+            segmentation_present_objects=1,
+        )
+        quality = dict(quality, summary=summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), FAIL)
 
     def test_segmentation_enabled_but_summary_missing_fails(self):
         with tempfile.TemporaryDirectory() as tmp:

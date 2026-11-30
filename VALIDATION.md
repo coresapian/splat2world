@@ -83,15 +83,19 @@ report and by reading its `orchestrator.py` in its worktree.
 Phase 4 adds exactly ONE top level metadata key, `quality_checks`,
 with subkeys `passed` (true, false, or null when skipped),
 `skipped`, `reason`, `thresholds`, `checks`, and `summary`. The
-`checks` entries are named `colmap_registered_fraction`,
+`checks` entries were originally named `colmap_registered_fraction`,
 `high_quality_mesh_ply`, `splat_gaussian_count`, and
 `collision_mesh_glb`, each with `name`, `passed`, `measured`,
-`thresholds`, and `detail`. The `summary` keys are
+`thresholds`, and `detail`; commit 8d568a1 added a fifth,
+`segmentation_outputs`, and a per check `skipped` field (see check
+11's follow on note). The `summary` keys are
 `colmap_extracted_images`, `colmap_registered_images`,
 `colmap_registered_fraction` (a fraction between 0 and 1, not a
 percent), `mesh_vertex_count`, `mesh_face_count`, `mesh_size_bytes`,
 `gaussian_count`, `splat_size_bytes`, and
-`collision_mesh_size_bytes`. Metadata is written before a failed
+`collision_mesh_size_bytes`, plus (8d568a1)
+`segmentation_enabled`, `segmentation_expected_objects`, and
+`segmentation_present_objects`. Metadata is written before a failed
 check raises, so a failed run still carries the full record. A dry
 run records `skipped` true and `passed` null.
 
@@ -417,6 +421,20 @@ Measured: the top level `quality_checks` object Phase 4 writes (see
 | Pass | `passed` is true |
 | Warn | No `quality_checks` key (a pre Phase 4 run), or `skipped` is true, or `passed` is null without skipped |
 | Fail | `passed` is false; the verdict names the failed Phase 4 checks |
+
+Follow on (Phase 4 commit 8d568a1, verified against its code):
+`quality_checks` gained a fifth check, `segmentation_outputs`,
+conditional on Phase 3's segmentation. Per check entries now also
+carry `skipped`. When segmentation was not enabled, that check
+records `passed` null and `skipped` true, and counts toward neither
+pass nor fail; the gate here treats it exactly that way (never a
+failure, excluded from the ran count, named as skipped in the
+detail). New threshold key: `quality_min_segment_gaussians` = 1.
+New summary keys: `segmentation_enabled`,
+`segmentation_expected_objects`, `segmentation_present_objects`;
+check 9 cross-checks the two counts against the folder (fewer
+present than expected, or a count that disagrees with the folder,
+fails). The top level verdict rule is unchanged.
 
 How the two threshold sets relate, stated plainly so neither is
 misread as the other. Phase 4's thresholds are the in pipeline

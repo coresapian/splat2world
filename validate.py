@@ -491,6 +491,26 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                         candidate = output_dir / candidate
                     if not candidate.is_file():
                         missing_listed.append(str(entry))
+            # Cross-check against Phase 4's summary counts (commit
+            # 8d568a1): segmentation_expected_objects and
+            # segmentation_present_objects under quality_checks.summary.
+            expected_objects = find_number(metadata, ("segmentation_expected_objects",))
+            present_objects = find_number(metadata, ("segmentation_present_objects",))
+            count_conflict = None
+            if (
+                expected_objects is not None
+                and present_objects is not None
+                and present_objects < expected_objects
+            ):
+                count_conflict = (
+                    f"Phase 4 summary: {int(present_objects)} of "
+                    f"{int(expected_objects)} configured objects present"
+                )
+            elif present_objects is not None and int(present_objects) != len(objects):
+                count_conflict = (
+                    f"Phase 4 summary says {int(present_objects)} objects present, "
+                    f"folder holds {len(objects)}"
+                )
             if not segmentation_dir.is_dir():
                 checks.append(Check("segmentation", FAIL, "segmentation/ folder missing on a --segment run"))
             elif not objects:
@@ -499,6 +519,8 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                 checks.append(
                     Check("segmentation", FAIL, f"configured segmentation outputs missing: {', '.join(missing_listed)}")
                 )
+            elif count_conflict:
+                checks.append(Check("segmentation", FAIL, count_conflict))
             elif not summary_file.is_file():
                 checks.append(Check("segmentation", FAIL, "segmentation enabled but lerf_ovs_summary.csv missing"))
             else:
@@ -551,10 +573,25 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         )
     elif quality.get("passed") is True:
         entries = quality.get("checks")
-        count = len(entries) if isinstance(entries, list) else 0
-        checks.append(
-            Check("quality_checks_gate", PASS, f"Phase 4 quality_checks passed ({count} checks)")
-        )
+        if isinstance(entries, list):
+            # Per check "skipped" (Phase 4 commit 8d568a1): an entry
+            # with passed null and skipped true, today only
+            # segmentation_outputs when segmentation was not enabled,
+            # is not applicable. It counts toward neither pass nor
+            # fail and is never named as a failure.
+            ran = [
+                entry
+                for entry in entries
+                if not (isinstance(entry, dict) and entry.get("skipped") is True)
+            ]
+            skipped_count = len(entries) - len(ran)
+            detail = f"Phase 4 quality_checks passed ({len(ran)} checks"
+            if skipped_count:
+                detail += f", {skipped_count} skipped as not applicable"
+            detail += ")"
+        else:
+            detail = "Phase 4 quality_checks passed"
+        checks.append(Check("quality_checks_gate", PASS, detail))
     elif quality.get("passed") is False:
         failed_names = []
         entries = quality.get("checks")
