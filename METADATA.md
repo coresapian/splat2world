@@ -23,10 +23,11 @@ Sources, per section:
   reader whose expectations this contract must satisfy.
 - Phase 6: read from `orchestrator.py` at `phase6-glb` 527db39,
   which landed while this audit was in progress.
-- Phase 7: read from `orchestrator.py` in the
-  `splat2world-phase7` worktree (branch `phase7-cleanup`) while that
-  work was still uncommitted; the shapes below are as read from that
-  code and must be re-verified against the final Phase 7 commit.
+- Phase 7: read from `orchestrator.py` at `phase7-cleanup` 086bfb3,
+  verified against that commit after it shipped (the section was
+  first drafted from the same code while it was still uncommitted;
+  the shipped shapes matched, and the exact reason strings and
+  command line flags below were confirmed at the commit).
 - Phase 2b: design only, no pipeline code, no metadata keys.
 
 ## Output directory layout
@@ -276,7 +277,7 @@ A run counts as Phase 6 indicated, for grading, when either the
 present. The layout gains `geometry/high_quality_mesh.glb`, which
 becomes the primary faithful mesh; the PLY is retained beside it.
 
-### Phase 7 key (branch phase7-cleanup, as read from its worktree code)
+### Phase 7 key (branch phase7-cleanup, as built at 086bfb3)
 
 `mesh_cleanup`: object, always written on that branch. Cleanup runs
 in place on the exported `geometry/high_quality_mesh.ply`, after the
@@ -291,16 +292,25 @@ outlier_faces_removed, small_component_vertices_removed,
 small_component_faces_removed, components_before, components_after,
 components_dropped_outlier, components_dropped_small, thresholds:
 {outlier_sigma, min_component_vertices, min_component_fraction}}`.
-All counts are integers. Defaults: outlier sigma 5.0, minimum
-component vertices 10, minimum component fraction 0.01, from the
-configuration settings `cleanup_outlier_sigma`,
-`cleanup_min_component_vertices`, `cleanup_min_component_fraction`,
-gated by `cleanup_enabled`.
+All counts are integers; the removed and dropped counts are never
+null. Defaults: outlier sigma 5.0, minimum component vertices 10,
+minimum component fraction 0.01, from the configuration settings
+`cleanup_outlier_sigma`, `cleanup_min_component_vertices`,
+`cleanup_min_component_fraction`, set by the command line flags
+`--cleanup-outlier-sigma`, `--cleanup-min-component-vertices`, and
+`--cleanup-min-component-fraction`, and gated by `cleanup_enabled`
+(command line `--no-cleanup`).
 
-Skipped form (dry run, or cleanup disabled on a real run): the same
-keys with `skipped: true`, a `reason` string, `vertices_before`,
+Skipped forms, with their exact `reason` strings: on a dry run,
+`reason` is `"dry_run: cleanup not run"` and `enabled` still
+reflects the configuration (false only when `--no-cleanup` was also
+passed); with cleanup disabled, `reason` is `"cleanup disabled"`
+and `enabled` is false; and when `_base_metadata` is called with no
+cleanup result at all, the defensive default has `reason`
+`"cleanup not run"`. In every skipped form, `vertices_before`,
 `faces_before`, `vertices_after`, `faces_after`, `components_before`,
-and `components_after` null, and the removed and dropped counts 0.
+and `components_after` are null and the removed and dropped counts
+are 0. `reason` is null only when a real cleanup ran.
 `stage_durations_seconds.mesh_cleanup` is also always written on
 that branch (0.0 on dry runs).
 
