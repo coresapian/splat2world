@@ -162,6 +162,7 @@ than asking one format to do both jobs.
   unit tests are the current proof.
 
 ## What is NOT in Phase 1
+
 - **No VRAM monitoring and no hierarchical chunking yet.** The orchestrator
   does not watch video memory and does not split a large scene into chunks
   for training. If a scene runs out of memory on the 16 GB card, raise
