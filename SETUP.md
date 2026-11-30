@@ -1,10 +1,15 @@
-# splat2world Phase 1: Setup
+# splat2world Setup (Phase 1 pipeline, Phase 4 quality checks)
 
-How to prepare a machine to run the Phase 1 orchestrator. The orchestrator is a
+How to prepare a machine to run the orchestrator. The orchestrator is a
 single Python file, standard library only. Everything else in this pipeline is
 an external tool, and the orchestrator checks for each one before it starts.
 If a tool is missing, the run stops with an error naming the tool. It never
 substitutes a different tool.
+
+Phase 4 adds no new tool and nothing to install. The quality checks run
+inside `orchestrator.py` itself, using only the Python standard library,
+and read the output files the pipeline already produces (the COLMAP sparse
+model, the two PLY files, and the collision GLB) plus `metadata.json`.
 
 ## Prerequisites
 
@@ -143,6 +148,15 @@ run stops immediately and names it, before any stage runs. So the machine
 is proven ready when a real run gets past that opening check and starts
 its first stage.
 
+A dry run also does not run the Phase 4 quality checks: its
+`metadata.json` records them under `quality_checks` as skipped, with the
+reason, because a dry run produces no outputs to check. A real run runs
+the checks at the end, writes their full results into `metadata.json`
+under `quality_checks`, and fails with an error naming every failed check
+if any check fails. No extra setup, tool, or threshold file is needed for
+this; the thresholds are named settings in `orchestrator.py` and can be
+changed with the `--quality-...` command line options listed in USAGE.md.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |
@@ -152,3 +166,4 @@ its first stage.
 | CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |
+| Run fails at the end with a "quality checks failed" error | One or more Phase 4 checks failed on the real outputs; `metadata.json` was still written, with the failed checks recorded under `quality_checks` | Open `metadata.json`, find the entries in `quality_checks.checks` with `passed: false`, and read their `detail`, `measured`, and `thresholds`. A low registered fraction points at capture overlap; a low vertex, face, or Gaussian count points at training or mesh extraction; a bad collision GLB points at the splat-transform stage. Fix that stage and run again; do not lower a threshold just to make a bad run pass |

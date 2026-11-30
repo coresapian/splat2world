@@ -1,10 +1,12 @@
-# splat2world Phase 1: Usage
+# splat2world Usage (Phase 1 pipeline, Phase 4 quality checks)
 
-The Phase 1 orchestrator takes an iPhone video, or a folder of images, and
+The orchestrator takes an iPhone video, or a folder of images, and
 runs the whole pipeline in order: frame extraction (video only), COLMAP,
 Gaussian Opacity Fields training, Gaussian Opacity Fields mesh extraction,
-and splat-transform collision generation. One command, no manual steps
-between stages. If any stage fails, or any tool is missing, the run stops
+splat-transform collision generation, and (Phase 4) quality checks on the
+real outputs. One command, no manual steps
+between stages. If any stage fails, or any tool is missing, or any quality
+check fails, the run stops
 and says so. It never substitutes another tool.
 
 ## Quick start
@@ -66,7 +68,12 @@ Every option, with its default and what it means in plain English:
 | `--collision-mesh` | `smooth` | The style of collision mesh. `smooth` builds a smoothed marching-cubes mesh. `faces` builds a watertight mesh whose faces match the voxel grid exactly. |
 | `--matcher` | `sequential` | How COLMAP pairs images. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. |
 | `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model) and the Gaussian Opacity Fields model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
-| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. |
+| `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
+| `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |
+| `--quality-min-mesh-faces` | `1000` | Phase 4: the smallest face count the high-quality mesh may have, for the same reason as the vertex floor. |
+| `--quality-min-gaussians` | `10000` | Phase 4: the smallest Gaussian count the trained splat may have. A full training run produces hundreds of thousands; under 10000 means training was truncated or the scene collapsed. |
+| `--quality-min-collision-mesh-bytes` | `1024` | Phase 4: the smallest size, in bytes, the collision mesh GLB may have. A GLB holding real geometry is at least several kilobytes; under 1024 bytes it holds no real geometry. |
+| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. Quality checks are recorded as skipped in a dry run, because no outputs were produced. |
 
 ## Output layout
 
@@ -95,21 +102,69 @@ What each output is for:
 | `geometry/scene.voxel.json` and `geometry/scene.voxel.bin` | The voxel data the collision mesh was built from, kept as a pair | Raycast and broad-phase collision queries, and rebuilding the collision mesh at a different setting without re-running the whole pipeline. The two files belong together; keep both. |
 | `visuals/scene.ply` | The trained Gaussian splat, the point cloud file from the trained model | Photoreal visual appearance in Unreal Engine, rendered through NanoGS or StarLightGS. This is what the scene looks like; it is not used for collision or gameplay geometry. |
 | `segmentation/` | An empty folder in Phase 1 | Reserved for per-object splat files in Phase 3, when segmentation is added. |
-| `metadata.json` | A record of the run | What was run, with which settings, and what it produced: input, parameters, stage timings, Gaussian count, and mesh triangle count where the tools report them. Check this first when comparing two runs. |
+| `metadata.json` | A record of the run | What was run, with which settings, and what it produced: input, parameters, stage timings, and (Phase 4) the full quality check results under the `quality_checks` key. Check this first when comparing two runs, and first when a run fails. |
 
 The split that matters: the mesh is the truth for geometry and collision,
 the splat is the truth for appearance. The hybrid output keeps both, rather
 than asking one format to do both jobs.
 
-## What is NOT in Phase 1
+## Quality checks (Phase 4)
 
-- **No VCAR segmentation yet.** Nothing is split into per-object splats.
+After the collision mesh is exported, the orchestrator checks the files it
+actually produced, prints one PASS or FAIL line per check, and records
+everything in `metadata.json` under the single top-level key
+`quality_checks`. That key is the only top-level key Phase 4 adds; the
+Phase 2 video memory work uses its own separate key.
+
+The four checks are:
+
+| Check | What is measured | Pass rule (default) |
+| --- | --- | --- |
+| `colmap_registered_fraction` | Images registered in the COLMAP sparse model (`sparse/0/images.bin`, or `images.txt` in a text model) divided by images in the scene images folder | Fraction at least `0.5` |
+| `high_quality_mesh_ply` | `geometry/high_quality_mesh.ply` exists, is non-empty, parses as a PLY file, and its header vertex and face counts | At least `1000` vertices and at least `1000` faces |
+| `splat_gaussian_count` | `visuals/scene.ply` exists, parses as a PLY file, and its header vertex count (each vertex is one Gaussian) | At least `10000` Gaussians |
+| `collision_mesh_glb` | `geometry/collision_mesh.glb` exists, its size in bytes, and its binary glTF header (magic bytes, version 2, declared length matching the file size) | At least `1024` bytes and a valid header |
+
+Every threshold is a named setting (see the options table above), with its
+reasoning written in `orchestrator.py` next to the setting. No threshold is
+a bare number inside a check.
+
+Inside `quality_checks` you get: `passed` (true, false, or null when
+skipped), `skipped` and `reason`, `thresholds` (every threshold in force),
+`checks` (one entry per check with `name`, `passed`, `measured`,
+`thresholds`, and a plain `detail` sentence), and `summary` (the headline
+counts: registered and extracted images and their fraction, mesh vertex
+and face counts, Gaussian count, and file sizes). A run's quality is
+readable from this alone, without opening any 3D file.
+
+If any check fails, the run fails. The orchestrator writes `metadata.json`
+with the failed checks first, then exits with an error naming every failed
+check and its detail. The output files are left in place for inspection;
+a failed run is never reported as a success.
+
+In a dry run no check is run: `quality_checks` is recorded with
+`skipped: true`, `passed: null`, and the reason, because a dry run produces
+no outputs to check.
+
+## What is NOT in this build
+
+- **No VCAR segmentation in the Phase 1 code this branch is built on.**
+  Nothing is split into per-object splats.
   The `segmentation/` output folder is reserved for this and stays empty.
-  Segmentation is Phase 3.
-- **No VRAM monitoring and no hierarchical chunking yet.** The orchestrator
+  Segmentation is Phase 3, on its own branch.
+- **No VRAM monitoring and no hierarchical chunking in this branch.** The orchestrator
   does not watch video memory and does not split a large scene into chunks
   for training. If a scene runs out of memory on the 16 GB card, raise
-  `--resolution` and run again. Automatic chunked training is Phase 2.
+  `--resolution` and run again. Automatic chunked training is Phase 2, on
+  its own branch; its metadata lives under a separate key.
+- **No visual or geometric quality judgement beyond the four checks.**
+  The Phase 4 checks count and parse; they do not look at the scene, do
+  not compare the mesh against the real space, and do not prove the
+  collision mesh is walkable. That validation is Phase 5.
+- **No real pipeline run has been done with the Phase 4 checks yet.**
+  The checks are proven by unit tests with fixture files. They have not
+  yet run against a real capture on the 4060 Ti machine, because that
+  machine is not set up yet.
 - **No .glb conversion of the high-quality mesh yet.** The high-quality
   mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
   Opacity Fields extracts it. Only the collision mesh is a `.glb` in

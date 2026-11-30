@@ -1,13 +1,16 @@
-"""Unit tests for the splat2world Phase 1 orchestrator.
+"""Unit tests for the splat2world orchestrator.
 
 Standard library ``unittest`` only. These tests pin the command-building
-interface and the dry-run behaviour of ``orchestrator``; they never run
-COLMAP, GOF, ffmpeg, or splat-transform for real.
+interface and the dry-run behaviour of ``orchestrator``, and (Phase 4)
+the quality checks against small fixture files built inside the tests;
+they never run COLMAP, GOF, ffmpeg, or splat-transform for real. The
+fixture files are test fixtures only, not pipeline test data.
 
 Run from the repo root with:  python -m unittest discover -s tests
 """
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -27,10 +30,19 @@ from orchestrator import (  # noqa: E402
     build_colmap_commands,
     build_frame_extract_command,
     build_gof_commands,
+    collision_out_path,
+    count_colmap_registered_images,
+    ensure_quality_passed,
     gof_mesh_path,
+    images_dir,
+    mesh_out_path,
     model_dir,
+    parse_ply_header,
     run_pipeline,
+    run_quality_checks,
     scene_dir,
+    sparse_model_dir,
+    splat_out_path,
     splat_path,
 )
 
@@ -257,6 +269,346 @@ class RunPipelineTests(unittest.TestCase):
             cfg.gof_dir.mkdir(parents=True)  # empty: no train.py inside
             with self.assertRaises(FileNotFoundError):
                 run_pipeline(cfg, dry_run=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: quality checks
+# ---------------------------------------------------------------------------
+
+
+def write_ply_fixture(path: Path, vertex_count: int, face_count: int = 0,
+                      ply_format: str = "ascii") -> None:
+    """Write a small PLY fixture: a real header, a token body.
+
+    The quality checks read headers and counts only, so the body is a
+    placeholder line. This is a unit test fixture, not pipeline data.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "ply",
+        f"format {ply_format} 1.0",
+        f"element vertex {vertex_count}",
+        "property float x",
+        "property float y",
+        "property float z",
+    ]
+    if face_count:
+        lines += [
+            f"element face {face_count}",
+            "property list uchar int vertex_indices",
+        ]
+    lines.append("end_header")
+    path.write_bytes(("\n".join(lines) + "\n").encode("ascii") + b"fixture body\n")
+
+
+def write_glb_fixture(path: Path, total_bytes: int = 2048,
+                      magic: bytes = b"glTF", version: int = 2,
+                      declared_length: int | None = None) -> None:
+    """Write a GLB fixture: a valid 12 byte header plus zero padding."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    declared = total_bytes if declared_length is None else declared_length
+    header = struct.pack("<4sII", magic, version, declared)
+    path.write_bytes(header + b"\x00" * max(0, total_bytes - len(header)))
+
+
+def make_good_outputs(cfg: Config, extracted: int = 10, registered: int = 9,
+                      mesh_vertices: int = 5000, mesh_faces: int = 4000,
+                      gaussians: int = 20000, glb_bytes: int = 2048) -> None:
+    """Create a complete, passing set of fake pipeline outputs for cfg."""
+    folder = images_dir(cfg)
+    folder.mkdir(parents=True, exist_ok=True)
+    for index in range(extracted):
+        (folder / f"frame_{index:06d}.jpg").write_bytes(b"placeholder")
+    model = sparse_model_dir(cfg)
+    model.mkdir(parents=True, exist_ok=True)
+    (model / "images.bin").write_bytes(struct.pack("<Q", registered))
+    write_ply_fixture(mesh_out_path(cfg), mesh_vertices, mesh_faces,
+                      ply_format="binary_little_endian")
+    write_ply_fixture(splat_out_path(cfg), gaussians,
+                      ply_format="binary_little_endian")
+    write_glb_fixture(collision_out_path(cfg), glb_bytes)
+
+
+def check_by_name(quality: dict, name: str) -> dict:
+    for entry in quality["checks"]:
+        if entry["name"] == name:
+            return entry
+    raise AssertionError(f"no quality check named {name!r}")
+
+
+class QualityConfigTests(unittest.TestCase):
+    def test_quality_threshold_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertEqual(cfg.quality_min_registered_fraction, 0.5)
+            self.assertEqual(cfg.quality_min_mesh_vertices, 1000)
+            self.assertEqual(cfg.quality_min_mesh_faces, 1000)
+            self.assertEqual(cfg.quality_min_gaussians, 10000)
+            self.assertEqual(cfg.quality_min_collision_mesh_bytes, 1024)
+
+    def test_quality_threshold_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                make_cfg(root, quality_min_registered_fraction=0.0)
+            with self.assertRaises(ValueError):
+                make_cfg(root, quality_min_registered_fraction=1.5)
+            with self.assertRaises(ValueError):
+                make_cfg(root, quality_min_gaussians=0)
+            with self.assertRaises(ValueError):
+                make_cfg(root, quality_min_mesh_vertices=-1)
+
+
+class ParsePlyHeaderTests(unittest.TestCase):
+    def test_parse_ascii_ply_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh.ply"
+            write_ply_fixture(path, 123, 45)
+            header = parse_ply_header(path)
+            self.assertEqual(header["format"], "ascii")
+            self.assertEqual(header["vertex_count"], 123)
+            self.assertEqual(header["face_count"], 45)
+
+    def test_parse_binary_ply_header_without_faces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scene.ply"
+            write_ply_fixture(path, 999, ply_format="binary_little_endian")
+            header = parse_ply_header(path)
+            self.assertEqual(header["vertex_count"], 999)
+            self.assertEqual(header["face_count"], 0)
+
+    def test_parse_ply_header_rejects_non_ply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.ply"
+            path.write_bytes(b"not a ply file\n")
+            with self.assertRaises(ValueError):
+                parse_ply_header(path)
+
+    def test_parse_ply_header_rejects_missing_end_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.ply"
+            path.write_bytes(b"ply\nformat ascii 1.0\nelement vertex 3\n")
+            with self.assertRaises(ValueError):
+                parse_ply_header(path)
+
+    def test_parse_ply_header_rejects_missing_vertex_element(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.ply"
+            path.write_bytes(b"ply\nformat ascii 1.0\nelement face 3\nend_header\n")
+            with self.assertRaises(ValueError):
+                parse_ply_header(path)
+
+
+class ColmapRegisteredCountTests(unittest.TestCase):
+    def test_count_from_images_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "images.bin").write_bytes(struct.pack("<Q", 42) + b"rest")
+            self.assertEqual(count_colmap_registered_images(model), 42)
+
+    def test_count_from_images_txt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "images.txt").write_text(
+                "# Image list with two lines of data per image:\n"
+                "#   IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME\n"
+                "# Number of images: 7, mean observations per image: 12.0\n"
+            )
+            self.assertEqual(count_colmap_registered_images(model), 7)
+
+    def test_count_missing_model_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                count_colmap_registered_images(Path(tmp))
+
+
+class QualityCheckTests(unittest.TestCase):
+    def test_all_checks_pass_on_good_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            self.assertIs(quality["passed"], True)
+            self.assertIs(quality["skipped"], False)
+            self.assertEqual(
+                [entry["name"] for entry in quality["checks"]],
+                [
+                    "colmap_registered_fraction",
+                    "high_quality_mesh_ply",
+                    "splat_gaussian_count",
+                    "collision_mesh_glb",
+                ],
+            )
+            for entry in quality["checks"]:
+                self.assertIs(entry["passed"], True, entry)
+                self.assertIn("measured", entry)
+                self.assertIn("thresholds", entry)
+            self.assertEqual(quality["summary"]["gaussian_count"], 20000)
+            self.assertEqual(quality["summary"]["mesh_vertex_count"], 5000)
+            self.assertEqual(quality["summary"]["mesh_face_count"], 4000)
+            self.assertEqual(quality["summary"]["colmap_registered_images"], 9)
+            self.assertEqual(quality["summary"]["colmap_extracted_images"], 10)
+            self.assertEqual(quality["thresholds"]["quality_min_gaussians"], 10000)
+            ensure_quality_passed(quality)  # must not raise
+
+    def test_registered_fraction_too_low_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, registered=2)  # 2 of 10 = 0.2, under 0.5
+            quality = run_quality_checks(cfg)
+            self.assertIs(quality["passed"], False)
+            entry = check_by_name(quality, "colmap_registered_fraction")
+            self.assertIs(entry["passed"], False)
+            self.assertEqual(entry["measured"]["registered_images"], 2)
+            self.assertAlmostEqual(entry["measured"]["registered_fraction"], 0.2)
+
+    def test_registered_count_missing_model_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            (sparse_model_dir(cfg) / "images.bin").unlink()
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "colmap_registered_fraction")
+            self.assertIs(entry["passed"], False)
+            self.assertIsNone(entry["measured"]["registered_images"])
+
+    def test_mesh_missing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            mesh_out_path(cfg).unlink()
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "high_quality_mesh_ply")["passed"], False)
+
+    def test_mesh_empty_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            mesh_out_path(cfg).write_bytes(b"")
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "high_quality_mesh_ply")["passed"], False)
+
+    def test_mesh_malformed_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            mesh_out_path(cfg).write_bytes(b"this is not a ply file at all\n")
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], False)
+            self.assertIsNotNone(entry["measured"]["error"])
+
+    def test_mesh_too_few_vertices_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, mesh_vertices=10)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], False)
+            self.assertEqual(entry["measured"]["vertex_count"], 10)
+
+    def test_mesh_too_few_faces_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, mesh_faces=5)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], False)
+            self.assertEqual(entry["measured"]["face_count"], 5)
+
+    def test_splat_missing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            splat_out_path(cfg).unlink()
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "splat_gaussian_count")["passed"], False)
+
+    def test_splat_too_few_gaussians_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, gaussians=100)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "splat_gaussian_count")
+            self.assertIs(entry["passed"], False)
+            self.assertEqual(entry["measured"]["gaussian_count"], 100)
+
+    def test_splat_malformed_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            splat_out_path(cfg).write_bytes(b"garbage\n")
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "splat_gaussian_count")["passed"], False)
+
+    def test_collision_missing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            collision_out_path(cfg).unlink()
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "collision_mesh_glb")["passed"], False)
+
+    def test_collision_empty_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            collision_out_path(cfg).write_bytes(b"")
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "collision_mesh_glb")["passed"], False)
+
+    def test_collision_too_small_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, glb_bytes=512)  # valid GLB, under 1024 floor
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "collision_mesh_glb")
+            self.assertIs(entry["passed"], False)
+            self.assertEqual(entry["measured"]["size_bytes"], 512)
+
+    def test_collision_bad_magic_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            write_glb_fixture(collision_out_path(cfg), 2048, magic=b"XXXX")
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "collision_mesh_glb")["passed"], False)
+
+    def test_collision_declared_length_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            write_glb_fixture(collision_out_path(cfg), 2048, declared_length=9999)
+            quality = run_quality_checks(cfg)
+            self.assertIs(check_by_name(quality, "collision_mesh_glb")["passed"], False)
+
+    def test_ensure_quality_passed_raises_naming_failed_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, registered=1, gaussians=3)
+            quality = run_quality_checks(cfg)
+            with self.assertRaises(RuntimeError) as caught:
+                ensure_quality_passed(quality)
+            message = str(caught.exception)
+            self.assertIn("colmap_registered_fraction", message)
+            self.assertIn("splat_gaussian_count", message)
+
+    def test_dry_run_metadata_records_quality_checks_as_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            cfg.gof_dir.mkdir(parents=True)
+            result = run_pipeline(cfg, dry_run=True)
+            quality = result["quality_checks"]
+            self.assertIs(quality["skipped"], True)
+            self.assertIsNone(quality["passed"])
+            self.assertEqual(quality["checks"], [])
+            self.assertIn("quality_min_gaussians", quality["thresholds"])
+            on_disk = json.loads((cfg.output_dir / "metadata.json").read_text())
+            self.assertEqual(on_disk["quality_checks"], quality)
 
 
 if __name__ == "__main__":
