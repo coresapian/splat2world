@@ -236,6 +236,16 @@ Not yet proven: whether a model trained by Gaussian Opacity Fields loads
 in VCAR's runner unchanged. Both are built on the same Gaussian
 Splatting data format, but no run on the target graphics card machine
 has tested this yet. Treat the first real segmentation run as that test.
+## Mesh cleanup (Phase 7)
+
+Nothing to install. The automated mesh cleanup stage (outlier
+removal and small component filtering, duty 6 of the plan's
+Automation Layer) is part of `orchestrator.py` itself and uses only
+the Python standard library, like the rest of the orchestrator. It
+reads and rewrites the extracted PLY mesh with its own PLY reader
+and writer, so there is no extra tool, package, or verify command
+for it. Its settings are the three `--cleanup-...` options and
+`--no-cleanup`, described in USAGE.md.
 
 ## Final check
 
@@ -339,5 +349,6 @@ records itself as not run and changes nothing.
 | CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
+| The delivered mesh is missing pieces that were in the raw extraction, or stray fragments are still present | The mesh cleanup thresholds do not fit the scene | Check the `mesh_cleanup` key in `metadata.json` first: it records exactly what each rule removed and the thresholds used. Raise `--cleanup-outlier-sigma` or lower the component floors to keep more, tighten them to remove more, or use `--no-cleanup` to deliver the mesh exactly as extracted |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |
 | Run fails at the end with a "quality checks failed" error | One or more Phase 4 checks failed on the real outputs; `metadata.json` was still written, with the failed checks recorded under `quality_checks` | Open `metadata.json`, find the entries in `quality_checks.checks` with `passed: false`, and read their `detail`, `measured`, and `thresholds`. A low registered fraction points at capture overlap; a low vertex, face, or Gaussian count points at training or mesh extraction; a bad collision GLB points at the splat-transform stage. Fix that stage and run again; do not lower a threshold just to make a bad run pass |

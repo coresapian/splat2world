@@ -59,6 +59,11 @@ from orchestrator import (  # noqa: E402
     splat_out_path,
     convert_ply_to_glb,
     output_paths,
+    PlyMesh,
+    clean_mesh,
+    clean_mesh_file,
+    read_ply_mesh,
+    write_ply_mesh,
 )
 import struct
 
@@ -97,6 +102,10 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.matcher, "sequential")
             self.assertEqual(cfg.nvidia_smi_bin, "nvidia-smi")
             self.assertEqual(cfg.vram_poll_interval_seconds, 1.0)
+            self.assertEqual(cfg.cleanup_enabled, True)
+            self.assertEqual(cfg.cleanup_outlier_sigma, 5.0)
+            self.assertEqual(cfg.cleanup_min_component_vertices, 10)
+            self.assertEqual(cfg.cleanup_min_component_fraction, 0.01)
 
     def test_config_rejects_non_positive_vram_poll_interval(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1458,6 +1467,181 @@ class MeshToGlbTests(unittest.TestCase):
             source.write_bytes(b"this is not a ply file\n")
             with self.assertRaises(ValueError):
                 convert_ply_to_glb(source, root / "out.glb")
+
+
+# ---------------------------------------------------------------------------
+# Phase 7 tests (added by the union merge with the phase7-cleanup branch)
+# ---------------------------------------------------------------------------
+
+
+def grid_mesh(origin=(0.0, 0.0, 0.0), size=5, spacing=1.0):
+    """A triangulated square grid fixture, built by this test code.
+
+    Returns (positions, faces) with size*size vertices. This is a
+    synthetic unit-test fixture, not a real capture.
+    """
+    ox, oy, oz = origin
+    positions = []
+    for row in range(size):
+        for col in range(size):
+            positions.append((ox + col * spacing, oy + row * spacing, oz))
+    faces = []
+    for row in range(size - 1):
+        for col in range(size - 1):
+            a = row * size + col
+            b, c, d = a + 1, a + size, a + size + 1
+            faces.append((a, b, d))
+            faces.append((a, d, c))
+    return positions, faces
+
+
+def write_ascii_ply(path, positions, faces):
+    """Write a minimal ascii PLY fixture mesh."""
+    lines = [
+        "ply",
+        "format ascii 1.0",
+        f"element vertex {len(positions)}",
+        "property float x",
+        "property float y",
+        "property float z",
+        f"element face {len(faces)}",
+        "property list uchar int vertex_indices",
+        "end_header",
+    ]
+    for x, y, z in positions:
+        lines.append(f"{x} {y} {z}")
+    for face in faces:
+        lines.append("3 " + " ".join(str(v) for v in face))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def combine(*meshes):
+    positions, faces = [], []
+    for pos, fac in meshes:
+        offset = len(positions)
+        positions.extend(pos)
+        faces.extend(tuple(v + offset for v in face) for face in fac)
+    return positions, faces
+
+
+class MeshCleanupTests(unittest.TestCase):
+    def test_outliers_removed_main_body_untouched(self):
+        # Main body: 5x5 grid at the origin (25 vertices, 32 faces).
+        # Outlier: a 4x4 grid (16 vertices, so NOT a small component:
+        # the floor is max(10, 1% of 25) = 10) placed 100 units away.
+        # Only the outlier rule can drop it.
+        main = grid_mesh(size=5)
+        far = grid_mesh(origin=(100.0, 100.0, 100.0), size=4)
+        positions, faces = combine(main, far)
+        keep_v, keep_f, stats = clean_mesh(positions, faces)
+        self.assertEqual(stats["vertices_before"], 41)
+        self.assertEqual(stats["faces_before"], 50)
+        self.assertEqual(stats["outlier_vertices_removed"], 16)
+        self.assertEqual(stats["outlier_faces_removed"], 18)
+        self.assertEqual(stats["components_dropped_outlier"], 1)
+        self.assertEqual(stats["components_dropped_small"], 0)
+        self.assertEqual(stats["vertices_after"], 25)
+        self.assertEqual(stats["faces_after"], 32)
+        # The main body is untouched: exactly its vertices and faces.
+        self.assertEqual(keep_v, list(range(25)))
+        self.assertEqual(keep_f, list(range(32)))
+        self.assertEqual([positions[v] for v in keep_v], list(main[0]))
+
+    def test_small_components_dropped_largest_kept(self):
+        # Main body: 5x5 grid. Small component: one triangle (3
+        # vertices, below the 10 vertex floor) placed close to the
+        # main body, so the outlier rule must NOT drop it; only the
+        # small component rule can.
+        main = grid_mesh(size=5)
+        small_positions = [(0.5, 0.5, 0.1), (1.5, 0.5, 0.1), (0.5, 1.5, 0.1)]
+        small_faces = [(0, 1, 2)]
+        positions, faces = combine(main, (small_positions, small_faces))
+        keep_v, keep_f, stats = clean_mesh(positions, faces)
+        self.assertEqual(stats["outlier_vertices_removed"], 0)
+        self.assertEqual(stats["small_component_vertices_removed"], 3)
+        self.assertEqual(stats["small_component_faces_removed"], 1)
+        self.assertEqual(stats["components_dropped_small"], 1)
+        self.assertEqual(stats["vertices_after"], 25)
+        self.assertEqual(stats["faces_after"], 32)
+        self.assertEqual(keep_v, list(range(25)))
+
+    def test_clean_mesh_passes_through_unchanged(self):
+        positions, faces = grid_mesh(size=5)
+        keep_v, keep_f, stats = clean_mesh(positions, faces)
+        self.assertEqual(keep_v, list(range(25)))
+        self.assertEqual(keep_f, list(range(32)))
+        self.assertEqual(stats["vertices_after"], stats["vertices_before"])
+        self.assertEqual(stats["faces_after"], stats["faces_before"])
+        self.assertEqual(stats["outlier_vertices_removed"], 0)
+        self.assertEqual(stats["small_component_vertices_removed"], 0)
+        self.assertEqual(stats["components_before"], 1)
+        self.assertEqual(stats["components_after"], 1)
+
+    def test_clean_mesh_file_roundtrip_and_clean_file_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            # Dirty file: outlier component is removed on disk and
+            # the result parses back with the after counts.
+            main = grid_mesh(size=5)
+            far = grid_mesh(origin=(100.0, 100.0, 100.0), size=4)
+            positions, faces = combine(main, far)
+            dirty = root / "dirty.ply"
+            write_ascii_ply(dirty, positions, faces)
+            result = clean_mesh_file(dirty, cfg)
+            self.assertEqual(result["vertices_after"], 25)
+            reparsed = read_ply_mesh(dirty)
+            self.assertEqual(len(reparsed.vertices), 25)
+            self.assertEqual(len(reparsed.faces), 32)
+            # Clean file: counts pass through and bytes are unchanged.
+            clean = root / "clean.ply"
+            write_ascii_ply(clean, main[0], main[1])
+            before = clean.read_bytes()
+            result = clean_mesh_file(clean, cfg)
+            self.assertEqual(result["vertices_after"], 25)
+            self.assertEqual(clean.read_bytes(), before)
+
+    def test_binary_ply_cleanup_roundtrip(self):
+        # GOF delivers a binary PLY, so the file path must work in
+        # binary_little_endian as well as ascii, preserving the
+        # vertex property shape.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            main = grid_mesh(size=5)
+            far = grid_mesh(origin=(100.0, 100.0, 100.0), size=4)
+            positions, faces = combine(main, far)
+            mesh = PlyMesh(
+                "binary_little_endian", [],
+                [("x", ("scalar", "float")), ("y", ("scalar", "float")),
+                 ("z", ("scalar", "float"))],
+                [("vertex_indices", ("list", "uchar", "int"))],
+                [[x, y, z] for x, y, z in positions],
+                [[list(face)] for face in faces],
+            )
+            target = root / "binary.ply"
+            write_ply_mesh(target, mesh)
+            result = clean_mesh_file(target, cfg)
+            self.assertEqual(result["vertices_after"], 25)
+            self.assertEqual(result["faces_after"], 32)
+            reparsed = read_ply_mesh(target)
+            self.assertEqual(reparsed.format, "binary_little_endian")
+            self.assertEqual(len(reparsed.vertices), 25)
+            self.assertEqual(len(reparsed.faces), 32)
+
+    def test_dry_run_records_skipped_mesh_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            result = run_pipeline(cfg, dry_run=True)
+            self.assertIn("mesh_cleanup", result)
+            self.assertIs(result["mesh_cleanup"]["skipped"], True)
+            self.assertEqual(
+                result["mesh_cleanup"]["thresholds"]["outlier_sigma"], 5.0)
+            self.assertIn("mesh_cleanup", result["stage_durations_seconds"])
 
 
 if __name__ == "__main__":
