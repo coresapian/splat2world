@@ -136,7 +136,7 @@ branch and is deliberately not bundled into the Phase 8 fix.
 | --- | --- | --- |
 | `stage` | string | always `"gof_train"`: the only monitored stage |
 | `available` | boolean | true when at least one sample succeeded |
-| `peak_mib` | integer or null | peak graphics card memory used during `gof_train`, in mebibytes (MiB, 1 MiB = 1,048,576 bytes). The largest `memory.used` across graphics cards, polled with nvidia-smi. This is the plan's VRAM peak |
+| `peak_mib` | integer or null | peak graphics card memory used during `gof_train`, in mebibytes (MiB, 1 MiB = 1,048,576 bytes). The largest `memory.used` across graphics cards, polled with nvidia-smi. This is total card memory in use, not per-process memory. This is the plan's VRAM peak |
 | `samples` | integer | number of successful samples |
 | `nvidia_smi_bin` | string | the nvidia-smi binary name or path used |
 | `poll_interval_seconds` | number | polling interval, seconds |
@@ -145,12 +145,18 @@ branch and is deliberately not bundled into the Phase 8 fix.
 Absence rules: the whole `vram` key is absent from any run whose
 branch does not include Phase 2. On a dry run it is present with
 `available` false, `peak_mib` null, `samples` 0, and
-`unavailable_reason` `"dry_run: monitoring not run"`. Monitoring
-failure never fails the pipeline; it records `available` false and a
-reason. Only `gof_train` is monitored: there is no VRAM record for
-COLMAP, mesh extraction, segmentation, or collision on any branch,
-so "VRAM peaks" in the plan is satisfied for the training stage only.
-That is a recorded limitation, owned by Phase 2's charter.
+`unavailable_reason` `"dry_run: monitoring not run"`. The same
+`available` false shape, with its own reason string, covers
+nvidia-smi missing, failed, or reporting no values, and monitoring
+not run. Monitoring failure never fails the pipeline; it records
+`available` false and a reason, and the pipeline still succeeds.
+Only `gof_train` is monitored: there is no VRAM record for COLMAP,
+mesh extraction, segmentation, or collision on any branch, so
+"VRAM peaks" in the plan is satisfied for the training stage only.
+That is a recorded limitation, owned by Phase 2's charter. The
+`vram` object carries no thresholds and no iteration, Gaussian
+count, or frame count at peak; those were Phase 2b proposals and
+are not shipped fields on any branch.
 
 ### Phase 3 keys (branch phase3-vcar)
 
