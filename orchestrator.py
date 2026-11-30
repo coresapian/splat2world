@@ -630,20 +630,41 @@ def _connected_components(vertex_count, faces):
     """Components of vertices joined by faces; isolated vertices alone."""
     parent = list(range(vertex_count))
 
-    def find(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
+    def find(a, parent=parent):
+        # Iterative find with full path compression. ``parent`` is bound
+        # as a default argument so lookups stay local. This changes only
+        # the internal shape of the union-find tree, never the partition:
+        # the returned groups are built by scanning vertices in increasing
+        # order, so each group is sorted and groups are ordered by their
+        # smallest vertex, regardless of which member is the tree root.
+        root = a
+        while parent[root] != root:
+            root = parent[root]
+        while parent[a] != root:
+            parent[a], a = root, parent[a]
+        return root
 
     for face in faces:
+        if not face:
+            continue
+        # ``first_root`` is exactly what find(face[0]) would return on
+        # each iteration of the original loop: after a union it is the
+        # root face[0] was just attached under, and after a non-union it
+        # is unchanged. Keeping it in a local avoids a redundant find.
+        first_root = find(face[0])
         for other in face[1:]:
-            ra, rb = find(face[0]), find(other)
-            if ra != rb:
-                parent[ra] = rb
+            other_root = find(other)
+            if first_root != other_root:
+                parent[first_root] = other_root
+                first_root = other_root
     groups = {}
     for vertex in range(vertex_count):
-        groups.setdefault(find(vertex), []).append(vertex)
+        root = find(vertex)
+        group = groups.get(root)
+        if group is None:
+            groups[root] = [vertex]
+        else:
+            group.append(vertex)
     return list(groups.values())
 
 
@@ -690,8 +711,13 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     if vertex_count == 0:
         return [], [], stats
 
+    print(f"[mesh_cleanup] clean_mesh: {vertex_count} vertices, "
+          f"{face_count} faces; computing connected components",
+          flush=True)
     components = _connected_components(vertex_count, faces)
     stats["components_before"] = len(components)
+    print(f"[mesh_cleanup] components before: {len(components)}; "
+          f"checking outlier components", flush=True)
     largest = max(components, key=lambda comp: (len(comp), comp))
     center = _centroid(positions, largest)
     distances = [_distance(positions[i], center) for i in largest]
@@ -703,7 +729,11 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     removed_vertices = set()
     dropped_outlier_components = 0
     for comp in components:
-        if comp is largest or set(comp) == set(largest):
+        # Components are a disjoint partition, so a component whose set
+        # equals set(largest) would share every vertex with largest and
+        # therefore be largest itself. The identity test is exact and
+        # avoids rebuilding set(largest) once per component.
+        if comp is largest:
             continue
         comp_center = _centroid(positions, comp)
         if _distance(comp_center, center) > max(radius, limit):
@@ -720,6 +750,9 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     stats["outlier_faces_removed"] = len(outlier_faces)
     stats["components_dropped_outlier"] = dropped_outlier_components
 
+    print(f"[mesh_cleanup] outlier removal: {len(removed_vertices)} "
+          f"vertices, {len(outlier_faces)} faces removed; "
+          f"recomputing remaining components", flush=True)
     keep_vertices = [v for v in range(vertex_count)
                      if v not in removed_vertices]
     keep_faces = [f for f in range(face_count) if f not in outlier_faces]
@@ -734,6 +767,10 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
         for comp in remaining_components
     ]
     remaining_components = [c for c in remaining_components if c]
+    print(f"[mesh_cleanup] remaining components: "
+          f"{len(remaining_components)}; filtering small components",
+          flush=True)
+    dropped_small_components = 0
     if remaining_components:
         largest_after = max(remaining_components,
                             key=lambda comp: (len(comp), comp))
@@ -742,11 +779,17 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
         small_vertices = set()
         small_components = 0
         for comp in remaining_components:
-            if comp is largest_after or set(comp) == set(largest_after):
+            # Same disjoint-partition argument as for ``largest`` above:
+            # the identity test is exact, no set rebuild is needed.
+            if comp is largest_after:
                 continue
             if len(comp) < floor:
                 small_vertices.update(comp)
                 small_components += 1
+        # Every component counted here is non-empty, so it contributes
+        # at least one vertex; small_components is therefore exactly the
+        # number of whole components the small filter drops.
+        dropped_small_components = small_components
         if small_vertices:
             small_faces = {
                 f for f in keep_faces
@@ -759,14 +802,35 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
                              if v not in small_vertices]
             keep_faces = [f for f in keep_faces if f not in small_faces]
 
-    keep_set = set(keep_vertices)
-    final_components = _connected_components(
-        vertex_count, [faces[f] for f in keep_faces])
-    stats["components_after"] = len([
-        c for c in final_components if any(v in keep_set for v in c)
-    ]) if keep_vertices else 0
+    # components_after is derived exactly from remaining_components,
+    # with no third _connected_components call:
+    # - Small filtering removes whole remaining components only (every
+    #   vertex of a dropped component, and no other vertex, goes into
+    #   small_vertices), and largest_after is always kept, so at least
+    #   one component survives whenever remaining_components is non-empty.
+    # - No face joins two different remaining components, by definition
+    #   of that grouping, so every face removed as a small face has all
+    #   its vertices in a dropped component. Removing those faces and
+    #   vertices therefore cannot split, merge, or otherwise change any
+    #   surviving component.
+    # - Hence the final components are exactly the surviving remaining
+    #   components. (In the old code the dropped vertices reappeared in
+    #   the third grouping only as components with no kept vertex, which
+    #   its count filtered out, giving this same number.)
+    # - remaining_components is empty exactly when the kept set before
+    #   small filtering was empty, and small filtering only removes
+    #   vertices, so keep_vertices is empty in that case too; the first
+    #   branch covers it with the old code's 0.
+    if not keep_vertices:
+        stats["components_after"] = 0
+    else:
+        stats["components_after"] = (
+            len(remaining_components) - dropped_small_components)
     stats["vertices_after"] = len(keep_vertices)
     stats["faces_after"] = len(keep_faces)
+    print(f"[mesh_cleanup] clean_mesh done: {stats['vertices_after']} "
+          f"vertices, {stats['faces_after']} faces, "
+          f"{stats['components_after']} components remain", flush=True)
     return keep_vertices, keep_faces, stats
 
 

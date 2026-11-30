@@ -359,6 +359,31 @@ class MeshCleanupTests(unittest.TestCase):
         self.assertEqual(stats["faces_after"], 32)
         self.assertEqual(keep_v, list(range(25)))
 
+    def test_components_after_counts_multiple_dropped_small(self):
+        # Main body plus two close small triangles and two isolated
+        # vertices (each isolated vertex is its own component). All
+        # four extra components are below the size floor and close to
+        # the main body, so only the small rule drops them. This pins
+        # components_after when several whole components are dropped,
+        # which the performance fix derives without a third grouping.
+        main = grid_mesh(size=5)
+        tri1 = ([(0.5, 0.5, 0.1), (1.5, 0.5, 0.1), (0.5, 1.5, 0.1)],
+                [(0, 1, 2)])
+        tri2 = ([(2.5, 2.5, 0.1), (3.5, 2.5, 0.1), (2.5, 3.5, 0.1)],
+                [(0, 1, 2)])
+        positions, faces = combine(main, tri1, tri2)
+        positions = positions + [(0.2, 0.2, 0.1), (3.8, 3.8, 0.1)]
+        keep_v, keep_f, stats = clean_mesh(positions, faces)
+        self.assertEqual(stats["components_before"], 5)
+        self.assertEqual(stats["outlier_vertices_removed"], 0)
+        self.assertEqual(stats["small_component_vertices_removed"], 8)
+        self.assertEqual(stats["components_dropped_small"], 4)
+        self.assertEqual(stats["components_after"], 1)
+        self.assertEqual(stats["vertices_after"], 25)
+        self.assertEqual(stats["faces_after"], 32)
+        self.assertEqual(keep_v, list(range(25)))
+        self.assertEqual(keep_f, list(range(32)))
+
     def test_clean_mesh_passes_through_unchanged(self):
         positions, faces = grid_mesh(size=5)
         keep_v, keep_f, stats = clean_mesh(positions, faces)
