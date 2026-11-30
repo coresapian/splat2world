@@ -1,21 +1,22 @@
 # splat2world: Usage
 
-Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training) and Phase 3 (VCAR segmentation).
+Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training), Phase 3 (VCAR segmentation), and Phase 4 (quality checks on the outputs).
 
 The orchestrator takes an iPhone video, or a folder of images, and runs
 the whole pipeline in order: frame extraction (video only), COLMAP,
 Gaussian Opacity Fields training, Gaussian Opacity Fields mesh
-extraction, VCAR segmentation (only when `--segment` is passed), and
-splat-transform collision generation. One command, no manual steps
-between stages, except starting VCAR's SAM3 service before a
-segmentation run (see SETUP.md section 5). If any stage fails, or any
-required tool is missing, the run stops and says so. It never substitutes
-another tool. While the Gaussian Opacity Fields training stage runs, the
-orchestrator also polls the graphics card memory in use with
-`nvidia-smi` (once per second by default) and records the peak in
-`metadata.json` under `vram`. That monitoring is instrumentation only:
-if `nvidia-smi` is absent or fails, the run continues and
-`metadata.json` records that monitoring was unavailable, with the reason.
+extraction, VCAR segmentation (only when `--segment` is passed),
+splat-transform collision generation, and a final set of quality checks
+on everything the run produced. One command, no manual steps between
+stages, except starting VCAR's SAM3 service before a segmentation run
+(see SETUP.md section 6). If any stage fails, or any required tool is
+missing, the run stops and says so. It never substitutes another tool.
+While the Gaussian Opacity Fields training stage runs, the orchestrator
+also polls the graphics card memory in use with `nvidia-smi` (once per
+second by default) and records the peak in `metadata.json` under `vram`.
+That monitoring is instrumentation only: if `nvidia-smi` is absent or
+fails, the run continues and `metadata.json` records that monitoring was
+unavailable, with the reason.
 
 ## Quick start
 
@@ -117,6 +118,13 @@ Every option, with its default and what it means in plain English:
 | `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 5. |
 | `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 5); the orchestrator does not start it. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. With `--segment` and a readable configuration file, the dry-run metadata lists the per-object files a real run would produce. |
+| `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
+| `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |
+| `--quality-min-mesh-faces` | `1000` | Phase 4: the smallest face count the high-quality mesh may have, for the same reason as the vertex floor. |
+| `--quality-min-gaussians` | `10000` | Phase 4: the smallest Gaussian count the trained splat may have. A full training run produces hundreds of thousands; under 10000 means training was truncated or the scene collapsed. |
+| `--quality-min-collision-mesh-bytes` | `1024` | Phase 4: the smallest size, in bytes, the collision mesh GLB may have. A GLB holding real geometry is at least several kilobytes; under 1024 bytes it holds no real geometry. |
+| `--quality-min-segment-gaussians` | `1` | Phase 4: the smallest Gaussian count a per-object segmentation PLY may have. A segment can legitimately be far smaller than the whole scene, so the whole-scene floor does not apply; the only floor is at least one Gaussian, because a segment with zero is an empty shell. Only used when segmentation was enabled for the run. |
+| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. Quality checks are recorded as skipped in a dry run, because no outputs were produced. |
 
 ## Output layout
 
@@ -182,6 +190,108 @@ than asking one format to do both jobs.
   half of Phase 2 and is not built yet: it needs a design decision first,
   because switching trainers mid-run would conflict with this project's
   no-fallbacks rule for pipeline stages.
+## Quality checks (Phase 4)
+
+After the collision mesh is exported, the orchestrator checks the files it
+actually produced, prints one PASS or FAIL line per check, and records
+everything in `metadata.json` under the single top-level key
+`quality_checks`. That key is the only top-level key Phase 4 adds; the
+Phase 2 video memory work uses its own separate key.
+
+The five always-on checks are:
+
+| Check | What is measured | Pass rule (default) |
+| --- | --- | --- |
+| `colmap_registered_fraction` | Images registered in the COLMAP sparse model (`sparse/0/images.bin`, or `images.txt` in a text model) divided by images in the scene images folder | Fraction at least `0.5` |
+| `high_quality_mesh_ply` | `geometry/high_quality_mesh.ply` exists, is non-empty, parses as a PLY file, and its header vertex and face counts; plus, when the Phase 7 cleanup stage ran, an exact cross-check of those counts against the cleanup record's after counts | At least `1000` vertices and at least `1000` faces; and, when cleanup ran, the file counts equal the cleanup record's `vertices_after` and `faces_after` exactly |
+| `high_quality_mesh_glb` | `geometry/high_quality_mesh.glb` (the primary mesh, from the Phase 6 conversion stage) exists, is non-empty, is a valid GLB container, and its accessor vertex and triangle counts; plus an exact cross-check against the PLY counts | At least `1000` vertices and at least `1000` triangles, and the GLB counts equal the PLY counts exactly |
+| `splat_gaussian_count` | `visuals/scene.ply` exists, parses as a PLY file, and its header vertex count (each vertex is one Gaussian) | At least `10000` Gaussians |
+| `collision_mesh_glb` | `geometry/collision_mesh.glb` exists, its size in bytes, and its binary glTF header (magic bytes, version 2, declared length matching the file size) | At least `1024` bytes and a valid header |
+
+The GLB cross-check is exact because the Phase 6 converter never adds,
+removes, or reorders vertices, and the extracted mesh is a triangle mesh:
+a GLB whose counts differ from the retained PLY was not converted from
+this run's PLY. The conversion stage itself is Phase 6, on its own branch;
+this branch carries only the check, reading the GLB layout the converter
+writes (first mesh primitive, POSITION and index accessors). On a Phase 4
+only run there is no conversion stage, so this check fails there by
+design; it is written for the merged pipeline, where the stage always runs.
+
+The cleanup cross-check inside `high_quality_mesh_ply` works the same
+way: the Phase 7 cleanup stage rewrites the exported PLY in place and
+records the exact counts it left behind. When the merged pipeline hands
+that record to the quality checks, a mesh file whose counts disagree
+with the record fails the check, because either the cleaned file is not
+the file that was exported or something rewrote it after cleanup. When
+cleanup was disabled or skipped, or no record is handed over (as on this
+branch alone), the cross-check records itself as skipped or not run and
+has no effect on the result. The measured data shows the outcome as
+`cleanup_cross_check` (`match`, `mismatch`, `skipped`, or `not_run`),
+and the summary carries `mesh_cleanup_counts_match` (true, false, or
+null when the cross-check did not run).
+
+Plus one conditional check:
+
+| Check | When it runs | What is measured | Pass rule (default) |
+| --- | --- | --- | --- |
+| `segmentation_outputs` | Only when segmentation was enabled for the run (the Phase 3 stage's `--segment`) | For every object named in the VCAR prompt configuration, `segmentation/object_<object_name>.ply` exists, is non-empty, and parses as a PLY; plus `segmentation/lerf_ovs_summary.csv` exists and is non-empty | Every configured object present, each with at least `1` Gaussian, and the summary present |
+
+When segmentation was not enabled, `segmentation_outputs` records itself
+with `passed: null` and `skipped: true`. An empty `segmentation/` folder
+on a run without segmentation is not a failure, and a skipped check counts
+toward neither the passes nor the failures in the overall result. The
+segmentation stage itself is Phase 3, on its own branch; this branch
+carries only the check, reading the same configuration rows and the same
+output names the stage uses, so in a Phase 4 only run the check is always
+skipped.
+
+Every threshold is a named setting (see the options table above), with its
+reasoning written in `orchestrator.py` next to the setting. No threshold is
+a bare number inside a check.
+
+Inside `quality_checks` you get: `passed` (true, false, or null when
+skipped), `skipped` and `reason`, `thresholds` (every threshold in force),
+`checks` (one entry per check with `name`, `passed`, `skipped`, `measured`,
+`thresholds`, and a plain `detail` sentence), and `summary` (the headline
+counts: registered and extracted images and their fraction, mesh vertex
+and face counts, the mesh GLB vertex and triangle counts and whether
+they match the PLY exactly, Gaussian count, file sizes, and, for segmentation,
+whether it was enabled and how many of the configured objects are
+present). A run's quality is
+readable from this alone, without opening any 3D file.
+
+If any check fails, the run fails. The orchestrator writes `metadata.json`
+with the failed checks first, then exits with an error naming every failed
+check and its detail. The output files are left in place for inspection;
+a failed run is never reported as a success.
+
+In a dry run no check is run: `quality_checks` is recorded with
+`skipped: true`, `passed: null`, and the reason, because a dry run produces
+no outputs to check.
+
+## What is NOT in this build
+
+- **No VCAR segmentation stage in this branch.**
+  Nothing is split into per-object splats by this branch.
+  The `segmentation/` output folder stays empty here.
+  The segmentation stage is Phase 3, on its own branch; this branch
+  carries only the Phase 4 check of its outputs, which is skipped on
+  any run where segmentation was not enabled.
+- **No VRAM monitoring and no hierarchical chunking in this branch.** The orchestrator
+  does not watch video memory and does not split a large scene into chunks
+  for training. If a scene runs out of memory on the 16 GB card, raise
+  `--resolution` and run again. Automatic chunked training is Phase 2, on
+  its own branch; its metadata lives under a separate key.
+- **No visual or geometric quality judgement beyond the checks.**
+  The Phase 4 checks count and parse; they do not look at the scene, do
+  not compare the mesh against the real space, do not judge whether a
+  segmentation is correct (only that the configured files exist and
+  parse), and do not prove the
+  collision mesh is walkable. That validation is Phase 5.
+- **No real pipeline run has been done with the Phase 4 checks yet.**
+  The checks are proven by unit tests with fixture files. They have not
+  yet run against a real capture on the 4060 Ti machine, because that
+  machine is not set up yet.
 - **No .glb conversion of the high-quality mesh yet.** The high-quality
   mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
   Opacity Fields extracts it. Only the collision mesh is a `.glb` in

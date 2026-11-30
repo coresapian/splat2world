@@ -1,4 +1,4 @@
-"""splat2world Phase 1 + Phase 3: pipeline orchestrator.
+"""splat2world pipeline orchestrator (Phase 1 pipeline, Phase 2 VRAM monitoring, Phase 3 VCAR segmentation, Phase 4 quality checks).
 
 Pipeline (one input, end to end):
 
@@ -13,6 +13,10 @@ Pipeline (one input, end to end):
                                     batch runner, see below)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
+      -> quality checks            (Phase 4: verify the real outputs, see
+                                    run_quality_checks; a failed check
+                                    fails the whole run, after metadata
+                                    has been written with the failure)
 
     While the Gaussian Opacity Fields training stage runs, video memory
     (VRAM) use is polled with nvidia-smi and the peak is recorded in
@@ -50,7 +54,15 @@ Output layout (under --output-dir):
                                      folder is created empty otherwise)
     segmentation/lerf_ovs_summary.csv  VCAR runner summary (with --segment)
     metadata.json                    inputs, parameters, stage timings,
-                                     output file paths
+                                     output file paths, and (Phase 4) the
+                                     quality check results under the single
+                                     top-level key "quality_checks"
+
+Phase 4 metadata note: this branch adds exactly one new top-level
+metadata key, "quality_checks". The Phase 2 VRAM work adds its own
+top-level key, "vram", in a separate branch. The two do not overlap:
+nothing in "quality_checks" is named "vram", and no Phase 1 key is
+renamed or reused.
 
 House rule, enforced throughout: NO FALLBACKS. A missing external tool is
 detected before anything runs and raises FileNotFoundError naming the tool.
@@ -74,6 +86,7 @@ import json
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -115,6 +128,41 @@ class Config:
     vcar_config: Path | None = None
     vcar_data_root: Path | None = None
     vcar_api_url: str = "http://localhost:8000"
+    # Phase 4 quality thresholds. Every threshold is a named setting here,
+    # never a number buried in a check. Reasoning for each default:
+    #
+    # quality_min_registered_fraction = 0.5: at least half of the frames
+    # COLMAP was given must end up registered in the sparse model. The
+    # pipeline extracts frames at 2 frames per second from a slow walk,
+    # so neighbouring frames overlap heavily and a healthy run registers
+    # nearly all of them. Below half, structure from motion failed to
+    # lock onto the scene and every later stage is built on a partial
+    # camera path, so the outputs cannot be trusted.
+    quality_min_registered_fraction: float = 0.5
+    # quality_min_mesh_vertices = 1000 and quality_min_mesh_faces = 1000:
+    # a room-scale mesh extracted by marching tetrahedra from a trained
+    # opacity field has many thousands of vertices and faces. A count
+    # under 1000 can only be a degenerate or nearly empty extraction,
+    # not a usable geometry source of truth.
+    quality_min_mesh_vertices: int = 1000
+    quality_min_mesh_faces: int = 1000
+    # quality_min_gaussians = 10000: Gaussian Opacity Fields training for
+    # 30000 iterations on a room-scale scene produces hundreds of
+    # thousands of Gaussians. Under 10000 means training was truncated
+    # or the scene collapsed, and the splat will not be photoreal.
+    quality_min_gaussians: int = 10000
+    # quality_min_collision_mesh_bytes = 1024: a binary glTF (GLB) file
+    # carrying real collision geometry is at least several kilobytes
+    # (a 12 byte header, a JSON chunk, and a binary geometry chunk).
+    # Under 1024 bytes it can hold no real geometry, so this floor is a
+    # stricter form of the "exists and is non-empty" requirement.
+    quality_min_collision_mesh_bytes: int = 1024
+    # quality_min_segment_gaussians = 1: a per-object Gaussian subset can
+    # legitimately be far smaller than the whole-scene splat, so the
+    # whole-scene floor must not be reused for segments. The only floor
+    # that is always right is at least one Gaussian: a segment PLY with
+    # zero vertices is an empty shell, not a segmented object.
+    quality_min_segment_gaussians: int = 1
 
     def __post_init__(self) -> None:
         self.input_path = Path(self.input_path)
@@ -132,6 +180,21 @@ class Config:
             self.vcar_config = Path(self.vcar_config)
         if self.vcar_data_root is not None:
             self.vcar_data_root = Path(self.vcar_data_root)
+        if not 0.0 < self.quality_min_registered_fraction <= 1.0:
+            raise ValueError(
+                "quality_min_registered_fraction must be in (0, 1], "
+                f"got {self.quality_min_registered_fraction!r}"
+            )
+        for name in (
+            "quality_min_mesh_vertices",
+            "quality_min_mesh_faces",
+            "quality_min_gaussians",
+            "quality_min_collision_mesh_bytes",
+            "quality_min_segment_gaussians",
+        ):
+            value = getattr(self, name)
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than zero, got {value!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +217,11 @@ def database_path(cfg: Config) -> Path:
 
 def sparse_dir(cfg: Config) -> Path:
     return scene_dir(cfg) / "sparse"
+
+
+def sparse_model_dir(cfg: Config) -> Path:
+    """First COLMAP sparse model: sparse/0 (images.bin or images.txt here)."""
+    return sparse_dir(cfg) / "0"
 
 
 def model_dir(cfg: Config) -> Path:
@@ -184,6 +252,15 @@ def splat_path(cfg: Config) -> Path:
 
 def mesh_out_path(cfg: Config) -> Path:
     return cfg.output_dir / "geometry" / "high_quality_mesh.ply"
+
+
+def mesh_glb_out_path(cfg: Config) -> Path:
+    """The primary faithful mesh in the plan's output layout: the GLB.
+
+    Same name and path as the Phase 6 branch, whose mesh_to_glb stage
+    converts the retained PLY above into this GLB.
+    """
+    return cfg.output_dir / "geometry" / "high_quality_mesh.glb"
 
 
 def splat_out_path(cfg: Config) -> Path:
@@ -707,6 +784,697 @@ def _unavailable_vram(cfg: Config, reason: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Quality checks (Phase 4)
+# ---------------------------------------------------------------------------
+#
+# These checks read the files the pipeline actually produced. They do not
+# trust stage exit codes: a stage can exit zero and still leave an empty
+# or degenerate file behind. Every check records the measured value and
+# the threshold it was compared against, so metadata.json alone shows
+# whether a run was good and by how much.
+
+
+def parse_ply_header(path: Path) -> dict:
+    """Parse a PLY file header. Returns format and element counts.
+
+    The result is {"format": str, "vertex_count": int, "face_count": int},
+    where a missing element counts as 0. Raises ValueError when the file
+    does not start with the PLY magic, has no format line, has no vertex
+    element, or has no end_header line. Only the header is read; the body
+    (ASCII or binary) is never decoded, which is all a count check needs.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read(65536)
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise ValueError(f"PLY header is not ASCII text: {path}") from None
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "ply":
+        raise ValueError(f"not a PLY file (missing 'ply' magic line): {path}")
+    ply_format = None
+    counts: dict[str, int] = {}
+    saw_end_header = False
+    for line in lines[1:]:
+        stripped = line.strip()
+        if stripped == "end_header":
+            saw_end_header = True
+            break
+        if stripped.startswith("format "):
+            ply_format = stripped.split()[1]
+        elif stripped.startswith("element "):
+            parts = stripped.split()
+            if len(parts) != 3:
+                raise ValueError(f"malformed PLY element line {line!r} in {path}")
+            try:
+                counts[parts[1]] = int(parts[2])
+            except ValueError:
+                raise ValueError(
+                    f"malformed PLY element count {line!r} in {path}"
+                ) from None
+    if ply_format is None:
+        raise ValueError(f"PLY file has no format line: {path}")
+    if not saw_end_header:
+        raise ValueError(f"PLY file has no end_header line: {path}")
+    if "vertex" not in counts:
+        raise ValueError(f"PLY file has no vertex element: {path}")
+    return {
+        "format": ply_format,
+        "vertex_count": counts["vertex"],
+        "face_count": counts.get("face", 0),
+    }
+
+
+def parse_glb_mesh_counts(path: Path) -> dict:
+    """Vertex and triangle counts of a GLB mesh, from its own structure.
+
+    A GLB is a 12-byte header (magic "glTF", version 2, total length),
+    then a JSON chunk describing the scene, then a binary chunk (Khronos
+    glTF 2.0 specification, GLB container section). The first mesh's
+    first primitive carries the geometry: its POSITION accessor's count
+    is the vertex count, and its index accessor's count divided by 3 is
+    the triangle count (primitive mode 4, triangles, which is what the
+    Phase 6 converter writes). Raises ValueError naming the defect when
+    the container, the JSON chunk, or the mesh structure is not what a
+    converted mesh must be. Only the header and JSON chunk are read;
+    the binary chunk is never decoded.
+    """
+    data = path.read_bytes()
+    if len(data) < 20:
+        raise ValueError(f"GLB file is truncated (under 20 bytes): {path}")
+    magic, version, declared = struct.unpack_from("<4sII", data, 0)
+    if magic != b"glTF":
+        raise ValueError(f"GLB file has bad magic bytes (not glTF): {path}")
+    if version != 2:
+        raise ValueError(f"GLB file is not version 2 (found {version}): {path}")
+    if declared != len(data):
+        raise ValueError(
+            f"GLB declared length {declared} does not match file size "
+            f"{len(data)}: {path}"
+        )
+    chunk_length, chunk_type = struct.unpack_from("<I4s", data, 12)
+    if chunk_type != b"JSON":
+        raise ValueError(f"GLB first chunk is not JSON: {path}")
+    if 20 + chunk_length > len(data):
+        raise ValueError(f"GLB JSON chunk overruns the file: {path}")
+    try:
+        gltf = json.loads(data[20:20 + chunk_length])
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"GLB JSON chunk does not parse: {path}: {error}") from None
+    try:
+        primitive = gltf["meshes"][0]["primitives"][0]
+        accessors = gltf["accessors"]
+        vertex_count = accessors[primitive["attributes"]["POSITION"]]["count"]
+        index_count = accessors[primitive["indices"]]["count"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError(
+            f"GLB has no readable first mesh primitive with POSITION and "
+            f"index accessors: {path}: {error}"
+        ) from None
+    if primitive.get("mode", 4) != 4:
+        raise ValueError(
+            f"GLB first primitive is not triangles (mode "
+            f"{primitive.get('mode')}): {path}"
+        )
+    if index_count % 3 != 0:
+        raise ValueError(
+            f"GLB index count {index_count} is not divisible by 3: {path}"
+        )
+    return {"vertex_count": vertex_count, "triangle_count": index_count // 3}
+
+
+def count_colmap_registered_images(model_dir_path: Path) -> int:
+    """Number of images COLMAP registered in one sparse model directory.
+
+    COLMAP writes the sparse model in the format it was asked for; this
+    pipeline does not set an output type, so the mapper's own format is
+    read as written. A binary model stores the registered image count as
+    the first little-endian unsigned 64-bit integer of images.bin. A text
+    model lists two lines per image in images.txt after its comment
+    header, and the header itself states the image count. Reading either
+    format is parsing COLMAP output, not substituting a tool. When
+    neither file exists, FileNotFoundError names the directory.
+    """
+    binary = model_dir_path / "images.bin"
+    if binary.is_file():
+        with open(binary, "rb") as handle:
+            head = handle.read(8)
+        if len(head) != 8:
+            raise ValueError(f"COLMAP images.bin is truncated (under 8 bytes): {binary}")
+        return struct.unpack("<Q", head)[0]
+    text = model_dir_path / "images.txt"
+    if text.is_file():
+        for line in text.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("# Number of images:"):
+                rest = stripped[len("# Number of images:"):].strip()
+                return int(rest.split(",", 1)[0].strip().split()[0])
+        raise ValueError(
+            f"COLMAP images.txt has no '# Number of images:' header line: {text}"
+        )
+    raise FileNotFoundError(
+        f"COLMAP sparse model has neither images.bin nor images.txt: {model_dir_path}"
+    )
+
+
+def quality_thresholds(cfg: Config) -> dict:
+    """Every Phase 4 threshold in force for this run, by setting name."""
+    return {
+        "quality_min_registered_fraction": cfg.quality_min_registered_fraction,
+        "quality_min_mesh_vertices": cfg.quality_min_mesh_vertices,
+        "quality_min_mesh_faces": cfg.quality_min_mesh_faces,
+        "quality_min_gaussians": cfg.quality_min_gaussians,
+        "quality_min_collision_mesh_bytes": cfg.quality_min_collision_mesh_bytes,
+        "quality_min_segment_gaussians": cfg.quality_min_segment_gaussians,
+    }
+
+
+def configured_segmentation_objects(cfg: Config) -> list[str]:
+    """Object names a segmentation run was configured to produce.
+
+    The names come from the VCAR prompt configuration file, in
+    configuration order: the format is VCAR's own comma-separated
+    format with at least scene_name and object_name columns, the same
+    rows the Phase 3 stage reads to name its outputs
+    (output/segmentation/object_<object_name>.ply). Raises ValueError
+    when no configuration is set, the file is missing, a row lacks
+    either name, or the file has no object rows. The quality check
+    turns that into a failed check, not a crash.
+    """
+    if cfg.vcar_config is None:
+        raise ValueError("segmentation is enabled but no VCAR configuration is set")
+    if not cfg.vcar_config.is_file():
+        raise ValueError(f"VCAR configuration file does not exist: {cfg.vcar_config}")
+    objects: list[str] = []
+    with open(cfg.vcar_config, newline="", encoding="utf-8-sig") as handle:
+        for row_index, row in enumerate(csv.DictReader(handle)):
+            scene = (row.get("scene_name") or "").strip()
+            obj = (row.get("object_name") or "").strip()
+            if not scene or not obj:
+                raise ValueError(
+                    f"VCAR configuration row {row_index + 2} is missing "
+                    f"scene_name or object_name: {cfg.vcar_config}"
+                )
+            objects.append(obj)
+    if not objects:
+        raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
+    return objects
+
+
+def skipped_quality_checks(cfg: Config, reason: str) -> dict:
+    """The metadata "quality_checks" value when no check was run."""
+    return {
+        "passed": None,
+        "skipped": True,
+        "reason": reason,
+        "thresholds": quality_thresholds(cfg),
+        "checks": [],
+        "summary": {},
+    }
+
+
+def _check(name: str, passed: bool, measured: dict, thresholds: dict, detail: str) -> dict:
+    print(f"[quality] {name}: {'PASS' if passed else 'FAIL'}: {detail}", flush=True)
+    return {
+        "name": name,
+        "passed": passed,
+        "skipped": False,
+        "measured": measured,
+        "thresholds": thresholds,
+        "detail": detail,
+    }
+
+
+def _skipped_check(name: str, measured: dict, thresholds: dict, detail: str) -> dict:
+    """A check that does not apply to this run: neither a pass nor a fail."""
+    print(f"[quality] {name}: SKIP: {detail}", flush=True)
+    return {
+        "name": name,
+        "passed": None,
+        "skipped": True,
+        "measured": measured,
+        "thresholds": thresholds,
+        "detail": detail,
+    }
+
+
+def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
+    """Run every Phase 4 check against the real outputs of a finished run.
+
+    Returns the dict stored under metadata key "quality_checks": an
+    overall "passed" flag, the thresholds in force, one entry per check
+    (name, passed, measured values, thresholds used, plain detail), and a
+    flat "summary" of the headline counts. This function never raises for
+    a bad output; a missing, empty, or malformed file is a failed check,
+    recorded as such. ensure_quality_passed turns a failed result into
+    the loud run failure. A check that does not apply to a run (the
+    segmentation check on a run without segmentation) records itself
+    with passed=None and skipped=True, and counts toward neither the
+    passes nor the failures.
+
+    mesh_cleanup is the Phase 7 cleanup stage's own result dict (the
+    value stored under metadata key "mesh_cleanup"), when the caller
+    has one. The merged pipeline's run_pipeline computes that dict for
+    its metadata and passes it here too, the same way it is passed to
+    _base_metadata on the Phase 7 branch. When it shows cleanup ran
+    (enabled and not skipped), the mesh check cross-checks its measured
+    counts against the cleanup record's after counts, and a disagreement
+    fails the mesh check. When no dict is supplied, as on this branch
+    alone, the cross-check records itself as not run.
+    """
+    checks: list[dict] = []
+    summary: dict = {}
+
+    # Check 1: COLMAP registered a sane fraction of the extracted frames.
+    extracted = len(find_images(images_dir(cfg))) if images_dir(cfg).is_dir() else 0
+    registered = None
+    registered_error = None
+    try:
+        registered = count_colmap_registered_images(sparse_model_dir(cfg))
+    except (FileNotFoundError, ValueError) as error:
+        registered_error = str(error)
+    fraction = (registered / extracted) if (registered is not None and extracted) else 0.0
+    summary["colmap_extracted_images"] = extracted
+    summary["colmap_registered_images"] = registered
+    summary["colmap_registered_fraction"] = fraction
+    checks.append(
+        _check(
+            "colmap_registered_fraction",
+            registered is not None
+            and extracted > 0
+            and fraction >= cfg.quality_min_registered_fraction,
+            {
+                "extracted_images": extracted,
+                "registered_images": registered,
+                "registered_fraction": fraction,
+                "error": registered_error,
+            },
+            {"quality_min_registered_fraction": cfg.quality_min_registered_fraction},
+            (
+                f"COLMAP registered {registered} of {extracted} extracted images "
+                f"(fraction {fraction:.3f}, minimum "
+                f"{cfg.quality_min_registered_fraction})"
+                if registered is not None
+                else f"COLMAP registered count could not be read: {registered_error}"
+            ),
+        )
+    )
+
+    # Check 2: the high-quality mesh exists, is non-empty, parses as a
+    # PLY, and carries a plausible number of vertices and faces.
+    mesh_path = mesh_out_path(cfg)
+    mesh_measured: dict = {"path": str(mesh_path), "size_bytes": None,
+                            "format": None, "vertex_count": None, "face_count": None,
+                            "error": None}
+    mesh_passed = False
+    if not mesh_path.is_file():
+        mesh_measured["error"] = "file does not exist"
+        mesh_detail = f"high-quality mesh does not exist: {mesh_path}"
+    elif mesh_path.stat().st_size == 0:
+        mesh_measured["size_bytes"] = 0
+        mesh_measured["error"] = "file is empty"
+        mesh_detail = f"high-quality mesh is empty: {mesh_path}"
+    else:
+        mesh_measured["size_bytes"] = mesh_path.stat().st_size
+        try:
+            header = parse_ply_header(mesh_path)
+            mesh_measured.update(header)
+            mesh_passed = (
+                header["vertex_count"] >= cfg.quality_min_mesh_vertices
+                and header["face_count"] >= cfg.quality_min_mesh_faces
+            )
+            mesh_detail = (
+                f"high-quality mesh is a {header['format']} PLY with "
+                f"{header['vertex_count']} vertices (minimum "
+                f"{cfg.quality_min_mesh_vertices}) and {header['face_count']} "
+                f"faces (minimum {cfg.quality_min_mesh_faces})"
+            )
+        except ValueError as error:
+            mesh_measured["error"] = str(error)
+            mesh_detail = f"high-quality mesh does not parse as a PLY: {error}"
+    # Cleanup cross-check (Phase 7): when the cleanup stage ran, its own
+    # record states exactly how many vertices and faces the cleaned mesh
+    # holds (vertices_after, faces_after), and cleanup rewrote this same
+    # file in place before any conversion. If the file on disk disagrees
+    # with that record, either the cleaned file is not the file that was
+    # exported, or something rewrote it after cleanup; both are real
+    # defects, so a disagreement fails this check, it does not warn.
+    mesh_measured["cleanup_vertices_after"] = (
+        mesh_cleanup.get("vertices_after") if mesh_cleanup else None
+    )
+    mesh_measured["cleanup_faces_after"] = (
+        mesh_cleanup.get("faces_after") if mesh_cleanup else None
+    )
+    if mesh_cleanup is None:
+        mesh_measured["cleanup_cross_check"] = "not_run"
+    elif mesh_cleanup.get("skipped") or not mesh_cleanup.get("enabled"):
+        mesh_measured["cleanup_cross_check"] = "skipped"
+    elif (
+        mesh_measured["vertex_count"] is not None
+        and mesh_measured["vertex_count"] == mesh_cleanup.get("vertices_after")
+        and mesh_measured["face_count"] == mesh_cleanup.get("faces_after")
+    ):
+        mesh_measured["cleanup_cross_check"] = "match"
+        mesh_detail += (
+            f"; mesh cleanup cross-check: file counts match the cleanup "
+            f"record exactly ({mesh_cleanup.get('vertices_after')} vertices, "
+            f"{mesh_cleanup.get('faces_after')} faces after cleanup)"
+        )
+    else:
+        mesh_measured["cleanup_cross_check"] = "mismatch"
+        mesh_passed = False
+        mesh_detail += (
+            f"; mesh cleanup cross-check FAILED: file holds "
+            f"{mesh_measured['vertex_count']} vertices and "
+            f"{mesh_measured['face_count']} faces, but the cleanup record "
+            f"says {mesh_cleanup.get('vertices_after')} vertices and "
+            f"{mesh_cleanup.get('faces_after')} faces after cleanup"
+        )
+    summary["mesh_vertex_count"] = mesh_measured["vertex_count"]
+    summary["mesh_face_count"] = mesh_measured["face_count"]
+    summary["mesh_size_bytes"] = mesh_measured["size_bytes"]
+    summary["mesh_cleanup_counts_match"] = (
+        True if mesh_measured["cleanup_cross_check"] == "match"
+        else False if mesh_measured["cleanup_cross_check"] == "mismatch"
+        else None
+    )
+    checks.append(
+        _check(
+            "high_quality_mesh_ply",
+            mesh_passed,
+            mesh_measured,
+            {
+                "quality_min_mesh_vertices": cfg.quality_min_mesh_vertices,
+                "quality_min_mesh_faces": cfg.quality_min_mesh_faces,
+            },
+            mesh_detail,
+        )
+    )
+
+    # Check 3: the primary mesh GLB (Phase 6 mesh_to_glb stage, which is
+    # unconditional in the merged pipeline) exists, is non-empty, is a
+    # valid GLB container, and its accessor counts meet the same floors
+    # as the PLY check, because it is the same mesh in a second format.
+    # Cross-check: the GLB vertex count must equal the PLY vertex count
+    # exactly, and the GLB triangle count must equal the PLY face count
+    # exactly. The Phase 6 converter never adds, removes, or reorders
+    # vertices, and a GOF mesh is a triangle mesh, so any divergence
+    # means the GLB was not converted from the retained PLY of this run.
+    glb_path = mesh_glb_out_path(cfg)
+    glb_measured: dict = {"path": str(glb_path), "size_bytes": None,
+                          "vertex_count": None, "triangle_count": None,
+                          "ply_vertex_count": mesh_measured["vertex_count"],
+                          "ply_face_count": mesh_measured["face_count"],
+                          "counts_match": None, "error": None}
+    glb_passed = False
+    if not glb_path.is_file():
+        glb_measured["error"] = "file does not exist"
+        glb_detail = f"high-quality mesh GLB does not exist: {glb_path}"
+    elif glb_path.stat().st_size == 0:
+        glb_measured["size_bytes"] = 0
+        glb_measured["error"] = "file is empty"
+        glb_detail = f"high-quality mesh GLB is empty: {glb_path}"
+    else:
+        glb_measured["size_bytes"] = glb_path.stat().st_size
+        try:
+            counts = parse_glb_mesh_counts(glb_path)
+            glb_measured.update(counts)
+            glb_measured["counts_match"] = (
+                mesh_measured["vertex_count"] is not None
+                and counts["vertex_count"] == mesh_measured["vertex_count"]
+                and counts["triangle_count"] == mesh_measured["face_count"]
+            )
+            glb_passed = (
+                counts["vertex_count"] >= cfg.quality_min_mesh_vertices
+                and counts["triangle_count"] >= cfg.quality_min_mesh_faces
+                and glb_measured["counts_match"]
+            )
+            glb_detail = (
+                f"high-quality mesh GLB has {counts['vertex_count']} vertices "
+                f"(minimum {cfg.quality_min_mesh_vertices}) and "
+                f"{counts['triangle_count']} triangles (minimum "
+                f"{cfg.quality_min_mesh_faces}); PLY cross-check: "
+                f"{mesh_measured['vertex_count']} vertices and "
+                f"{mesh_measured['face_count']} faces, counts "
+                f"{'match exactly' if glb_measured['counts_match'] else 'DO NOT match'}"
+            )
+        except ValueError as error:
+            glb_measured["error"] = str(error)
+            glb_detail = f"high-quality mesh GLB is not a valid mesh GLB: {error}"
+    summary["mesh_glb_vertex_count"] = glb_measured["vertex_count"]
+    summary["mesh_glb_triangle_count"] = glb_measured["triangle_count"]
+    summary["mesh_glb_size_bytes"] = glb_measured["size_bytes"]
+    summary["mesh_counts_match"] = glb_measured["counts_match"]
+    checks.append(
+        _check(
+            "high_quality_mesh_glb",
+            glb_passed,
+            glb_measured,
+            {
+                "quality_min_mesh_vertices": cfg.quality_min_mesh_vertices,
+                "quality_min_mesh_faces": cfg.quality_min_mesh_faces,
+            },
+            glb_detail,
+        )
+    )
+
+    # Check 4: the trained splat exists, parses as a PLY, and carries a
+    # plausible Gaussian count. In a splat PLY each vertex is one Gaussian.
+    splat = splat_out_path(cfg)
+    splat_measured: dict = {"path": str(splat), "size_bytes": None,
+                             "format": None, "gaussian_count": None, "error": None}
+    splat_passed = False
+    if not splat.is_file():
+        splat_measured["error"] = "file does not exist"
+        splat_detail = f"trained splat does not exist: {splat}"
+    elif splat.stat().st_size == 0:
+        splat_measured["size_bytes"] = 0
+        splat_measured["error"] = "file is empty"
+        splat_detail = f"trained splat is empty: {splat}"
+    else:
+        splat_measured["size_bytes"] = splat.stat().st_size
+        try:
+            header = parse_ply_header(splat)
+            splat_measured["format"] = header["format"]
+            splat_measured["gaussian_count"] = header["vertex_count"]
+            splat_passed = header["vertex_count"] >= cfg.quality_min_gaussians
+            splat_detail = (
+                f"trained splat is a {header['format']} PLY with "
+                f"{header['vertex_count']} Gaussians (minimum "
+                f"{cfg.quality_min_gaussians})"
+            )
+        except ValueError as error:
+            splat_measured["error"] = str(error)
+            splat_detail = f"trained splat does not parse as a PLY: {error}"
+    summary["gaussian_count"] = splat_measured["gaussian_count"]
+    summary["splat_size_bytes"] = splat_measured["size_bytes"]
+    checks.append(
+        _check(
+            "splat_gaussian_count",
+            splat_passed,
+            splat_measured,
+            {"quality_min_gaussians": cfg.quality_min_gaussians},
+            splat_detail,
+        )
+    )
+
+    # Check 5: the collision mesh GLB exists, is large enough to hold
+    # real geometry, and carries a valid binary glTF header whose stated
+    # length matches the file size.
+    collision = collision_out_path(cfg)
+    collision_measured: dict = {"path": str(collision), "size_bytes": None,
+                                 "glb_version": None, "glb_declared_length": None,
+                                 "error": None}
+    collision_passed = False
+    if not collision.is_file():
+        collision_measured["error"] = "file does not exist"
+        collision_detail = f"collision mesh does not exist: {collision}"
+    else:
+        size = collision.stat().st_size
+        collision_measured["size_bytes"] = size
+        if size == 0:
+            collision_measured["error"] = "file is empty"
+            collision_detail = f"collision mesh is empty: {collision}"
+        elif size < 12:
+            collision_measured["error"] = "file is shorter than a GLB header"
+            collision_detail = (
+                f"collision mesh is {size} bytes, shorter than the 12 byte "
+                f"GLB header: {collision}"
+            )
+        else:
+            with open(collision, "rb") as handle:
+                header_bytes = handle.read(12)
+            magic, version, declared = struct.unpack("<4sII", header_bytes)
+            collision_measured["glb_version"] = version
+            collision_measured["glb_declared_length"] = declared
+            if magic != b"glTF":
+                collision_measured["error"] = "missing glTF magic bytes"
+                collision_detail = f"collision mesh is not a GLB (bad magic): {collision}"
+            elif version != 2:
+                collision_measured["error"] = f"unsupported GLB version {version}"
+                collision_detail = (
+                    f"collision mesh GLB version is {version}, expected 2: {collision}"
+                )
+            elif declared != size:
+                collision_measured["error"] = (
+                    f"GLB declared length {declared} does not match file size {size}"
+                )
+                collision_detail = collision_measured["error"]
+            else:
+                collision_passed = size >= cfg.quality_min_collision_mesh_bytes
+                collision_detail = (
+                    f"collision mesh is a valid GLB version 2 of {size} bytes "
+                    f"(minimum {cfg.quality_min_collision_mesh_bytes})"
+                )
+    summary["collision_mesh_size_bytes"] = collision_measured["size_bytes"]
+    checks.append(
+        _check(
+            "collision_mesh_glb",
+            collision_passed,
+            collision_measured,
+            {"quality_min_collision_mesh_bytes": cfg.quality_min_collision_mesh_bytes},
+            collision_detail,
+        )
+    )
+
+    # Check 6: segmentation outputs, only on a segmentation run. The
+    # Phase 3 stage is opt-in (--segment): without it the segmentation
+    # folder is created empty and that is NOT a failure, so this check
+    # records itself as skipped. With it, every configured object must
+    # have its object_<object_name>.ply in output/segmentation/, each
+    # parsing as a PLY with at least the segment Gaussian floor, and
+    # the VCAR runner summary must be present and non-empty. The
+    # configured names come from the same configuration rows the
+    # Phase 3 stage reads; on this branch alone nothing sets segment,
+    # so in a Phase 4 only run this check is always skipped.
+    seg_thresholds = {"quality_min_segment_gaussians": cfg.quality_min_segment_gaussians}
+    summary["segmentation_enabled"] = bool(cfg.segment)
+    if not cfg.segment:
+        summary["segmentation_expected_objects"] = 0
+        summary["segmentation_present_objects"] = 0
+        checks.append(
+            _skipped_check(
+                "segmentation_outputs",
+                {"enabled": False, "expected_objects": [], "files": [],
+                 "summary_file": None},
+                seg_thresholds,
+                "segmentation was not enabled for this run, so there are "
+                "no segmentation outputs to check; an empty segmentation "
+                "folder is not a failure",
+            )
+        )
+    else:
+        seg_measured: dict = {"enabled": True, "expected_objects": [],
+                              "files": [], "summary_file": None, "error": None}
+        seg_passed = True
+        seg_details: list[str] = []
+        try:
+            objects = configured_segmentation_objects(cfg)
+        except ValueError as error:
+            objects = []
+            seg_passed = False
+            seg_measured["error"] = str(error)
+            seg_details.append(str(error))
+        seg_measured["expected_objects"] = objects
+        present = 0
+        for obj in objects:
+            target = segmentation_out_dir(cfg) / f"object_{obj}.ply"
+            entry: dict = {"object": obj, "path": str(target),
+                           "size_bytes": None, "gaussian_count": None,
+                           "error": None}
+            if not target.is_file():
+                entry["error"] = "file does not exist"
+                seg_passed = False
+                seg_details.append(f"object {obj!r}: missing {target}")
+            elif target.stat().st_size == 0:
+                entry["size_bytes"] = 0
+                entry["error"] = "file is empty"
+                seg_passed = False
+                seg_details.append(f"object {obj!r}: file is empty")
+            else:
+                entry["size_bytes"] = target.stat().st_size
+                try:
+                    header = parse_ply_header(target)
+                    entry["gaussian_count"] = header["vertex_count"]
+                    if header["vertex_count"] >= cfg.quality_min_segment_gaussians:
+                        present += 1
+                    else:
+                        seg_passed = False
+                        seg_details.append(
+                            f"object {obj!r}: {header['vertex_count']} Gaussians, "
+                            f"under the floor of {cfg.quality_min_segment_gaussians}"
+                        )
+                except ValueError as error:
+                    entry["error"] = str(error)
+                    seg_passed = False
+                    seg_details.append(f"object {obj!r}: does not parse as a PLY: {error}")
+            seg_measured["files"].append(entry)
+        summary_file = segmentation_summary_out_path(cfg)
+        summary_entry: dict = {"path": str(summary_file), "size_bytes": None,
+                               "error": None}
+        if not summary_file.is_file():
+            summary_entry["error"] = "file does not exist"
+            seg_passed = False
+            seg_details.append(f"VCAR summary does not exist: {summary_file}")
+        elif summary_file.stat().st_size == 0:
+            summary_entry["size_bytes"] = 0
+            summary_entry["error"] = "file is empty"
+            seg_passed = False
+            seg_details.append(f"VCAR summary is empty: {summary_file}")
+        else:
+            summary_entry["size_bytes"] = summary_file.stat().st_size
+        seg_measured["summary_file"] = summary_entry
+        summary["segmentation_expected_objects"] = len(objects)
+        summary["segmentation_present_objects"] = present
+        checks.append(
+            _check(
+                "segmentation_outputs",
+                seg_passed,
+                seg_measured,
+                seg_thresholds,
+                (
+                    f"segmentation produced {present} of {len(objects)} configured "
+                    f"objects plus the VCAR summary in {segmentation_out_dir(cfg)}"
+                    if seg_passed
+                    else "segmentation outputs incomplete: " + "; ".join(seg_details)
+                ),
+            )
+        )
+
+    graded = [entry for entry in checks if entry["passed"] is not None]
+    passed = all(entry["passed"] for entry in graded)
+    print(
+        f"[quality] overall: {'PASS' if passed else 'FAIL'} "
+        f"({sum(1 for entry in graded if entry['passed'])}/{len(graded)} checks passed, "
+        f"{len(checks) - len(graded)} skipped)",
+        flush=True,
+    )
+    return {
+        "passed": passed,
+        "skipped": False,
+        "reason": None,
+        "thresholds": quality_thresholds(cfg),
+        "checks": checks,
+        "summary": summary,
+    }
+
+
+def ensure_quality_passed(quality: dict) -> None:
+    """Raise RuntimeError naming every failed check. No-op when all pass."""
+    if quality.get("skipped") or quality.get("passed"):
+        return
+    failed = [entry for entry in quality["checks"] if entry["passed"] is False]
+    names = ", ".join(entry["name"] for entry in failed)
+    details = "; ".join(
+        f"{entry['name']}: {entry['detail']}" for entry in failed
+    )
+    raise RuntimeError(
+        f"quality checks failed ({len(failed)} of {len(quality['checks'])}): "
+        f"{names}. {details}"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Stage execution
 # ---------------------------------------------------------------------------
 
@@ -795,9 +1563,12 @@ def _base_metadata(
     durations: dict[str, float],
     segmentation_outputs: list[str] | None = None,
     vram: dict | None = None,
+    quality_checks: dict | None = None,
 ) -> dict:
     if vram is None:
         vram = _unavailable_vram(cfg, "monitoring not run")
+    if quality_checks is None:
+        quality_checks = skipped_quality_checks(cfg, "quality checks not run")
     return {
         "input": str(cfg.input_path),
         "dry_run": dry_run,
@@ -812,6 +1583,9 @@ def _base_metadata(
         "segmentation": _segmentation_metadata(cfg, segmentation_outputs),
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
+        # Phase 4: the only top-level key this branch adds. Phase 2 adds
+        # its peak video memory under its own separate key, "vram".
+        "quality_checks": quality_checks,
     }
 
 
@@ -843,7 +1617,17 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
                 for _source, target in expected_segmentation_outputs(cfg)
             ]
         return _write_metadata(
-            cfg, _base_metadata(cfg, True, durations, planned_outputs, vram=vram)
+            cfg,
+            _base_metadata(
+                cfg,
+                True,
+                durations,
+                planned_outputs,
+                vram=vram,
+                quality_checks=skipped_quality_checks(
+                    cfg, "dry run: no outputs were produced, so no check was run"
+                ),
+            )
         )
 
     check_tools(cfg, input_kind)
@@ -922,8 +1706,18 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     produced.replace(collision_out_path(cfg))
     print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
 
-    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict())
-    return _write_metadata(cfg, metadata)
+    # Phase 4: verify what the pipeline actually produced. Metadata is
+    # written first, with the full check results, so a failed run still
+    # leaves a readable record of exactly what was wrong. Only then does
+    # a failure raise, so the run fails loudly and is never reported as
+    # a success.
+    quality_start = time.perf_counter()
+    quality = run_quality_checks(cfg)
+    durations["quality_checks"] = time.perf_counter() - quality_start
+    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality)
+    _write_metadata(cfg, metadata)
+    ensure_quality_passed(quality)
+    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -938,7 +1732,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
             "splat2world: video or image folder -> COLMAP -> "
             "Gaussian Opacity Fields (with VRAM monitoring) -> "
             "VCAR segmentation (with --segment) -> "
-            "splat-transform collision mesh."
+            "splat-transform collision mesh -> Phase 4 quality checks."
         ),
     )
     parser.add_argument("--input-path", "--input", required=True, type=Path)
@@ -963,6 +1757,12 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--vcar-config", type=Path, default=None)
     parser.add_argument("--vcar-data-root", type=Path, default=None)
     parser.add_argument("--vcar-api-url", default="http://localhost:8000")
+    parser.add_argument("--quality-min-registered-fraction", type=float, default=0.5)
+    parser.add_argument("--quality-min-mesh-vertices", type=int, default=1000)
+    parser.add_argument("--quality-min-mesh-faces", type=int, default=1000)
+    parser.add_argument("--quality-min-gaussians", type=int, default=10000)
+    parser.add_argument("--quality-min-collision-mesh-bytes", type=int, default=1024)
+    parser.add_argument("--quality-min-segment-gaussians", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     work_dir = args.work_dir
@@ -994,6 +1794,12 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,
         vcar_api_url=args.vcar_api_url,
+        quality_min_registered_fraction=args.quality_min_registered_fraction,
+        quality_min_mesh_vertices=args.quality_min_mesh_vertices,
+        quality_min_mesh_faces=args.quality_min_mesh_faces,
+        quality_min_gaussians=args.quality_min_gaussians,
+        quality_min_collision_mesh_bytes=args.quality_min_collision_mesh_bytes,
+        quality_min_segment_gaussians=args.quality_min_segment_gaussians,
     )
     return cfg, args.dry_run
 

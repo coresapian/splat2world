@@ -1,11 +1,16 @@
 # splat2world: Setup
 
 How to prepare a machine to run the orchestrator
-(Phase 1 pipeline plus Phase 2 part 1 VRAM monitoring and Phase 3 VCAR segmentation). The orchestrator is a
+(Phase 1 pipeline plus Phase 2 part 1 VRAM monitoring, Phase 3 VCAR segmentation, and Phase 4 quality checks). The orchestrator is a
 single Python file, standard library only. Everything else in this pipeline is
 an external tool, and the orchestrator checks for each one before it starts.
 If a tool is missing, the run stops with an error naming the tool. It never
 substitutes a different tool.
+
+Phase 4 adds no new tool and nothing to install. The quality checks run
+inside `orchestrator.py` itself, using only the Python standard library,
+and read the output files the pipeline already produces (the COLMAP sparse
+model, the two PLY files, and the collision GLB) plus `metadata.json`.
 
 ## Prerequisites
 
@@ -248,6 +253,36 @@ run stops immediately and names it, before any stage runs. So the machine
 is proven ready when a real run gets past that opening check and starts
 its first stage.
 
+A dry run also does not run the Phase 4 quality checks: its
+`metadata.json` records them under `quality_checks` as skipped, with the
+reason, because a dry run produces no outputs to check. A real run runs
+the checks at the end, writes their full results into `metadata.json`
+under `quality_checks`, and fails with an error naming every failed check
+if any check fails. No extra setup, tool, or threshold file is needed for
+this; the thresholds are named settings in `orchestrator.py` and can be
+changed with the `--quality-...` command line options listed in USAGE.md.
+
+The segmentation quality check needs nothing installed either. It runs
+only on a run where segmentation was enabled (the Phase 3 stage, on its
+own branch); it reads the VCAR prompt configuration file the run used
+and the files in the output `segmentation/` folder. On a run without
+segmentation it records itself as skipped, and an empty `segmentation/`
+folder is not a failure.
+
+The mesh GLB quality check also needs nothing installed. It reads the
+header and JSON chunk of `geometry/high_quality_mesh.glb`, the primary
+mesh written by the Phase 6 conversion stage (on its own branch), and
+cross-checks its counts against the retained PLY. The conversion stage
+is not part of this branch, so on a Phase 4 only run this check fails
+by design; it is written for the merged pipeline, where the stage
+always runs.
+
+The mesh cleanup cross-check needs nothing installed either. It compares
+the exported mesh's counts against the Phase 7 cleanup stage's own
+record, when the merged pipeline hands that record to the quality
+checks. This branch has no cleanup stage, so here the cross-check
+records itself as not run and changes nothing.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |
@@ -261,3 +296,4 @@ its first stage.
 | `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |
+| Run fails at the end with a "quality checks failed" error | One or more Phase 4 checks failed on the real outputs; `metadata.json` was still written, with the failed checks recorded under `quality_checks` | Open `metadata.json`, find the entries in `quality_checks.checks` with `passed: false`, and read their `detail`, `measured`, and `thresholds`. A low registered fraction points at capture overlap; a low vertex, face, or Gaussian count points at training or mesh extraction; a bad collision GLB points at the splat-transform stage. Fix that stage and run again; do not lower a threshold just to make a bad run pass |
