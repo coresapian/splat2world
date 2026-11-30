@@ -301,6 +301,20 @@ number cannot be a true peak for this card, or the run needed memory
 the target machine does not have. Older spellings (`vram_peak_mb`,
 `peak_vram_mb`) are still accepted for pre Phase 2 metadata files.
 
+Scope note, added 2026-11-29 from the Phase 2 follow-on note: the
+bands above judge the one signal Phase 2 actually ships, a single
+whole training stage peak at 1.0 second polling. They are not the
+Phase 2b design thresholds. The richer signal Phase 2b proposes
+(peak during densification specifically, the iteration and Gaussian
+count at the peak, the frame count beside the reading, separate
+training and mesh extraction peaks, 80 percent and 92 percent green,
+amber, and red bands, and a "needs H3DGS" judgement that requires a
+pattern across 2 or more real captures) is not present in
+`phase2-vram`, is not evaluable from the `vram` key alone, and is
+not checked by this harness. It is a future extension that needs
+David's approval and new metadata fields first. No real measured
+peak exists yet on either side: there has been no 4060 Ti run.
+
 ## Known limits of the demo footage
 
 The demo footage is an outdoor drone flight (DJI Mini 4 Pro, published
