@@ -24,7 +24,9 @@ What is read, and where it comes from:
     <work>/scene/images/          extracted frames (count)
     <work>/scene/sparse/0/images.txt  COLMAP registered images (count)
 
-Phase 4's layout is settled (branch phase4-quality, commit 30a6ad2,
+Phase 4's layout is settled (branch phase4-quality, commits 30a6ad2
+and 8d568a1, the latter adding the fifth check segmentation_outputs,
+per entry skipped flags, and the segmentation summary keys),
 verified against its orchestrator.py): one top level key
 "quality_checks" with passed, skipped, reason, thresholds, checks,
 summary. See check 11 in validate_run and VALIDATION.md. The summary
@@ -552,7 +554,7 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MiB (vram.peak_mib, gof_train)"))
 
     # 11. Phase 4 quality gate (exact layout, branch phase4-quality,
-    # commit 30a6ad2, verified against its orchestrator.py).
+    # commits 30a6ad2 and 8d568a1, verified against its orchestrator.py).
     # quality_checks is the in pipeline minimum floor: the pipeline
     # writes it to metadata BEFORE raising on a failed check, so a
     # failed run still carries the record. Acceptance rule here: a
