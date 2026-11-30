@@ -117,14 +117,24 @@ everything in `metadata.json` under the single top-level key
 `quality_checks`. That key is the only top-level key Phase 4 adds; the
 Phase 2 video memory work uses its own separate key.
 
-The four always-on checks are:
+The five always-on checks are:
 
 | Check | What is measured | Pass rule (default) |
 | --- | --- | --- |
 | `colmap_registered_fraction` | Images registered in the COLMAP sparse model (`sparse/0/images.bin`, or `images.txt` in a text model) divided by images in the scene images folder | Fraction at least `0.5` |
 | `high_quality_mesh_ply` | `geometry/high_quality_mesh.ply` exists, is non-empty, parses as a PLY file, and its header vertex and face counts | At least `1000` vertices and at least `1000` faces |
+| `high_quality_mesh_glb` | `geometry/high_quality_mesh.glb` (the primary mesh, from the Phase 6 conversion stage) exists, is non-empty, is a valid GLB container, and its accessor vertex and triangle counts; plus an exact cross-check against the PLY counts | At least `1000` vertices and at least `1000` triangles, and the GLB counts equal the PLY counts exactly |
 | `splat_gaussian_count` | `visuals/scene.ply` exists, parses as a PLY file, and its header vertex count (each vertex is one Gaussian) | At least `10000` Gaussians |
 | `collision_mesh_glb` | `geometry/collision_mesh.glb` exists, its size in bytes, and its binary glTF header (magic bytes, version 2, declared length matching the file size) | At least `1024` bytes and a valid header |
+
+The GLB cross-check is exact because the Phase 6 converter never adds,
+removes, or reorders vertices, and the extracted mesh is a triangle mesh:
+a GLB whose counts differ from the retained PLY was not converted from
+this run's PLY. The conversion stage itself is Phase 6, on its own branch;
+this branch carries only the check, reading the GLB layout the converter
+writes (first mesh primitive, POSITION and index accessors). On a Phase 4
+only run there is no conversion stage, so this check fails there by
+design; it is written for the merged pipeline, where the stage always runs.
 
 Plus one conditional check:
 
@@ -150,7 +160,8 @@ skipped), `skipped` and `reason`, `thresholds` (every threshold in force),
 `checks` (one entry per check with `name`, `passed`, `skipped`, `measured`,
 `thresholds`, and a plain `detail` sentence), and `summary` (the headline
 counts: registered and extracted images and their fraction, mesh vertex
-and face counts, Gaussian count, file sizes, and, for segmentation,
+and face counts, the mesh GLB vertex and triangle counts and whether
+they match the PLY exactly, Gaussian count, file sizes, and, for segmentation,
 whether it was enabled and how many of the configured objects are
 present). A run's quality is
 readable from this alone, without opening any 3D file.

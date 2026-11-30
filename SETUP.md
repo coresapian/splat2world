@@ -164,6 +164,14 @@ and the files in the output `segmentation/` folder. On a run without
 segmentation it records itself as skipped, and an empty `segmentation/`
 folder is not a failure.
 
+The mesh GLB quality check also needs nothing installed. It reads the
+header and JSON chunk of `geometry/high_quality_mesh.glb`, the primary
+mesh written by the Phase 6 conversion stage (on its own branch), and
+cross-checks its counts against the retained PLY. The conversion stage
+is not part of this branch, so on a Phase 4 only run this check fails
+by design; it is written for the merged pipeline, where the stage
+always runs.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |

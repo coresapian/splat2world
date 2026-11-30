@@ -36,8 +36,10 @@ from orchestrator import (  # noqa: E402
     ensure_quality_passed,
     gof_mesh_path,
     images_dir,
+    mesh_glb_out_path,
     mesh_out_path,
     model_dir,
+    parse_glb_mesh_counts,
     parse_ply_header,
     run_pipeline,
     run_quality_checks,
@@ -314,6 +316,40 @@ def write_glb_fixture(path: Path, total_bytes: int = 2048,
     path.write_bytes(header + b"\x00" * max(0, total_bytes - len(header)))
 
 
+def write_glb_mesh_fixture(path: Path, vertex_count: int,
+                           triangle_count: int) -> None:
+    """Write a GLB mesh fixture in the Phase 6 converter's layout.
+
+    Header, one JSON chunk whose first mesh primitive has a POSITION
+    accessor and an index accessor, then an empty binary chunk. The
+    quality check reads counts from the accessors only, so the binary
+    chunk carries no real geometry. Unit test fixture, not pipeline data.
+    """
+    import json as _json
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "meshes": [{"primitives": [{
+            "attributes": {"POSITION": 0},
+            "indices": 1,
+            "mode": 4,
+        }]}],
+        "accessors": [
+            {"count": vertex_count},
+            {"count": triangle_count * 3},
+        ],
+    }
+    json_bytes = _json.dumps(gltf).encode("utf-8")
+    json_bytes += b" " * (-len(json_bytes) % 4)
+    total = 12 + 8 + len(json_bytes) + 8
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<4sII", b"glTF", 2, total))
+        handle.write(struct.pack("<I4s", len(json_bytes), b"JSON"))
+        handle.write(json_bytes)
+        handle.write(struct.pack("<I4s", 0, b"BIN\x00"))
+
+
 def make_good_outputs(cfg: Config, extracted: int = 10, registered: int = 9,
                       mesh_vertices: int = 5000, mesh_faces: int = 4000,
                       gaussians: int = 20000, glb_bytes: int = 2048) -> None:
@@ -327,6 +363,7 @@ def make_good_outputs(cfg: Config, extracted: int = 10, registered: int = 9,
     (model / "images.bin").write_bytes(struct.pack("<Q", registered))
     write_ply_fixture(mesh_out_path(cfg), mesh_vertices, mesh_faces,
                       ply_format="binary_little_endian")
+    write_glb_mesh_fixture(mesh_glb_out_path(cfg), mesh_vertices, mesh_faces)
     write_ply_fixture(splat_out_path(cfg), gaussians,
                       ply_format="binary_little_endian")
     write_glb_fixture(collision_out_path(cfg), glb_bytes)
@@ -441,6 +478,7 @@ class QualityCheckTests(unittest.TestCase):
                 [
                     "colmap_registered_fraction",
                     "high_quality_mesh_ply",
+                    "high_quality_mesh_glb",
                     "splat_gaussian_count",
                     "collision_mesh_glb",
                     "segmentation_outputs",
@@ -645,6 +683,93 @@ def make_segmented_outputs(cfg: Config, objects=("chair", "table"),
         segmentation_summary_out_path(cfg).write_text(
             "scene,object,score\nroom,chair,0.9\n", encoding="utf-8"
         )
+
+
+class GlbMeshCheckTests(unittest.TestCase):
+    def test_parse_glb_mesh_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh.glb"
+            write_glb_mesh_fixture(path, 1234, 567)
+            counts = parse_glb_mesh_counts(path)
+            self.assertEqual(counts["vertex_count"], 1234)
+            self.assertEqual(counts["triangle_count"], 567)
+
+    def test_parse_glb_bad_magic_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh.glb"
+            write_glb_fixture(path, 2048, magic=b"junk")
+            with self.assertRaises(ValueError):
+                parse_glb_mesh_counts(path)
+
+    def test_parse_glb_declared_length_mismatch_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mesh.glb"
+            write_glb_fixture(path, 2048, declared_length=9999)
+            with self.assertRaises(ValueError):
+                parse_glb_mesh_counts(path)
+
+    def test_glb_check_passes_and_matches_ply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_glb")
+            self.assertIs(entry["passed"], True, entry)
+            self.assertIs(entry["measured"]["counts_match"], True)
+            self.assertEqual(quality["summary"]["mesh_glb_vertex_count"], 5000)
+            self.assertEqual(quality["summary"]["mesh_glb_triangle_count"], 4000)
+            self.assertIs(quality["summary"]["mesh_counts_match"], True)
+
+    def test_glb_missing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            mesh_glb_out_path(cfg).unlink()
+            quality = run_quality_checks(cfg)
+            self.assertIs(
+                check_by_name(quality, "high_quality_mesh_glb")["passed"], False
+            )
+            self.assertIs(quality["passed"], False)
+
+    def test_glb_vertex_mismatch_with_ply_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            write_glb_mesh_fixture(mesh_glb_out_path(cfg), 4999, 4000)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_glb")
+            self.assertIs(entry["passed"], False)
+            self.assertIs(entry["measured"]["counts_match"], False)
+            self.assertIn("DO NOT match", entry["detail"])
+
+    def test_glb_triangle_mismatch_with_ply_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            write_glb_mesh_fixture(mesh_glb_out_path(cfg), 5000, 3999)
+            quality = run_quality_checks(cfg)
+            self.assertIs(
+                check_by_name(quality, "high_quality_mesh_glb")["passed"], False
+            )
+
+    def test_glb_under_floor_fails_even_when_counts_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg, mesh_vertices=500, mesh_faces=400)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_glb")
+            self.assertIs(entry["passed"], False)
+            self.assertIs(entry["measured"]["counts_match"], True)
+
+    def test_glb_malformed_json_chunk_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            mesh_glb_out_path(cfg).write_bytes(b"glTF" + b"\x00" * 64)
+            quality = run_quality_checks(cfg)
+            self.assertIs(
+                check_by_name(quality, "high_quality_mesh_glb")["passed"], False
+            )
 
 
 class SegmentationCheckTests(unittest.TestCase):

@@ -213,6 +213,15 @@ def mesh_out_path(cfg: Config) -> Path:
     return cfg.output_dir / "geometry" / "high_quality_mesh.ply"
 
 
+def mesh_glb_out_path(cfg: Config) -> Path:
+    """The primary faithful mesh in the plan's output layout: the GLB.
+
+    Same name and path as the Phase 6 branch, whose mesh_to_glb stage
+    converts the retained PLY above into this GLB.
+    """
+    return cfg.output_dir / "geometry" / "high_quality_mesh.glb"
+
+
 def splat_out_path(cfg: Config) -> Path:
     return cfg.output_dir / "visuals" / "scene.ply"
 
@@ -477,6 +486,64 @@ def parse_ply_header(path: Path) -> dict:
     }
 
 
+def parse_glb_mesh_counts(path: Path) -> dict:
+    """Vertex and triangle counts of a GLB mesh, from its own structure.
+
+    A GLB is a 12-byte header (magic "glTF", version 2, total length),
+    then a JSON chunk describing the scene, then a binary chunk (Khronos
+    glTF 2.0 specification, GLB container section). The first mesh's
+    first primitive carries the geometry: its POSITION accessor's count
+    is the vertex count, and its index accessor's count divided by 3 is
+    the triangle count (primitive mode 4, triangles, which is what the
+    Phase 6 converter writes). Raises ValueError naming the defect when
+    the container, the JSON chunk, or the mesh structure is not what a
+    converted mesh must be. Only the header and JSON chunk are read;
+    the binary chunk is never decoded.
+    """
+    data = path.read_bytes()
+    if len(data) < 20:
+        raise ValueError(f"GLB file is truncated (under 20 bytes): {path}")
+    magic, version, declared = struct.unpack_from("<4sII", data, 0)
+    if magic != b"glTF":
+        raise ValueError(f"GLB file has bad magic bytes (not glTF): {path}")
+    if version != 2:
+        raise ValueError(f"GLB file is not version 2 (found {version}): {path}")
+    if declared != len(data):
+        raise ValueError(
+            f"GLB declared length {declared} does not match file size "
+            f"{len(data)}: {path}"
+        )
+    chunk_length, chunk_type = struct.unpack_from("<I4s", data, 12)
+    if chunk_type != b"JSON":
+        raise ValueError(f"GLB first chunk is not JSON: {path}")
+    if 20 + chunk_length > len(data):
+        raise ValueError(f"GLB JSON chunk overruns the file: {path}")
+    try:
+        gltf = json.loads(data[20:20 + chunk_length])
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"GLB JSON chunk does not parse: {path}: {error}") from None
+    try:
+        primitive = gltf["meshes"][0]["primitives"][0]
+        accessors = gltf["accessors"]
+        vertex_count = accessors[primitive["attributes"]["POSITION"]]["count"]
+        index_count = accessors[primitive["indices"]]["count"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise ValueError(
+            f"GLB has no readable first mesh primitive with POSITION and "
+            f"index accessors: {path}: {error}"
+        ) from None
+    if primitive.get("mode", 4) != 4:
+        raise ValueError(
+            f"GLB first primitive is not triangles (mode "
+            f"{primitive.get('mode')}): {path}"
+        )
+    if index_count % 3 != 0:
+        raise ValueError(
+            f"GLB index count {index_count} is not divisible by 3: {path}"
+        )
+    return {"vertex_count": vertex_count, "triangle_count": index_count // 3}
+
+
 def count_colmap_registered_images(model_dir_path: Path) -> int:
     """Number of images COLMAP registered in one sparse model directory.
 
@@ -692,7 +759,74 @@ def run_quality_checks(cfg: Config) -> dict:
         )
     )
 
-    # Check 3: the trained splat exists, parses as a PLY, and carries a
+    # Check 3: the primary mesh GLB (Phase 6 mesh_to_glb stage, which is
+    # unconditional in the merged pipeline) exists, is non-empty, is a
+    # valid GLB container, and its accessor counts meet the same floors
+    # as the PLY check, because it is the same mesh in a second format.
+    # Cross-check: the GLB vertex count must equal the PLY vertex count
+    # exactly, and the GLB triangle count must equal the PLY face count
+    # exactly. The Phase 6 converter never adds, removes, or reorders
+    # vertices, and a GOF mesh is a triangle mesh, so any divergence
+    # means the GLB was not converted from the retained PLY of this run.
+    glb_path = mesh_glb_out_path(cfg)
+    glb_measured: dict = {"path": str(glb_path), "size_bytes": None,
+                          "vertex_count": None, "triangle_count": None,
+                          "ply_vertex_count": mesh_measured["vertex_count"],
+                          "ply_face_count": mesh_measured["face_count"],
+                          "counts_match": None, "error": None}
+    glb_passed = False
+    if not glb_path.is_file():
+        glb_measured["error"] = "file does not exist"
+        glb_detail = f"high-quality mesh GLB does not exist: {glb_path}"
+    elif glb_path.stat().st_size == 0:
+        glb_measured["size_bytes"] = 0
+        glb_measured["error"] = "file is empty"
+        glb_detail = f"high-quality mesh GLB is empty: {glb_path}"
+    else:
+        glb_measured["size_bytes"] = glb_path.stat().st_size
+        try:
+            counts = parse_glb_mesh_counts(glb_path)
+            glb_measured.update(counts)
+            glb_measured["counts_match"] = (
+                mesh_measured["vertex_count"] is not None
+                and counts["vertex_count"] == mesh_measured["vertex_count"]
+                and counts["triangle_count"] == mesh_measured["face_count"]
+            )
+            glb_passed = (
+                counts["vertex_count"] >= cfg.quality_min_mesh_vertices
+                and counts["triangle_count"] >= cfg.quality_min_mesh_faces
+                and glb_measured["counts_match"]
+            )
+            glb_detail = (
+                f"high-quality mesh GLB has {counts['vertex_count']} vertices "
+                f"(minimum {cfg.quality_min_mesh_vertices}) and "
+                f"{counts['triangle_count']} triangles (minimum "
+                f"{cfg.quality_min_mesh_faces}); PLY cross-check: "
+                f"{mesh_measured['vertex_count']} vertices and "
+                f"{mesh_measured['face_count']} faces, counts "
+                f"{'match exactly' if glb_measured['counts_match'] else 'DO NOT match'}"
+            )
+        except ValueError as error:
+            glb_measured["error"] = str(error)
+            glb_detail = f"high-quality mesh GLB is not a valid mesh GLB: {error}"
+    summary["mesh_glb_vertex_count"] = glb_measured["vertex_count"]
+    summary["mesh_glb_triangle_count"] = glb_measured["triangle_count"]
+    summary["mesh_glb_size_bytes"] = glb_measured["size_bytes"]
+    summary["mesh_counts_match"] = glb_measured["counts_match"]
+    checks.append(
+        _check(
+            "high_quality_mesh_glb",
+            glb_passed,
+            glb_measured,
+            {
+                "quality_min_mesh_vertices": cfg.quality_min_mesh_vertices,
+                "quality_min_mesh_faces": cfg.quality_min_mesh_faces,
+            },
+            glb_detail,
+        )
+    )
+
+    # Check 4: the trained splat exists, parses as a PLY, and carries a
     # plausible Gaussian count. In a splat PLY each vertex is one Gaussian.
     splat = splat_out_path(cfg)
     splat_measured: dict = {"path": str(splat), "size_bytes": None,
@@ -732,7 +866,7 @@ def run_quality_checks(cfg: Config) -> dict:
         )
     )
 
-    # Check 4: the collision mesh GLB exists, is large enough to hold
+    # Check 5: the collision mesh GLB exists, is large enough to hold
     # real geometry, and carries a valid binary glTF header whose stated
     # length matches the file size.
     collision = collision_out_path(cfg)
@@ -791,7 +925,7 @@ def run_quality_checks(cfg: Config) -> dict:
         )
     )
 
-    # Check 5: segmentation outputs, only on a segmentation run. The
+    # Check 6: segmentation outputs, only on a segmentation run. The
     # Phase 3 stage is opt-in (--segment): without it the segmentation
     # folder is created empty and that is NOT a failure, so this check
     # records itself as skipped. With it, every configured object must
