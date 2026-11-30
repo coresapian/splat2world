@@ -332,6 +332,45 @@ and VRAM peaks.
 | Seed points and parameters used | Seed point present from Phase 1 (`seed_pos`). One parameter gap: `fps` was used but not recorded, fixed by Phase 8. All other run parameters were already recorded | `seed_pos`, `iterations`, `resolution`, `fps`, `voxel_size`, `collision_mesh`, `matcher` |
 | VRAM peaks | Absent from the base; supplied by Phase 2 for the training stage only | `vram.peak_mib` (Phase 2), unit mebibytes |
 
+## Per-key absence table
+
+One row per key. "Absent" means the key does not appear in the file
+at all; "null" means the key appears with a JSON null value. Readers
+must treat the two differently: absence dates the file (it predates
+the owning branch), while null is a statement about that run.
+
+| Key | Owner | Real run | Dry run | Absent when |
+| --- | --- | --- | --- | --- |
+| `input` | Phase 1 | string path | same | never, on any branch |
+| `dry_run` | Phase 1 | false | true | never |
+| `iterations` | Phase 1 | integer | same | never |
+| `resolution` | Phase 1 | integer | same | never |
+| `seed_pos` | Phase 1 | string `"x,y,z"`, metres | same | never |
+| `voxel_size` | Phase 1 | number, metres | same | never |
+| `collision_mesh` | Phase 1 | `"smooth"` or `"faces"` | same | never |
+| `matcher` | Phase 1 | `"sequential"` or `"exhaustive"` | same | never |
+| `stage_durations_seconds` | Phase 1 | stage name to seconds | every planned stage at 0.0; no `prepare_images` key | never |
+| `outputs` (base five keys) | Phase 1 | path strings | same | never |
+| `output_dir` | Phase 1 | string path | same | never |
+| `fps` | Phase 8 | number | same | in pre Phase 8 files |
+| `total_duration_seconds` | Phase 8 | number, sum of stage durations | 0.0 | in pre Phase 8 files |
+| `gaussian_count` | Phase 8 | integer, PLY header vertex count of `visuals/scene.ply` | null | in pre Phase 8 files |
+| `mesh_vertex_count` | Phase 8 | integer, PLY header vertex count of the mesh PLY | null | in pre Phase 8 files |
+| `mesh_triangle_count` | Phase 8 | integer, PLY header face count of the mesh PLY | null | in pre Phase 8 files |
+| `mesh_face_count` | Phase 8 | integer, same value as `mesh_triangle_count` | null | in pre Phase 8 files |
+| `vram` | Phase 2 | object; `peak_mib` integer or null, `available` boolean | present: `available` false, `peak_mib` null, `samples` 0, reason `"dry_run: monitoring not run"` | on any branch without Phase 2 |
+| `segmentation` | Phase 3 | object; `outputs` lists copied files, `summary` path or null | present: `enabled` as configured, `outputs` planned paths or empty, `summary` null unless enabled | on any branch without Phase 3 |
+| `outputs.segmentation_dir` | Phase 3 | string path | same | on any branch without Phase 3 |
+| `quality_checks` | Phase 4 | object, `passed` boolean, `skipped` false | skipped form: `passed` null, `skipped` true, `checks` empty, `summary` empty | on any branch without Phase 4 |
+| `outputs.high_quality_mesh_glb` | Phase 6 | string path | same | on any branch without Phase 6 |
+| `outputs.high_quality_mesh_ply` | Phase 6 | string path | same | on any branch without Phase 6 |
+| `stage_durations_seconds.mesh_to_glb` | Phase 6 | number, seconds | 0.0 | on any branch without Phase 6 |
+| `mesh_cleanup` | Phase 7 | object, counts integers, `skipped` false when enabled | skipped form: before, after, and component counts null, removed counts 0 | on any branch without Phase 7 |
+| `stage_durations_seconds.mesh_cleanup` | Phase 7 | number, seconds | 0.0 | on any branch without Phase 7 |
+
+The whole file: `metadata.json` itself is absent when a stage fails
+on any branch (see the failure rule in the Phase 1 section).
+
 ## Rules for future phases
 
 1. Add new information as a new top-level key, or as a new subkey of
