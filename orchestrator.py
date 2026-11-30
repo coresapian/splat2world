@@ -659,7 +659,7 @@ def _skipped_check(name: str, measured: dict, thresholds: dict, detail: str) -> 
     }
 
 
-def run_quality_checks(cfg: Config) -> dict:
+def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
     """Run every Phase 4 check against the real outputs of a finished run.
 
     Returns the dict stored under metadata key "quality_checks": an
@@ -672,6 +672,16 @@ def run_quality_checks(cfg: Config) -> dict:
     segmentation check on a run without segmentation) records itself
     with passed=None and skipped=True, and counts toward neither the
     passes nor the failures.
+
+    mesh_cleanup is the Phase 7 cleanup stage's own result dict (the
+    value stored under metadata key "mesh_cleanup"), when the caller
+    has one. The merged pipeline's run_pipeline computes that dict for
+    its metadata and passes it here too, the same way it is passed to
+    _base_metadata on the Phase 7 branch. When it shows cleanup ran
+    (enabled and not skipped), the mesh check cross-checks its measured
+    counts against the cleanup record's after counts, and a disagreement
+    fails the mesh check. When no dict is supplied, as on this branch
+    alone, the cross-check records itself as not run.
     """
     checks: list[dict] = []
     summary: dict = {}
@@ -743,9 +753,52 @@ def run_quality_checks(cfg: Config) -> dict:
         except ValueError as error:
             mesh_measured["error"] = str(error)
             mesh_detail = f"high-quality mesh does not parse as a PLY: {error}"
+    # Cleanup cross-check (Phase 7): when the cleanup stage ran, its own
+    # record states exactly how many vertices and faces the cleaned mesh
+    # holds (vertices_after, faces_after), and cleanup rewrote this same
+    # file in place before any conversion. If the file on disk disagrees
+    # with that record, either the cleaned file is not the file that was
+    # exported, or something rewrote it after cleanup; both are real
+    # defects, so a disagreement fails this check, it does not warn.
+    mesh_measured["cleanup_vertices_after"] = (
+        mesh_cleanup.get("vertices_after") if mesh_cleanup else None
+    )
+    mesh_measured["cleanup_faces_after"] = (
+        mesh_cleanup.get("faces_after") if mesh_cleanup else None
+    )
+    if mesh_cleanup is None:
+        mesh_measured["cleanup_cross_check"] = "not_run"
+    elif mesh_cleanup.get("skipped") or not mesh_cleanup.get("enabled"):
+        mesh_measured["cleanup_cross_check"] = "skipped"
+    elif (
+        mesh_measured["vertex_count"] is not None
+        and mesh_measured["vertex_count"] == mesh_cleanup.get("vertices_after")
+        and mesh_measured["face_count"] == mesh_cleanup.get("faces_after")
+    ):
+        mesh_measured["cleanup_cross_check"] = "match"
+        mesh_detail += (
+            f"; mesh cleanup cross-check: file counts match the cleanup "
+            f"record exactly ({mesh_cleanup.get('vertices_after')} vertices, "
+            f"{mesh_cleanup.get('faces_after')} faces after cleanup)"
+        )
+    else:
+        mesh_measured["cleanup_cross_check"] = "mismatch"
+        mesh_passed = False
+        mesh_detail += (
+            f"; mesh cleanup cross-check FAILED: file holds "
+            f"{mesh_measured['vertex_count']} vertices and "
+            f"{mesh_measured['face_count']} faces, but the cleanup record "
+            f"says {mesh_cleanup.get('vertices_after')} vertices and "
+            f"{mesh_cleanup.get('faces_after')} faces after cleanup"
+        )
     summary["mesh_vertex_count"] = mesh_measured["vertex_count"]
     summary["mesh_face_count"] = mesh_measured["face_count"]
     summary["mesh_size_bytes"] = mesh_measured["size_bytes"]
+    summary["mesh_cleanup_counts_match"] = (
+        True if mesh_measured["cleanup_cross_check"] == "match"
+        else False if mesh_measured["cleanup_cross_check"] == "mismatch"
+        else None
+    )
     checks.append(
         _check(
             "high_quality_mesh_ply",
@@ -1228,6 +1281,10 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     # a failure raise, so the run fails loudly and is never reported as
     # a success.
     quality_start = time.perf_counter()
+    # In the merged pipeline this call also receives the Phase 7 cleanup
+    # result: run_quality_checks(cfg, mesh_cleanup=mesh_cleanup), the
+    # same dict that pipeline passes to its _base_metadata. This branch
+    # has no cleanup stage, so no dict exists here to pass.
     quality = run_quality_checks(cfg)
     durations["quality_checks"] = time.perf_counter() - quality_start
     metadata = _base_metadata(cfg, False, durations, quality_checks=quality)

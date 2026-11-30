@@ -172,6 +172,12 @@ is not part of this branch, so on a Phase 4 only run this check fails
 by design; it is written for the merged pipeline, where the stage
 always runs.
 
+The mesh cleanup cross-check needs nothing installed either. It compares
+the exported mesh's counts against the Phase 7 cleanup stage's own
+record, when the merged pipeline hands that record to the quality
+checks. This branch has no cleanup stage, so here the cross-check
+records itself as not run and changes nothing.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |

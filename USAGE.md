@@ -122,7 +122,7 @@ The five always-on checks are:
 | Check | What is measured | Pass rule (default) |
 | --- | --- | --- |
 | `colmap_registered_fraction` | Images registered in the COLMAP sparse model (`sparse/0/images.bin`, or `images.txt` in a text model) divided by images in the scene images folder | Fraction at least `0.5` |
-| `high_quality_mesh_ply` | `geometry/high_quality_mesh.ply` exists, is non-empty, parses as a PLY file, and its header vertex and face counts | At least `1000` vertices and at least `1000` faces |
+| `high_quality_mesh_ply` | `geometry/high_quality_mesh.ply` exists, is non-empty, parses as a PLY file, and its header vertex and face counts; plus, when the Phase 7 cleanup stage ran, an exact cross-check of those counts against the cleanup record's after counts | At least `1000` vertices and at least `1000` faces; and, when cleanup ran, the file counts equal the cleanup record's `vertices_after` and `faces_after` exactly |
 | `high_quality_mesh_glb` | `geometry/high_quality_mesh.glb` (the primary mesh, from the Phase 6 conversion stage) exists, is non-empty, is a valid GLB container, and its accessor vertex and triangle counts; plus an exact cross-check against the PLY counts | At least `1000` vertices and at least `1000` triangles, and the GLB counts equal the PLY counts exactly |
 | `splat_gaussian_count` | `visuals/scene.ply` exists, parses as a PLY file, and its header vertex count (each vertex is one Gaussian) | At least `10000` Gaussians |
 | `collision_mesh_glb` | `geometry/collision_mesh.glb` exists, its size in bytes, and its binary glTF header (magic bytes, version 2, declared length matching the file size) | At least `1024` bytes and a valid header |
@@ -135,6 +135,19 @@ this branch carries only the check, reading the GLB layout the converter
 writes (first mesh primitive, POSITION and index accessors). On a Phase 4
 only run there is no conversion stage, so this check fails there by
 design; it is written for the merged pipeline, where the stage always runs.
+
+The cleanup cross-check inside `high_quality_mesh_ply` works the same
+way: the Phase 7 cleanup stage rewrites the exported PLY in place and
+records the exact counts it left behind. When the merged pipeline hands
+that record to the quality checks, a mesh file whose counts disagree
+with the record fails the check, because either the cleaned file is not
+the file that was exported or something rewrote it after cleanup. When
+cleanup was disabled or skipped, or no record is handed over (as on this
+branch alone), the cross-check records itself as skipped or not run and
+has no effect on the result. The measured data shows the outcome as
+`cleanup_cross_check` (`match`, `mismatch`, `skipped`, or `not_run`),
+and the summary carries `mesh_cleanup_counts_match` (true, false, or
+null when the cross-check did not run).
 
 Plus one conditional check:
 

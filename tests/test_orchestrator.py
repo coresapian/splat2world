@@ -772,6 +772,87 @@ class GlbMeshCheckTests(unittest.TestCase):
             )
 
 
+def cleanup_result_fixture(vertices_after=5000, faces_after=4000,
+                           enabled=True, skipped=False):
+    """A Phase 7 mesh_cleanup result dict, in the shipped shape."""
+    return {
+        "enabled": enabled,
+        "skipped": skipped,
+        "reason": None if not skipped else "cleanup disabled",
+        "vertices_before": 6000,
+        "faces_before": 5000,
+        "vertices_after": vertices_after if not skipped else None,
+        "faces_after": faces_after if not skipped else None,
+        "thresholds": {
+            "outlier_sigma": 5.0,
+            "min_component_vertices": 10,
+            "min_component_fraction": 0.01,
+        },
+    }
+
+
+class CleanupCrossCheckTests(unittest.TestCase):
+    def test_cross_check_match_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)  # mesh PLY is 5000 vertices, 4000 faces
+            quality = run_quality_checks(cfg, mesh_cleanup=cleanup_result_fixture())
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], True, entry)
+            self.assertEqual(entry["measured"]["cleanup_cross_check"], "match")
+            self.assertIs(quality["summary"]["mesh_cleanup_counts_match"], True)
+
+    def test_cross_check_mismatch_fails_mesh_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(
+                cfg, mesh_cleanup=cleanup_result_fixture(vertices_after=4999)
+            )
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], False)
+            self.assertEqual(entry["measured"]["cleanup_cross_check"], "mismatch")
+            self.assertIs(quality["summary"]["mesh_cleanup_counts_match"], False)
+            self.assertIs(quality["passed"], False)
+            with self.assertRaises(RuntimeError) as caught:
+                ensure_quality_passed(quality)
+            self.assertIn("high_quality_mesh_ply", str(caught.exception))
+
+    def test_cross_check_skipped_when_cleanup_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(
+                cfg, mesh_cleanup=cleanup_result_fixture(skipped=True)
+            )
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], True, entry)
+            self.assertEqual(entry["measured"]["cleanup_cross_check"], "skipped")
+            self.assertIsNone(quality["summary"]["mesh_cleanup_counts_match"])
+
+    def test_cross_check_skipped_when_cleanup_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(
+                cfg,
+                mesh_cleanup=cleanup_result_fixture(enabled=False, skipped=True),
+            )
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], True, entry)
+            self.assertEqual(entry["measured"]["cleanup_cross_check"], "skipped")
+
+    def test_cross_check_not_run_without_cleanup_dict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_ply")
+            self.assertIs(entry["passed"], True, entry)
+            self.assertEqual(entry["measured"]["cleanup_cross_check"], "not_run")
+            self.assertIsNone(quality["summary"]["mesh_cleanup_counts_match"])
+
+
 class SegmentationCheckTests(unittest.TestCase):
     def _segmented_cfg(self, root: Path, objects=("chair", "table")) -> Config:
         config_path = root / "vcar_config.csv"
