@@ -64,7 +64,9 @@ Phase 1 `metadata.json` fields, verified in the code: `input`,
 Note two gaps between the plan and Phase 1 as built. The plan's output
 spec names `high_quality_mesh.glb`; Phase 1 delivers
 `high_quality_mesh.ply`, exactly as Gaussian Opacity Fields extracts
-it. This harness accepts the Phase 1 layout as built. The plan's
+it. This harness accepts the Phase 1 layout as built. (Phase 6 later
+closed the first gap: its `mesh_to_glb` stage makes the GLB the
+primary mesh and retains the PLY beside it. See check 12.) The plan's
 metadata list names Gaussian count, mesh triangle count, and video
 memory peaks; Phase 1 metadata does not contain any of those three.
 This harness derives Gaussian count and triangle count from the PLY
@@ -305,13 +307,17 @@ signal only; the header count is the measurement.
 ### 7. Mesh sanity (geometry/high_quality_mesh.ply)
 
 Measured: the file exists, starts with a valid PLY header, and the
-header gives vertex and face (triangle) counts.
+header gives vertex and face (triangle) counts. Since Phase 6 this
+PLY is the retained conversion source for the primary GLB (check
+12), a supporting record rather than the primary mesh. If the PLY
+is missing but the GLB is present, this check warns instead of
+fails; the bands below are otherwise unchanged.
 
 | Result | Condition |
 | --- | --- |
 | Pass | Valid PLY, 10,000 or more vertices and 5,000 or more faces |
-| Warn | Valid PLY, 1,000 to 9,999 vertices or 500 to 4,999 faces |
-| Fail | File missing, not a valid PLY, under 1,000 vertices, or under 500 faces |
+| Warn | Valid PLY, 1,000 to 9,999 vertices or 500 to 4,999 faces; or PLY missing while the Phase 6 GLB is present |
+| Fail | File missing (and no GLB), not a valid PLY, under 1,000 vertices, or under 500 faces |
 
 These are sanity floors, not quality scores. A mesh can clear them
 and still look wrong. That is what the human visual check is for.
@@ -451,6 +457,33 @@ above resolves that in the safe direction: a run Phase 4 failed is
 a fail here, whatever the individual file checks say. Both sets are
 reasoned defaults, not tuned on a real capture; Phase 4 says the
 same about its own thresholds.
+
+### 12. Primary mesh GLB (Phase 6)
+
+Added 2026-11-29 for Phase 6's fixed contract (branch
+`phase6-glb`, chat ef02ac0b): a `mesh_to_glb` stage after export
+converts the extracted PLY to `geometry/high_quality_mesh.glb` with
+a standard library only converter inside `orchestrator.py`, and the
+GLB becomes the primary faithful mesh. The PLY is retained beside
+it as the lossless conversion source. Metadata: `outputs` gains
+`high_quality_mesh_glb` and `high_quality_mesh_ply`, and
+`outputs.high_quality_mesh` points at the GLB; stage timings gain
+`mesh_to_glb` (the runtime check sums all stages, so it is included
+automatically).
+
+Measured: the GLB's structure and counts. A valid file has the
+`glTF` magic, version 2, a declared length equal to the file size,
+a JSON chunk first and a BIN chunk second. Vertex and face counts
+come from the accessors named by the first mesh primitive (POSITION
+count, and indices count divided by 3), and are graded on the same
+bands as check 7. Because the conversion is lossless by contract,
+the GLB counts must equal the retained PLY's header counts exactly.
+
+| Result | Condition |
+| --- | --- |
+| Pass | Valid GLB structure, counts at or above the check 7 pass bands, and counts equal to the PLY header |
+| Warn | GLB missing on a run whose metadata shows no Phase 6 indication (a pre Phase 6 run), or counts in the check 7 warn bands |
+| Fail | GLB missing on a Phase 6 indicated run (metadata carries `high_quality_mesh_glb` or a `mesh_to_glb` timing), invalid GLB structure, counts under the check 7 fail floors, or counts differing from the PLY header (conversion parity broken) |
 
 ## Known limits of the demo footage
 

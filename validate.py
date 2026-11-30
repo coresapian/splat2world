@@ -145,6 +145,55 @@ def parse_glb_header(path: Path) -> dict | None:
     return {"version": version, "length": length}
 
 
+def parse_glb_mesh_counts(path: Path) -> dict | None:
+    """Validate a GLB's structure and return its mesh counts.
+
+    Returns {'vertices': int, 'faces': int, 'declared_length': int,
+    'file_size': int} for a structurally valid binary glTF version 2
+    file (magic, declared length equal to the file size, a JSON chunk
+    first and a BIN chunk second), or None when the structure is
+    invalid or no mesh primitive counts can be read. Counts come from
+    the accessors named by the first mesh's first primitive: the
+    POSITION accessor count is the vertex count, and the indices
+    accessor count divided by 3 is the face count.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 20 or raw[:4] != b"glTF":
+        return None
+    version, declared_length = struct.unpack("<II", raw[4:12])
+    if version != 2 or declared_length != len(raw):
+        return None
+    json_length, json_type = struct.unpack("<I4s", raw[12:20])
+    if json_type != b"JSON":
+        return None
+    try:
+        document = json.loads(raw[20 : 20 + json_length])
+    except (ValueError, UnicodeDecodeError):
+        return None
+    bin_offset = 20 + json_length
+    if bin_offset + 8 > len(raw):
+        return None
+    _bin_length, bin_type = struct.unpack("<I4s", raw[bin_offset : bin_offset + 8])
+    if bin_type != b"BIN\x00":
+        return None
+    try:
+        primitive = document["meshes"][0]["primitives"][0]
+        accessors = document["accessors"]
+        vertices = int(accessors[primitive["attributes"]["POSITION"]]["count"])
+        index_count = int(accessors[primitive["indices"]]["count"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
+    return {
+        "vertices": vertices,
+        "faces": index_count // 3,
+        "declared_length": declared_length,
+        "file_size": len(raw),
+    }
+
+
 def count_colmap_registered_images(images_txt: Path) -> int | None:
     """Count images in a COLMAP text model images.txt, or None.
 
@@ -403,10 +452,18 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             else:
                 checks.append(Check("splat_sanity", FAIL, f"{detail} (fail is under {GAUSSIANS_WARN})"))
 
-    # 7. Mesh sanity.
+    # 7. Mesh sanity (the retained PLY; since Phase 6 the GLB graded
+    # in check 12 is the primary mesh and this PLY is its lossless
+    # conversion source, kept as a supporting record).
     mesh_file = output_dir / "geometry" / "high_quality_mesh.ply"
+    glb_file = output_dir / "geometry" / "high_quality_mesh.glb"
     if not mesh_file.is_file():
-        checks.append(Check("mesh_sanity", FAIL, "geometry/high_quality_mesh.ply missing"))
+        if glb_file.is_file():
+            checks.append(
+                Check("mesh_sanity", WARN, "geometry/high_quality_mesh.ply missing; the Phase 6 GLB is present and graded in check 12")
+            )
+        else:
+            checks.append(Check("mesh_sanity", FAIL, "geometry/high_quality_mesh.ply missing"))
     else:
         header = parse_ply_header(mesh_file)
         if header is None:
@@ -613,6 +670,55 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         checks.append(
             Check("quality_checks_gate", WARN, "quality_checks present but passed is neither true, false, nor skipped")
         )
+
+    # 12. Phase 6 primary mesh GLB (contract fixed by the Phase 6
+    # chat, branch phase6-glb): geometry/high_quality_mesh.glb is
+    # the primary faithful mesh, converted losslessly from the
+    # retained PLY by the mesh_to_glb stage. outputs gains
+    # high_quality_mesh_glb and high_quality_mesh_ply, and
+    # outputs.high_quality_mesh points at the GLB. A run is Phase 6
+    # indicated when its metadata carries the GLB output key or the
+    # mesh_to_glb stage timing; on such a run a missing or invalid
+    # GLB fails. A pre Phase 6 run without the GLB only warns.
+    outputs_meta = metadata.get("outputs") if metadata else None
+    durations_meta = metadata.get("stage_durations_seconds") if metadata else None
+    phase6_indicated = (
+        isinstance(outputs_meta, dict) and "high_quality_mesh_glb" in outputs_meta
+    ) or (isinstance(durations_meta, dict) and "mesh_to_glb" in durations_meta)
+    if not glb_file.is_file():
+        if phase6_indicated:
+            checks.append(
+                Check("mesh_glb", FAIL, "geometry/high_quality_mesh.glb missing on a Phase 6 indicated run")
+            )
+        else:
+            checks.append(
+                Check("mesh_glb", WARN, "geometry/high_quality_mesh.glb missing (pre Phase 6 run)")
+            )
+    else:
+        glb_counts = parse_glb_mesh_counts(glb_file)
+        if glb_counts is None:
+            checks.append(
+                Check("mesh_glb", FAIL, "high_quality_mesh.glb is not a structurally valid binary glTF version 2 file")
+            )
+        else:
+            g_vertices, g_faces = glb_counts["vertices"], glb_counts["faces"]
+            detail = f"{g_vertices} vertices, {g_faces} faces (GLB accessors)"
+            ply_header = parse_ply_header(mesh_file) if mesh_file.is_file() else None
+            parity_bad = ply_header is not None and (
+                ply_header["vertex"] != g_vertices or ply_header["face"] != g_faces
+            )
+            if parity_bad:
+                detail += (
+                    f" (PLY says {ply_header['vertex']} vertices, "
+                    f"{ply_header['face']} faces: conversion parity broken)"
+                )
+                checks.append(Check("mesh_glb", FAIL, detail))
+            elif g_vertices >= MESH_VERTICES_PASS and g_faces >= MESH_FACES_PASS:
+                checks.append(Check("mesh_glb", PASS, detail))
+            elif g_vertices >= MESH_VERTICES_WARN and g_faces >= MESH_FACES_WARN:
+                checks.append(Check("mesh_glb", WARN, f"{detail} (pass is {MESH_VERTICES_PASS}+ vertices, {MESH_FACES_PASS}+ faces)"))
+            else:
+                checks.append(Check("mesh_glb", FAIL, f"{detail} (fail is under {MESH_VERTICES_WARN} vertices or {MESH_FACES_WARN} faces)"))
 
     return report
 

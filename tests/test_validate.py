@@ -59,6 +59,37 @@ def write_glb(path: Path, total_bytes: int = 4096, version: int = 2) -> None:
     path.write_bytes(header + b"\x00" * (total_bytes - len(header)))
 
 
+def write_mesh_glb(path: Path, vertex_count: int, face_count: int) -> None:
+    """A minimal structurally valid mesh GLB (Phase 6 contract shape).
+
+    Accessor counts declare the mesh size; the BIN chunk is a stub.
+    Structural only, like the PLY fixtures: not scene data.
+    """
+    document = {
+        "asset": {"version": "2.0"},
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "accessors": [{"count": vertex_count}, {"count": face_count * 3}],
+    }
+    json_chunk = json.dumps(document).encode("utf-8")
+    json_chunk += b" " * (-len(json_chunk) % 4)
+    bin_chunk = b"\x00" * 4
+    total = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+    data = b"".join(
+        [
+            b"glTF",
+            struct.pack("<II", 2, total),
+            struct.pack("<I", len(json_chunk)),
+            b"JSON",
+            json_chunk,
+            struct.pack("<I", len(bin_chunk)),
+            b"BIN\x00",
+            bin_chunk,
+        ]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
 def good_metadata(**overrides) -> dict:
     metadata = {
         "input": "capture.mp4",
@@ -78,7 +109,11 @@ def good_metadata(**overrides) -> dict:
             "gof_extract_mesh": 300.0,
             "collision": 60.0,
         },
-        "outputs": {},
+        "outputs": {
+            "high_quality_mesh": "geometry/high_quality_mesh.glb",
+            "high_quality_mesh_glb": "geometry/high_quality_mesh.glb",
+            "high_quality_mesh_ply": "geometry/high_quality_mesh.ply",
+        },
         "output_dir": "output",
         # Phase 3's exact shape (phase3-vcar, commit 641f760): a
         # --segment run with one configured object.
@@ -149,6 +184,7 @@ def build_run(root: Path, metadata=None, with_work: bool = True) -> tuple[Path, 
     )
     write_ply(output_dir / "visuals" / "scene.ply", vertices=120000)
     write_ply(output_dir / "geometry" / "high_quality_mesh.ply", vertices=50000, faces=90000)
+    write_mesh_glb(output_dir / "geometry" / "high_quality_mesh.glb", 50000, 90000)
     write_glb(output_dir / "geometry" / "collision_mesh.glb")
     (output_dir / "geometry" / "scene.voxel.json").write_text('{"voxels": []}')
     (output_dir / "metadata.json").write_text(json.dumps(metadata or good_metadata()))
@@ -339,7 +375,8 @@ class PassingFixtureTests(unittest.TestCase):
             )
             report = validate_run(output_dir, work_dir=work_dir)
             self.assertEqual(check_status(report, "quality_checks_gate"), FAIL)
-            self.assertIn("splat_gaussian_count", report.checks[-1].detail)
+            gate = [c for c in report.checks if c.name == "quality_checks_gate"][0]
+            self.assertIn("splat_gaussian_count", gate.detail)
             self.assertEqual(report.verdict, FAIL)
             self.assertEqual(report.exit_code(), 1)
 
@@ -360,6 +397,36 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertEqual(check_status(report, "quality_checks_gate"), PASS)
             gate = [c for c in report.checks if c.name == "quality_checks_gate"][0]
             self.assertIn("1 skipped", gate.detail)
+
+    def test_mesh_glb_passes_with_parity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_glb"), PASS)
+
+    def test_mesh_glb_parity_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            write_mesh_glb(output_dir / "geometry" / "high_quality_mesh.glb", 40000, 90000)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_glb"), FAIL)
+
+    def test_mesh_glb_missing_on_phase6_run_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            (output_dir / "geometry" / "high_quality_mesh.glb").unlink()
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_glb"), FAIL)
+
+    def test_mesh_glb_missing_pre_phase6_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(outputs={})
+            )
+            (output_dir / "geometry" / "high_quality_mesh.glb").unlink()
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_glb"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
 
     def test_gate_fail_names_only_passed_false_entries(self):
         """A skipped entry (passed null) is never named as failed.
