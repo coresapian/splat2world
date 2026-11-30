@@ -101,6 +101,39 @@ When Phase 4 lands, re-check the recognised names against its actual
 metadata and add any new spelling to that list in `validate.py`. Do
 not make a Phase 4 field required until every supported run writes it.
 
+## Out of scope: the Hierarchical 3D Gaussians path (Phase 2b)
+
+Added 2026-11-29 from the Phase 2b design chat (branch
+`phase2b-design`, commit 7f4bd24, design only, no pipeline code).
+
+Every criterion in this document applies to the Phase 1 path only:
+COLMAP, then Gaussian Opacity Fields training and mesh extraction,
+then splat-transform. Hierarchical 3D Gaussians (H3DGS) is a different
+trainer, not a stage inside that path. Per the Phase 2b design, it
+consumes per camera image folders, a hierarchical mapper COLMAP
+model, and per image depth maps, and it produces per chunk splats
+plus a consolidated `merged.hier` file, and NO mesh.
+
+Two claims are therefore untested, and this harness does not assume
+either of them:
+
+1. That Gaussian Opacity Fields mesh extraction works on H3DGS
+   Gaussians.
+2. That splat-transform works on an H3DGS chunk splat.
+
+The Phase 2b recommended option includes a standalone pass or fail
+experiment for exactly those two claims, with output files kept as
+evidence, before any H3DGS mode is built. Until that experiment
+passes and David rules on the open Phase 2b decisions (which option,
+whether a viewing only large scene output is acceptable or the
+hybrid mesh is non-negotiable at every scale, coarsest acceptable
+resolution, largest intended scene, and the VRAM warn and stop
+thresholds), there are no H3DGS acceptance criteria, `merged.hier`
+and chunk splats are not graded by `validate.py`, and a run produced
+by an H3DGS mode must not be reported as passing or failing this
+document. It needs its own acceptance section, written from the
+experiment evidence.
+
 ## Acceptance table
 
 Overall verdict: FAIL if any single check fails, WARN if no check
