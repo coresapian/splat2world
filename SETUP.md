@@ -1,6 +1,6 @@
-# splat2world Phase 1: Setup
+# splat2world Setup (Phase 1 + Phase 3)
 
-How to prepare a machine to run the Phase 1 orchestrator. The orchestrator is a
+How to prepare a machine to run the orchestrator. The orchestrator is a
 single Python file, standard library only. Everything else in this pipeline is
 an external tool, and the orchestrator checks for each one before it starts.
 If a tool is missing, the run stops with an error naming the tool. It never
@@ -127,9 +127,91 @@ A collision run produces three files together: a `.voxel.json` and
 collision mesh). The orchestrator renames and places these into the output
 folder described in USAGE.md.
 
+## 5. VCAR (only for segmentation runs, with `--segment`)
+
+What it does here: segmentation. VCAR splits a trained Gaussian splat into
+per-object Gaussian subsets, with no extra training. It is only checked and
+only run when a run passes `--segment`; a Phase 1 run without that flag
+does not need VCAR at all.
+
+Read this before installing: VCAR is not a one-command automatic
+segmenter, and this setup follows its real interface, checked against its
+repository (https://github.com/DDKK0526/VCAR) on 2026-11-29.
+
+- Every object needs a prompt: a text prompt, or foreground and background
+  points, or a box, on a chosen training view. Nothing in VCAR finds all
+  objects in a scene on its own.
+- Its graphical programs (`seg_iter_gradio.py` for training views and
+  `seg_interactive_viewer.py` for free viewpoints) are driven by a person
+  in a browser. They cannot be automated by this orchestrator.
+- Its only non-interactive program is a benchmark reproduction runner,
+  `eval_utils/run_lerf_ovs.py`. That is the program the orchestrator
+  drives. It needs a prompt configuration file and a data root in VCAR's
+  own layouts (below), including ground-truth masks, because the runner
+  also evaluates each result against those masks.
+- VCAR talks to a separate SAM3 service while it runs. The service is
+  started by hand (below) and must stay running for the whole
+  segmentation stage.
+
+Install summary, following VCAR's own `Install.md`:
+
+1. Clone the repository to a location you will keep. The orchestrator
+   needs that path later, passed in as `--vcar-dir`.
+2. Create its environment. VCAR's reference environment is Linux with
+   Python 3.12, CUDA toolkit 11.8, and PyTorch 2.7.0 with CUDA 11.8.
+   Note this is a different, newer stack than the Gaussian Opacity
+   Fields environment in section 3; plan for two environments.
+3. Clone SAM3 and the upstream Gaussian Splatting repository into the
+   VCAR root, under the folder names `sam3` and `gaussiansplatting`, at
+   the revisions VCAR's `Install.md` pins, and install them and
+   `requirements.txt` in the order that file describes.
+4. Download the SAM3 weights file `sam3.pt` into `sam3/weights/` inside
+   the VCAR clone, following VCAR's `Install.md` (the weights are fetched
+   from the SAM3 model page it links, after signing in there).
+
+Verify the clone is complete by checking both entry points the batch
+path uses exist:
+
+```
+ls <path-to-VCAR-clone>/eval_utils/run_lerf_ovs.py <path-to-VCAR-clone>/sam3_segment_api.py
+```
+
+Both files should be listed. If one is missing, the clone is incomplete
+and a segmentation run will stop rather than run a partial pipeline.
+
+Before a segmentation run, start the SAM3 service from the VCAR root, in
+the VCAR environment, and leave it running:
+
+```
+python sam3_segment_api.py
+```
+
+It listens on `http://localhost:8000` by default. If it listens somewhere
+else, pass that address with `--vcar-api-url`.
+
+A segmentation run also needs two inputs prepared in VCAR's own formats:
+
+- A prompt configuration file (`--vcar-config`): a comma-separated file
+  with one row per object. Each row names `scene_name` and `object_name`
+  and carries exactly one kind of prompt: `prompt_text`, or `fg_points`
+  and `bg_points`, or a `box`, plus `first_frame_idx` for the training
+  view the prompt applies to. VCAR's `configs/lerf_ovs/README.md`
+  documents every column and its defaults.
+- A data root (`--vcar-data-root`): one folder per `scene_name` in the
+  configuration, each holding `model/` (the trained model, with
+  `cfg_args` and `point_cloud/iteration_30000/point_cloud.ply`),
+  `images/`, `sparse/0/`, and `masks/` (ground-truth masks named
+  `<object>_frame_<number>_mask.jpg`, which the runner evaluates
+  against).
+
+Not yet proven: whether a model trained by Gaussian Opacity Fields loads
+in VCAR's runner unchanged. Both are built on the same Gaussian
+Splatting data format, but no run on the target graphics card machine
+has tested this yet. Treat the first real segmentation run as that test.
+
 ## Final check
 
-With all four tools in place, first run the orchestrator in dry-run mode.
+With the Phase 1 tools in place (and VCAR too, for a segmentation run), first run the orchestrator in dry-run mode.
 It prints the full command for every stage and runs nothing, so you can
 check the paths and settings:
 
@@ -149,6 +231,9 @@ its first stage.
 | --- | --- | --- |
 | Orchestrator stops with a "tool not found" error naming `colmap`, `ffmpeg`, or `splat-transform` | That program is not installed, or it is installed but not on your path | Install it as described above, confirm its verify command works in the same terminal, then run again |
 | Orchestrator stops because `train.py` or `extract_mesh.py` is missing | The path passed as `--gof-dir` is wrong, or the GOF clone is incomplete | Check the path points at the root of the GOF clone, and re-clone or complete the clone if a file is missing |
+| A segmentation run stops because a VCAR file, the configuration file, or the data root is missing | The path passed as `--vcar-dir` is wrong, the VCAR clone is incomplete, or the `--vcar-config` / `--vcar-data-root` inputs were not prepared | Check the paths, complete the clone, and prepare the configuration and data root in VCAR's formats as section 5 describes |
+| A segmentation run stops with a segmentation error naming `--segment` and a missing option | `--segment` was passed without all three VCAR inputs | Add `--vcar-dir`, `--vcar-config`, and `--vcar-data-root`; all three are required for a segmentation run |
+| The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 5 |
 | CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |

@@ -1,4 +1,4 @@
-"""splat2world Phase 1: minimal pipeline orchestrator.
+"""splat2world Phase 1 + Phase 3: pipeline orchestrator.
 
 Pipeline (one input, end to end):
 
@@ -9,8 +9,28 @@ Pipeline (one input, end to end):
                                     extract_mesh.py)
       -> export                    (trained splat and GOF mesh copied into
                                     the output layout)
+      -> segmentation              (VCAR, only with --segment: its own
+                                    batch runner, see below)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
+
+VCAR reality check (checked against github.com/DDKK0526/VCAR on
+2026-11-29): VCAR has no command that segments every object in a scene
+automatically. Every object needs a prompt (a text prompt, or foreground
+and background points, or a box, on a chosen training view), and its only
+non-interactive entry point is a benchmark reproduction runner,
+eval_utils/run_lerf_ovs.py, which reads a prompt configuration file in
+VCAR's own comma-separated format, a data root holding the trained model,
+the source images and camera reconstruction, and ground-truth masks for
+evaluation, and writes one segment.ply per configured object plus a
+summary file. Its interactive and training-view programs are graphical
+interfaces a person drives by hand, so they cannot be automated here.
+This stage therefore drives that runner exactly as it is, with the
+caller's own configuration and data root, and copies each per-object
+segment.ply into output/segmentation/ as object_<object_name>.ply. No
+other segmenter is substituted when VCAR or its inputs are missing.
+VCAR also needs its SAM3 service (sam3_segment_api.py) already running;
+the runner talks to it at --vcar-api-url and fails if it is not there.
 
 Output layout (under --output-dir):
 
@@ -18,7 +38,10 @@ Output layout (under --output-dir):
     geometry/collision_mesh.glb     collision mesh from splat-transform
     geometry/scene.voxel.json/.bin  voxel grid written by splat-transform
     visuals/scene.ply                trained Gaussian splat
-    segmentation/                    reserved for Phase 3 (VCAR)
+    segmentation/object_*.ply        per-object Gaussian subsets from VCAR
+                                     (only when --segment is given; the
+                                     folder is created empty otherwise)
+    segmentation/lerf_ovs_summary.csv  VCAR runner summary (with --segment)
     metadata.json                    inputs, parameters, stage timings,
                                      output file paths
 
@@ -29,7 +52,8 @@ appear, raises RuntimeError immediately. Nothing is substituted, skipped,
 or retried with a different tool.
 
 Standard library only. The external tools (COLMAP, ffmpeg, a Gaussian
-Opacity Fields checkout, and splat-transform) are invoked as subprocesses
+Opacity Fields checkout, VCAR when segmentation is requested, and
+splat-transform) are invoked as subprocesses
 and must already be installed on the machine that runs this script
 (the target machine is an RTX 4060 Ti 16 GB box; this file itself is
 platform-independent).
@@ -38,7 +62,9 @@ platform-independent).
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -74,12 +100,23 @@ class Config:
     voxel_size: float = 0.05
     collision_mesh: str = "smooth"
     matcher: str = "sequential"
+    segment: bool = False
+    vcar_dir: Path | None = None
+    vcar_config: Path | None = None
+    vcar_data_root: Path | None = None
+    vcar_api_url: str = "http://localhost:8000"
 
     def __post_init__(self) -> None:
         self.input_path = Path(self.input_path)
         self.output_dir = Path(self.output_dir)
         self.work_dir = Path(self.work_dir)
         self.gof_dir = Path(self.gof_dir)
+        if self.vcar_dir is not None:
+            self.vcar_dir = Path(self.vcar_dir)
+        if self.vcar_config is not None:
+            self.vcar_config = Path(self.vcar_config)
+        if self.vcar_data_root is not None:
+            self.vcar_data_root = Path(self.vcar_data_root)
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +188,28 @@ def collision_out_path(cfg: Config) -> Path:
     return cfg.output_dir / "geometry" / "collision_mesh.glb"
 
 
+def segmentation_out_dir(cfg: Config) -> Path:
+    return cfg.output_dir / "segmentation"
+
+
+def vcar_staging_dir(cfg: Config) -> Path:
+    """Where the VCAR runner writes, inside the work folder.
+
+    The runner writes <scene>/<object>/segment.ply under this folder plus
+    its summary file at the top; the pipeline then copies the promised
+    files into output/segmentation/.
+    """
+    return cfg.work_dir / "vcar_output"
+
+
+def vcar_summary_staging_path(cfg: Config) -> Path:
+    return vcar_staging_dir(cfg) / "lerf_ovs_summary.csv"
+
+
+def segmentation_summary_out_path(cfg: Config) -> Path:
+    return segmentation_out_dir(cfg) / "lerf_ovs_summary.csv"
+
+
 def metadata_path(cfg: Config) -> Path:
     return cfg.output_dir / "metadata.json"
 
@@ -161,6 +220,7 @@ def output_paths(cfg: Config) -> dict[str, str]:
         "high_quality_mesh": str(mesh_out_path(cfg)),
         "collision_mesh": str(collision_out_path(cfg)),
         "scene_splat": str(splat_out_path(cfg)),
+        "segmentation_dir": str(segmentation_out_dir(cfg)),
         "voxel_json": str(voxel_out_path(cfg)),
         "metadata": str(metadata_path(cfg)),
     }
@@ -273,6 +333,125 @@ def build_collision_command(cfg: Config) -> list[str]:
     ]
 
 
+def _require_vcar_settings(cfg: Config) -> None:
+    """Segmentation needs all three VCAR inputs; name any that are missing."""
+    missing = []
+    if cfg.vcar_dir is None:
+        missing.append("--vcar-dir")
+    if cfg.vcar_config is None:
+        missing.append("--vcar-config")
+    if cfg.vcar_data_root is None:
+        missing.append("--vcar-data-root")
+    if missing:
+        raise ValueError(
+            "segmentation (--segment) requires " + ", ".join(missing)
+        )
+
+
+def build_vcar_command(cfg: Config) -> list[str]:
+    """VCAR: its own LERF-OVS batch runner, run with cwd=cfg.vcar_dir.
+
+    This is the only non-interactive program VCAR ships. It reads the
+    prompt configuration file and the data root (trained model, source
+    images and camera reconstruction, ground-truth masks) and writes one
+    segment.ply per configured object under the staging folder.
+    """
+    _require_vcar_settings(cfg)
+    return [
+        cfg.python_bin,
+        "eval_utils/run_lerf_ovs.py",
+        "--config",
+        str(cfg.vcar_config),
+        "--data-root",
+        str(cfg.vcar_data_root),
+        "--output",
+        str(vcar_staging_dir(cfg)),
+        "--api-url",
+        cfg.vcar_api_url,
+    ]
+
+
+def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
+    """(scene_name, object_name) for every row of the VCAR configuration.
+
+    The configuration format is VCAR's own: one row per object, with at
+    least scene_name and object_name columns (the prompt columns are the
+    runner's business, not this file's). A row without either name raises
+    ValueError, because its output file could not be named or found.
+    """
+    _require_vcar_settings(cfg)
+    targets: list[tuple[str, str]] = []
+    with open(cfg.vcar_config, newline="", encoding="utf-8-sig") as handle:
+        for row_index, row in enumerate(csv.DictReader(handle)):
+            scene = (row.get("scene_name") or "").strip()
+            obj = (row.get("object_name") or "").strip()
+            if not scene or not obj:
+                raise ValueError(
+                    f"VCAR configuration row {row_index + 2} is missing "
+                    f"scene_name or object_name: {cfg.vcar_config}"
+                )
+            targets.append((scene, obj))
+    if not targets:
+        raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
+    return targets
+
+
+def expected_segmentation_outputs(cfg: Config) -> list[tuple[Path, Path]]:
+    """(runner output, pipeline output) for every configured object."""
+    return [
+        (
+            vcar_staging_dir(cfg) / scene / obj / "segment.ply",
+            segmentation_out_dir(cfg) / f"object_{obj}.ply",
+        )
+        for scene, obj in read_vcar_targets(cfg)
+    ]
+
+
+def copy_segmentation_outputs(cfg: Config) -> list[str]:
+    """Copy every VCAR per-object file into output/segmentation/.
+
+    A configured object whose segment.ply did not appear, or a missing
+    runner summary, raises RuntimeError. Nothing is skipped silently.
+    Returns the pipeline output paths, in configuration order.
+    """
+    outputs: list[str] = []
+    for source, target in expected_segmentation_outputs(cfg):
+        if not source.is_file():
+            raise RuntimeError(
+                f"expected output missing after VCAR segmentation: {source}"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        print(f"[export] VCAR object: {source} -> {target}", flush=True)
+        outputs.append(str(target))
+    summary = vcar_summary_staging_path(cfg)
+    if not summary.is_file():
+        raise RuntimeError(
+            f"expected output missing after VCAR segmentation: {summary}"
+        )
+    shutil.copy2(summary, segmentation_summary_out_path(cfg))
+    print(
+        f"[export] VCAR summary: {summary} -> {segmentation_summary_out_path(cfg)}",
+        flush=True,
+    )
+    return outputs
+
+
+def _vcar_env(cfg: Config) -> dict[str, str]:
+    """Environment for the VCAR runner, following VCAR's own setup notes.
+
+    VCAR documents PYTHONPATH as its root plus its gaussiansplatting
+    folder for its programs; the batch runner imports both packages.
+    """
+    env = dict(os.environ)
+    roots = [str(cfg.vcar_dir), str(cfg.vcar_dir / "gaussiansplatting")]
+    existing = env.get("PYTHONPATH")
+    if existing:
+        roots.append(existing)
+    env["PYTHONPATH"] = os.pathsep.join(roots)
+    return env
+
+
 # ---------------------------------------------------------------------------
 # Input classification and tool checks
 # ---------------------------------------------------------------------------
@@ -325,6 +504,25 @@ def check_tools(cfg: Config, input_kind: str) -> None:
                 f"required tool not found: Gaussian Opacity Fields {script} "
                 f"(looked for {candidate})"
             )
+    if cfg.segment:
+        _require_vcar_settings(cfg)
+        for script in ("eval_utils/run_lerf_ovs.py", "sam3_segment_api.py"):
+            candidate = cfg.vcar_dir / script
+            if not candidate.is_file():
+                raise FileNotFoundError(
+                    f"required tool not found: VCAR {script} "
+                    f"(looked for {candidate})"
+                )
+        if not cfg.vcar_config.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: VCAR configuration file "
+                f"(looked for {cfg.vcar_config})"
+            )
+        if not cfg.vcar_data_root.is_dir():
+            raise FileNotFoundError(
+                f"required tool not found: VCAR data root "
+                f"(looked for {cfg.vcar_data_root})"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +530,12 @@ def check_tools(cfg: Config, input_kind: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _run(stage: str, command: list[str], cwd: Path | None = None) -> float:
+def _run(
+    stage: str,
+    command: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> float:
     """Run one command with visible progress. Returns elapsed seconds.
 
     check semantics are handled manually so a failure raises RuntimeError
@@ -340,7 +543,7 @@ def _run(stage: str, command: list[str], cwd: Path | None = None) -> float:
     """
     print(f"[{stage}] $ {shlex.join(command)}", flush=True)
     start = time.perf_counter()
-    result = subprocess.run(command, cwd=cwd)
+    result = subprocess.run(command, cwd=cwd, env=env)
     elapsed = time.perf_counter() - start
     if result.returncode != 0:
         raise RuntimeError(
@@ -361,6 +564,8 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
     train_cmd, extract_cmd = build_gof_commands(cfg)
     stages.append(("gof_train", train_cmd, cfg.gof_dir))
     stages.append(("gof_extract_mesh", extract_cmd, cfg.gof_dir))
+    if cfg.segment:
+        stages.append(("vcar_segmentation", build_vcar_command(cfg), cfg.vcar_dir))
     stages.append(("collision", build_collision_command(cfg), None))
     return stages
 
@@ -378,7 +583,27 @@ def _write_metadata(cfg: Config, metadata: dict) -> dict:
     return metadata
 
 
-def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> dict:
+def _segmentation_metadata(
+    cfg: Config, outputs: list[str] | None = None
+) -> dict:
+    return {
+        "enabled": cfg.segment,
+        "config": str(cfg.vcar_config) if cfg.vcar_config else None,
+        "data_root": str(cfg.vcar_data_root) if cfg.vcar_data_root else None,
+        "api_url": cfg.vcar_api_url,
+        "outputs": outputs or [],
+        "summary": (
+            str(segmentation_summary_out_path(cfg)) if cfg.segment else None
+        ),
+    }
+
+
+def _base_metadata(
+    cfg: Config,
+    dry_run: bool,
+    durations: dict[str, float],
+    segmentation_outputs: list[str] | None = None,
+) -> dict:
     return {
         "input": str(cfg.input_path),
         "dry_run": dry_run,
@@ -389,6 +614,7 @@ def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> d
         "collision_mesh": cfg.collision_mesh,
         "matcher": cfg.matcher,
         "stage_durations_seconds": durations,
+        "segmentation": _segmentation_metadata(cfg, segmentation_outputs),
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
     }
@@ -400,7 +626,7 @@ def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> d
 
 
 def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
-    """Run the Phase 1 pipeline (or, with dry_run, only print the plan).
+    """Run the pipeline (or, with dry_run, only print the plan).
 
     Returns the metadata dict that is also written to
     <output_dir>/metadata.json.
@@ -414,7 +640,15 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         for stage, command, _cwd in planned:
             print(f"[{stage}] would run: {shlex.join(command)}", flush=True)
         durations = {stage: 0.0 for stage, _cmd, _cwd in planned}
-        return _write_metadata(cfg, _base_metadata(cfg, True, durations))
+        planned_outputs: list[str] = []
+        if cfg.segment and cfg.vcar_config is not None and cfg.vcar_config.is_file():
+            planned_outputs = [
+                str(target)
+                for _source, target in expected_segmentation_outputs(cfg)
+            ]
+        return _write_metadata(
+            cfg, _base_metadata(cfg, True, durations, planned_outputs)
+        )
 
     check_tools(cfg, input_kind)
 
@@ -433,11 +667,13 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             shutil.copy2(image, images_dir(cfg) / image.name)
         durations["prepare_images"] = time.perf_counter() - start
 
-    # Every planned stage except collision runs first: the collision
-    # command reads the exported splat (output/visuals/scene.ply), which
-    # only exists after the export copy below.
+    # Every planned stage except collision and segmentation runs first:
+    # the collision command reads the exported splat
+    # (output/visuals/scene.ply), which only exists after the export copy
+    # below, and segmentation is ordered after mesh extraction and before
+    # collision by the plan, in the block after the export copy.
     for stage, command, cwd in planned:
-        if stage == "collision":
+        if stage in ("collision", "vcar_segmentation"):
             continue
         durations[stage] = _run(stage, command, cwd=cwd)
 
@@ -450,6 +686,16 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             raise RuntimeError(f"expected output missing after training: {label}: {source}")
         shutil.copy2(source, target)
         print(f"[export] {label}: {source} -> {target}", flush=True)
+
+    segmentation_outputs: list[str] = []
+    if cfg.segment:
+        vcar_stage, vcar_command, vcar_cwd = next(
+            entry for entry in planned if entry[0] == "vcar_segmentation"
+        )
+        durations[vcar_stage] = _run(
+            vcar_stage, vcar_command, cwd=vcar_cwd, env=_vcar_env(cfg)
+        )
+        segmentation_outputs = copy_segmentation_outputs(cfg)
 
     collision_stage, collision_command, collision_cwd = next(
         entry for entry in planned if entry[0] == "collision"
@@ -467,7 +713,7 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     produced.replace(collision_out_path(cfg))
     print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
 
-    metadata = _base_metadata(cfg, False, durations)
+    metadata = _base_metadata(cfg, False, durations, segmentation_outputs)
     return _write_metadata(cfg, metadata)
 
 
@@ -480,8 +726,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser = argparse.ArgumentParser(
         prog="orchestrator",
         description=(
-            "splat2world Phase 1: video or image folder -> COLMAP -> "
-            "Gaussian Opacity Fields -> splat-transform collision mesh."
+            "splat2world: video or image folder -> COLMAP -> Gaussian "
+            "Opacity Fields -> VCAR segmentation (with --segment) -> "
+            "splat-transform collision mesh."
         ),
     )
     parser.add_argument("--input-path", "--input", required=True, type=Path)
@@ -499,6 +746,11 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--voxel-size", type=float, default=0.05)
     parser.add_argument("--collision-mesh", default="smooth", choices=("smooth", "faces"))
     parser.add_argument("--matcher", default="sequential", choices=("sequential", "exhaustive"))
+    parser.add_argument("--segment", action="store_true")
+    parser.add_argument("--vcar-dir", type=Path, default=None)
+    parser.add_argument("--vcar-config", type=Path, default=None)
+    parser.add_argument("--vcar-data-root", type=Path, default=None)
+    parser.add_argument("--vcar-api-url", default="http://localhost:8000")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     work_dir = args.work_dir
@@ -523,6 +775,11 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         voxel_size=args.voxel_size,
         collision_mesh=args.collision_mesh,
         matcher=args.matcher,
+        segment=args.segment,
+        vcar_dir=args.vcar_dir,
+        vcar_config=args.vcar_config,
+        vcar_data_root=args.vcar_data_root,
+        vcar_api_url=args.vcar_api_url,
     )
     return cfg, args.dry_run
 

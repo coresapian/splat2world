@@ -1,4 +1,4 @@
-"""Unit tests for the splat2world Phase 1 orchestrator.
+"""Unit tests for the splat2world orchestrator (Phase 1 + Phase 3 VCAR).
 
 Standard library ``unittest`` only. These tests pin the command-building
 interface and the dry-run behaviour of ``orchestrator``; they never run
@@ -9,6 +9,7 @@ Run from the repo root with:  python -m unittest discover -s tests
 
 import json
 import sys
+from unittest import mock
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,17 +22,25 @@ for _candidate in (_HERE, _HERE.parent):
     if str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
 
+import orchestrator  # noqa: E402
 from orchestrator import (  # noqa: E402
     Config,
     build_collision_command,
     build_colmap_commands,
     build_frame_extract_command,
     build_gof_commands,
+    build_vcar_command,
+    check_tools,
+    copy_segmentation_outputs,
+    expected_segmentation_outputs,
     gof_mesh_path,
     model_dir,
+    read_vcar_targets,
     run_pipeline,
     scene_dir,
+    segmentation_out_dir,
     splat_path,
+    vcar_staging_dir,
 )
 
 
@@ -257,6 +266,220 @@ class RunPipelineTests(unittest.TestCase):
             cfg.gof_dir.mkdir(parents=True)  # empty: no train.py inside
             with self.assertRaises(FileNotFoundError):
                 run_pipeline(cfg, dry_run=False)
+
+
+VCAR_CONFIG_TEXT = (
+    "scene_name,object_name,prompt_text,first_frame_idx\n"
+    "room,chair,chair,0\n"
+    "room,table,table,0\n"
+)
+
+
+def make_vcar_cfg(root: Path, **overrides) -> Config:
+    """A Config with segmentation on and all VCAR inputs under root."""
+    vcar_dir = root / "vcar"
+    config_path = root / "vcar-config.csv"
+    config_path.write_text(VCAR_CONFIG_TEXT)
+    values = dict(
+        segment=True,
+        vcar_dir=vcar_dir,
+        vcar_config=config_path,
+        vcar_data_root=root / "vcar-data",
+    )
+    values.update(overrides)
+    return make_cfg(root, **values)
+
+
+class VcarConfigTests(unittest.TestCase):
+    def test_vcar_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertIs(cfg.segment, False)
+            self.assertIsNone(cfg.vcar_dir)
+            self.assertIsNone(cfg.vcar_config)
+            self.assertIsNone(cfg.vcar_data_root)
+            self.assertEqual(cfg.vcar_api_url, "http://localhost:8000")
+
+
+class VcarCommandTests(unittest.TestCase):
+    def test_vcar_command_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_vcar_cfg(root)
+            command = build_vcar_command(cfg)
+            self.assertEqual(command[0], cfg.python_bin)
+            self.assertIn("eval_utils/run_lerf_ovs.py", command)
+            self.assertEqual(arg_value(command, "--config"), str(cfg.vcar_config))
+            self.assertEqual(
+                arg_value(command, "--data-root"), str(cfg.vcar_data_root)
+            )
+            self.assertEqual(
+                arg_value(command, "--output"), str(vcar_staging_dir(cfg))
+            )
+            self.assertEqual(
+                arg_value(command, "--api-url"), "http://localhost:8000"
+            )
+
+    def test_vcar_command_uses_configured_api_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_vcar_cfg(Path(tmp), vcar_api_url="http://localhost:9999")
+            command = build_vcar_command(cfg)
+            self.assertEqual(arg_value(command, "--api-url"), "http://localhost:9999")
+
+    def test_vcar_command_missing_settings_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), segment=True)
+            with self.assertRaises(ValueError) as caught:
+                build_vcar_command(cfg)
+            self.assertIn("--vcar-dir", str(caught.exception))
+
+
+class VcarTargetTests(unittest.TestCase):
+    def test_read_vcar_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_vcar_cfg(Path(tmp))
+            self.assertEqual(
+                read_vcar_targets(cfg), [("room", "chair"), ("room", "table")]
+            )
+
+    def test_read_vcar_targets_missing_name_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_vcar_cfg(root)
+            cfg.vcar_config.write_text("scene_name,object_name\nroom,\n")
+            with self.assertRaises(ValueError):
+                read_vcar_targets(cfg)
+
+    def test_expected_segmentation_outputs_land_in_segmentation_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_vcar_cfg(Path(tmp))
+            pairs = expected_segmentation_outputs(cfg)
+            self.assertEqual(len(pairs), 2)
+            for source, target in pairs:
+                self.assertTrue(str(source).startswith(str(vcar_staging_dir(cfg))))
+                self.assertTrue(str(source).endswith("segment.ply"))
+                self.assertEqual(target.parent, segmentation_out_dir(cfg))
+            self.assertEqual(
+                [target.name for _source, target in pairs],
+                ["object_chair.ply", "object_table.ply"],
+            )
+
+
+class VcarCopyTests(unittest.TestCase):
+    def _stage_fake_runner_output(self, cfg, objects=("chair", "table")):
+        for obj in objects:
+            segment = vcar_staging_dir(cfg) / "room" / obj / "segment.ply"
+            segment.parent.mkdir(parents=True, exist_ok=True)
+            segment.write_bytes(b"fake-segment-" + obj.encode())
+        summary = vcar_staging_dir(cfg) / "lerf_ovs_summary.csv"
+        summary.write_text("scene_name,object_name,status\n")
+
+    def test_copy_segmentation_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_vcar_cfg(Path(tmp))
+            self._stage_fake_runner_output(cfg)
+            outputs = copy_segmentation_outputs(cfg)
+            self.assertEqual(
+                outputs,
+                [
+                    str(segmentation_out_dir(cfg) / "object_chair.ply"),
+                    str(segmentation_out_dir(cfg) / "object_table.ply"),
+                ],
+            )
+            self.assertEqual(
+                (segmentation_out_dir(cfg) / "object_chair.ply").read_bytes(),
+                b"fake-segment-chair",
+            )
+            self.assertTrue(
+                (segmentation_out_dir(cfg) / "lerf_ovs_summary.csv").is_file()
+            )
+
+    def test_copy_segmentation_outputs_missing_segment_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_vcar_cfg(Path(tmp))
+            self._stage_fake_runner_output(cfg, objects=("chair",))
+            with self.assertRaises(RuntimeError):
+                copy_segmentation_outputs(cfg)
+
+
+class VcarCheckToolsTests(unittest.TestCase):
+    def _cfg_with_gof(self, root: Path) -> Config:
+        cfg = make_vcar_cfg(root)
+        cfg.gof_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.gof_dir / "train.py").write_text("")
+        (cfg.gof_dir / "extract_mesh.py").write_text("")
+        return cfg
+
+    def test_check_tools_missing_vcar_raises_file_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg_with_gof(Path(tmp))
+            cfg.vcar_dir.mkdir(parents=True)  # empty: no VCAR scripts inside
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("VCAR", str(caught.exception))
+
+    def test_check_tools_missing_vcar_config_raises_file_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg_with_gof(Path(tmp))
+            runner = cfg.vcar_dir / "eval_utils" / "run_lerf_ovs.py"
+            runner.parent.mkdir(parents=True)
+            runner.write_text("")
+            (cfg.vcar_dir / "sam3_segment_api.py").write_text("")
+            cfg.vcar_data_root.mkdir(parents=True)
+            cfg.vcar_config.unlink()
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("VCAR configuration", str(caught.exception))
+
+
+class VcarDryRunTests(unittest.TestCase):
+    def test_dry_run_with_segmentation_plans_stage_and_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_vcar_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["segmentation"]["enabled"], True)
+            self.assertEqual(
+                result["segmentation"]["outputs"],
+                [
+                    str(segmentation_out_dir(cfg) / "object_chair.ply"),
+                    str(segmentation_out_dir(cfg) / "object_table.ply"),
+                ],
+            )
+            stages = list(result["stage_durations_seconds"])
+            self.assertIn("vcar_segmentation", stages)
+            self.assertLess(
+                stages.index("gof_extract_mesh"), stages.index("vcar_segmentation")
+            )
+            self.assertLess(stages.index("vcar_segmentation"), stages.index("collision"))
+            # A dry run runs nothing: no VCAR staging output is produced.
+            self.assertFalse(vcar_staging_dir(cfg).exists())
+
+    def test_dry_run_without_segmentation_has_no_vcar_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["segmentation"]["enabled"], False)
+            self.assertNotIn(
+                "vcar_segmentation", result["stage_durations_seconds"]
+            )
 
 
 if __name__ == "__main__":
