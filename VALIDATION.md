@@ -134,6 +134,35 @@ by an H3DGS mode must not be reported as passing or failing this
 document. It needs its own acceptance section, written from the
 experiment evidence.
 
+Planned shape of that future section, recorded 2026-11-29 from the
+Phase 2b reply, so the work is planned without changing the harness
+now (Phase 2b explicitly said: do not change the harness until David
+rules):
+
+1. A chunked run cannot pass the Phase 1 profile by construction,
+   and the Phase 1 profile must not be loosened to fit it. The
+   proposed chunked stage names, from the H3DGS authors' own
+   scripts, are: `h3dgs_generate_colmap` (hierarchical mapper,
+   replaces `colmap_mapper`), `h3dgs_generate_chunks`,
+   `h3dgs_generate_depth`, `h3dgs_scaffold_train`,
+   `h3dgs_chunk_train` (per chunk), `h3dgs_hierarchy_build` (per
+   chunk), `h3dgs_hierarchy_optimize` (per chunk, their train_post
+   at 15,000 iterations), and `h3dgs_consolidate`. There is no
+   `gof_train` and no `gof_extract_mesh` in that mode, and collision
+   is at best per chunk, not the single Phase 1 `collision` stage.
+2. The future profile is keyed off the mode recorded in metadata:
+   a run declares its mode, and the grader applies the profile for
+   that mode. No mode field exists in Phase 1 metadata yet; adding
+   one is part of building the chunked mode, not of this harness.
+3. The future profile needs its own runtime expectation, set from a
+   real measured chunked run on the 4060 Ti, not extrapolated. The
+   Phase 1 bands (pass 4 hours or less, fail over 8 hours) would
+   reject a working chunked run: the H3DGS authors' own toy example
+   (1,500 images, 2 chunks) took about 313 minutes in total (47
+   calibration, 95 chunk generation, 171 optimization) on an RTX
+   A6000 with 48 GB, and a 16 GB 4060 Ti running chunks serially is
+   expected to exceed 8 hours on a real scene.
+
 ## Acceptance table
 
 Overall verdict: FAIL if any single check fails, WARN if no check
