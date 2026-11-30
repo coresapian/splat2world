@@ -1,0 +1,291 @@
+"""Unit tests for the splat2world Phase 5 validation harness.
+
+Standard library ``unittest`` only. Fixture folders built here are
+structural only: PLY and GLB headers and a metadata file, with padded
+bodies and no scene imagery. They prove the checker applies
+VALIDATION.md correctly. They are not pipeline validation evidence;
+acceptance evidence must come from a real capture or a known published
+dataset (see VALIDATION.md).
+
+Run from the repo root with:  python -m unittest discover -s tests
+"""
+
+import io
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+for _candidate in (_HERE, _HERE.parent):
+    if str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from validate import (  # noqa: E402
+    FAIL,
+    PASS,
+    WARN,
+    count_colmap_registered_images,
+    main,
+    parse_glb_header,
+    parse_ply_header,
+    validate_run,
+)
+
+
+def write_ply(path: Path, vertices: int, faces: int = 0, total_bytes: int = 2048) -> None:
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        f"element vertex {vertices}\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        f"element face {faces}\n"
+        "property list uchar int vertex_indices\n"
+        "end_header\n"
+    ).encode("ascii")
+    body = b"\x00" * max(0, total_bytes - len(header))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + body)
+
+
+def write_glb(path: Path, total_bytes: int = 4096, version: int = 2) -> None:
+    header = b"glTF" + struct.pack("<II", version, total_bytes)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header + b"\x00" * (total_bytes - len(header)))
+
+
+def good_metadata(**overrides) -> dict:
+    metadata = {
+        "input": "capture.mp4",
+        "dry_run": False,
+        "iterations": 30000,
+        "resolution": 2,
+        "seed_pos": "0,1.6,0",
+        "voxel_size": 0.05,
+        "collision_mesh": "smooth",
+        "matcher": "sequential",
+        "stage_durations_seconds": {
+            "frame_extract": 10.0,
+            "colmap_feature_extractor": 60.0,
+            "colmap_sequential_matcher": 60.0,
+            "colmap_mapper": 120.0,
+            "gof_train": 3600.0,
+            "gof_extract_mesh": 300.0,
+            "collision": 60.0,
+        },
+        "outputs": {},
+        "output_dir": "output",
+    }
+    metadata.update(overrides)
+    return metadata
+
+
+def build_run(root: Path, metadata=None, with_work: bool = True) -> tuple[Path, Path]:
+    """A passing fixture run under root. Returns (output_dir, work_dir)."""
+    output_dir = root / "output"
+    work_dir = root / "output-work"
+    (output_dir / "geometry").mkdir(parents=True)
+    (output_dir / "visuals").mkdir(parents=True)
+    (output_dir / "segmentation").mkdir(parents=True)
+    (output_dir / "segmentation" / "object_1.ply").write_bytes(b"ply\nend_header\n")
+    write_ply(output_dir / "visuals" / "scene.ply", vertices=120000)
+    write_ply(output_dir / "geometry" / "high_quality_mesh.ply", vertices=50000, faces=90000)
+    write_glb(output_dir / "geometry" / "collision_mesh.glb")
+    (output_dir / "geometry" / "scene.voxel.json").write_text('{"voxels": []}')
+    (output_dir / "metadata.json").write_text(json.dumps(metadata or good_metadata()))
+    if with_work:
+        images = work_dir / "scene" / "images"
+        images.mkdir(parents=True)
+        for index in range(60):
+            (images / f"frame_{index:06d}.jpg").write_bytes(b"\xff\xd8\xff")
+        sparse = work_dir / "scene" / "sparse" / "0"
+        sparse.mkdir(parents=True)
+        lines = ["# COLMAP text model fixture"]
+        for index in range(57):  # 57 of 60 registered = 95 percent
+            lines.append(f"{index + 1} 1 0 0 0 0 0 0 1 frame_{index:06d}.jpg")
+            lines.append("")
+        (sparse / "images.txt").write_text("\n".join(lines))
+    return output_dir, work_dir
+
+
+def check_status(report, name: str) -> str:
+    for check in report.checks:
+        if check.name == name:
+            return check.status
+    raise AssertionError(f"no check named {name}")
+
+
+class ParserTests(unittest.TestCase):
+    def test_parse_ply_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.ply"
+            write_ply(path, vertices=1234, faces=567)
+            header = parse_ply_header(path)
+            self.assertEqual(header["vertex"], 1234)
+            self.assertEqual(header["face"], 567)
+            self.assertEqual(header["format"], "binary_little_endian")
+
+    def test_parse_ply_header_rejects_non_ply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.ply"
+            path.write_bytes(b"not a ply file at all")
+            self.assertIsNone(parse_ply_header(path))
+
+    def test_parse_glb_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.glb"
+            write_glb(path, total_bytes=2048)
+            header = parse_glb_header(path)
+            self.assertEqual(header["version"], 2)
+            self.assertEqual(header["length"], 2048)
+
+    def test_count_colmap_registered_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "images.txt"
+            path.write_text("# comment\n1 1 0 0 0 0 0 0 1 a.jpg\n\n2 1 0 0 0 0 0 0 1 b.jpg\n0.1 0.2 3\n")
+            self.assertEqual(count_colmap_registered_images(path), 2)
+
+
+class PassingFixtureTests(unittest.TestCase):
+    def test_passing_fixture_has_no_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertNotEqual(report.verdict, FAIL)
+            self.assertEqual(report.exit_code(), 0)
+            self.assertEqual(check_status(report, "metadata"), PASS)
+            self.assertEqual(check_status(report, "frames_extracted"), PASS)
+            self.assertEqual(check_status(report, "colmap_registration"), PASS)
+            self.assertEqual(check_status(report, "training_completion"), PASS)
+            self.assertEqual(check_status(report, "splat_sanity"), PASS)
+            self.assertEqual(check_status(report, "mesh_sanity"), PASS)
+            self.assertEqual(check_status(report, "collision_mesh"), PASS)
+            self.assertEqual(check_status(report, "segmentation"), PASS)
+            # No Phase 2 VRAM field in a Phase 1 style metadata: warn only.
+            self.assertEqual(check_status(report, "vram_peak"), WARN)
+            self.assertEqual(report.verdict, WARN)
+
+    def test_full_pass_with_vram_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(vram_peak_mb=12000)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(report.verdict, PASS)
+            self.assertEqual(report.exit_code(), 0)
+
+    def test_no_work_folder_warns_on_frames_and_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, _work = build_run(Path(tmp), with_work=False)
+            report = validate_run(output_dir, work_dir=Path(tmp) / "nope")
+            self.assertEqual(check_status(report, "frames_extracted"), WARN)
+            self.assertEqual(check_status(report, "colmap_registration"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
+
+
+class FailingFixtureTests(unittest.TestCase):
+    def test_failing_fixture(self):
+        """Missing collision mesh, tiny splat and mesh, dry run metadata."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output_dir = root / "output"
+            (output_dir / "geometry").mkdir(parents=True)
+            (output_dir / "visuals").mkdir(parents=True)
+            (output_dir / "segmentation").mkdir(parents=True)
+            write_ply(output_dir / "visuals" / "scene.ply", vertices=100)
+            write_ply(output_dir / "geometry" / "high_quality_mesh.ply", vertices=10, faces=5)
+            (output_dir / "metadata.json").write_text(
+                json.dumps(good_metadata(dry_run=True))
+            )
+            report = validate_run(output_dir, work_dir=root / "no-work")
+            self.assertEqual(report.verdict, FAIL)
+            self.assertEqual(report.exit_code(), 1)
+            self.assertEqual(check_status(report, "metadata"), FAIL)
+            self.assertEqual(check_status(report, "splat_sanity"), FAIL)
+            self.assertEqual(check_status(report, "mesh_sanity"), FAIL)
+            self.assertEqual(check_status(report, "collision_mesh"), FAIL)
+
+    def test_missing_metadata_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp) / "output"
+            output_dir.mkdir()
+            report = validate_run(output_dir)
+            self.assertEqual(check_status(report, "metadata"), FAIL)
+            self.assertEqual(report.verdict, FAIL)
+
+    def test_missing_stage_timing_fails_training(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = good_metadata()["stage_durations_seconds"]
+            del durations["gof_train"]
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(stage_durations_seconds=durations)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "training_completion"), FAIL)
+
+    def test_low_registration_rate_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            sparse = work_dir / "scene" / "sparse" / "0" / "images.txt"
+            lines = ["# fixture"]
+            for index in range(30):  # 30 of 60 = 50 percent
+                lines.append(f"{index + 1} 1 0 0 0 0 0 0 1 frame_{index:06d}.jpg")
+                lines.append("")
+            sparse.write_text("\n".join(lines))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "colmap_registration"), FAIL)
+
+    def test_vram_over_card_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(vram_peak_mb=20000)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "vram_peak"), FAIL)
+            self.assertEqual(report.verdict, FAIL)
+
+    def test_bad_glb_header_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            write_glb(output_dir / "geometry" / "collision_mesh.glb", version=1)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "collision_mesh"), FAIL)
+
+
+class CliTests(unittest.TestCase):
+    def test_main_exit_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main([str(output_dir), "--work-dir", str(work_dir)]), 0
+                )
+            (output_dir / "geometry" / "collision_mesh.glb").unlink()
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main([str(output_dir), "--work-dir", str(work_dir)]), 1
+                )
+
+    def test_main_missing_folder_is_code_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(main([str(Path(tmp) / "nope")]), 2)
+
+    def test_main_json_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = main([str(output_dir), "--work-dir", str(work_dir), "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(buffer.getvalue())
+            self.assertIn(payload["verdict"], (PASS, WARN))
+            self.assertTrue(payload["checks"])
+
+
+if __name__ == "__main__":
+    unittest.main()

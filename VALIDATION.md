@@ -1,0 +1,325 @@
+# splat2world Phase 5: Validation and Acceptance Criteria
+
+This document is the acceptance definition for one splat2world pipeline
+run. It says, in plain English and with numbers, what is measured, and
+what counts as pass, warn, and fail for each measurement.
+
+The companion script `validate.py` applies this document automatically.
+It reads a finished run's output folder (and, when available, its work
+folder), prints a one page verdict, and exits with a non-zero code on a
+fail. A human still does the visual checks listed at the end. No script
+can judge whether a mesh looks like the real place.
+
+Phase 5 in the engineering plan says: validate on real captures and
+tune parameters for the RTX 4060 Ti 16 GB. This document and script are
+the harness for that work. They are not the validation result itself.
+The real end to end validation is still pending a set up 4060 Ti
+machine. See "Status" at the end.
+
+## Standing rule on test data
+
+Acceptance evidence must come from a real capture or a known published
+dataset. Self generated test images and self generated test scenes do
+not count as validation evidence, ever.
+
+The first real capture for this harness is the published SplatScene
+sample training footage already in the repo working tree:
+
+```
+captures/dji-mini4pro-video.mp4
+885,958,944 bytes
+SHA-256 bd143078d08f59baf45a3ce898e6e6dcdc51bfb3afab8c2c7b0e49a8276851c2
+Source: SplatScene published sample, DJI Mini 4 Pro flight footage
+```
+
+The unit tests for `validate.py` use small structural fixture folders
+(headers and metadata only, no scene imagery). Those fixtures prove the
+checker works. They are not validation evidence for the pipeline.
+
+## What a run produces (Phase 1 layout, verified in orchestrator.py)
+
+```
+output/
+  geometry/
+    high_quality_mesh.ply    faithful mesh from Gaussian Opacity Fields
+    collision_mesh.glb       collision mesh from splat-transform
+    scene.voxel.json         voxel grid the collision mesh was built from
+    scene.voxel.bin          companion voxel data, when written
+  visuals/
+    scene.ply                trained Gaussian splat
+  segmentation/              reserved in Phase 1, per object files in Phase 3
+  metadata.json
+
+work folder (beside the output folder, named <output>-work by default):
+  scene/images/              frames extracted from the video
+  scene/sparse/0/            COLMAP sparse model (cameras, images, points)
+  model/                     Gaussian Opacity Fields model
+```
+
+Phase 1 `metadata.json` fields, verified in the code: `input`,
+`dry_run`, `iterations`, `resolution`, `seed_pos`, `voxel_size`,
+`collision_mesh`, `matcher`, `stage_durations_seconds`, `outputs`,
+`output_dir`.
+
+Note two gaps between the plan and Phase 1 as built. The plan's output
+spec names `high_quality_mesh.glb`; Phase 1 delivers
+`high_quality_mesh.ply`, exactly as Gaussian Opacity Fields extracts
+it. This harness accepts the Phase 1 layout as built. The plan's
+metadata list names Gaussian count, mesh triangle count, and video
+memory peaks; Phase 1 metadata does not contain any of those three.
+This harness derives Gaussian count and triangle count from the PLY
+file headers instead, and treats video memory as a warn when absent.
+
+## Dependency on Phase 4 (not settled yet)
+
+Phase 4 adds quality checks and richer metadata on its own branch
+(`phase4-quality`, chat bdc59f7d-3a85-4c31-992b-4018cf162c8d). At the
+time this harness was written, that branch had not diverged from
+Phase 1 (both at d76f5ed), so the exact new field names are NOT
+settled yet. This is the one open dependency.
+
+To stay safe, `validate.py` does not require any Phase 4 field. It:
+
+1. Reads every value it needs from files that already exist in
+   Phase 1 (PLY headers, the GLB header, the voxel JSON, the COLMAP
+   text model, and the Phase 1 metadata fields above).
+2. If richer fields ARE present, uses them. Recognised names, searched
+   at the top level of `metadata.json` and inside any nested object:
+   `frames_extracted`, `registered_images`, `registration_rate`,
+   `gaussian_count`, `mesh_triangle_count`, `mesh_face_count`,
+   `vram_peak_mb`, `peak_vram_mb`. Phase 2 video memory fields are
+   recognised the same way.
+3. Warns, never fails, when an optional richer field is absent.
+
+When Phase 4 lands, re-check the recognised names against its actual
+metadata and add any new spelling to that list in `validate.py`. Do
+not make a Phase 4 field required until every supported run writes it.
+
+## Acceptance table
+
+Overall verdict: FAIL if any single check fails, WARN if no check
+fails but at least one warns, PASS only if every check passes.
+
+Exit code from `validate.py`: 0 for PASS or WARN, 1 for FAIL, 2 when
+the output folder itself cannot be read at all.
+
+### 1. Metadata present and real
+
+Measured: `metadata.json` exists, parses as JSON, and its `dry_run`
+field is `false`.
+
+| Result | Condition |
+| --- | --- |
+| Pass | File exists, parses, `dry_run` is false |
+| Fail | File missing or unparsable, or `dry_run` is true |
+
+A dry run proves the command plan only. It is never acceptance
+evidence.
+
+### 2. Frames extracted
+
+Measured: number of image files in the work folder at
+`scene/images/`, or `frames_extracted` in metadata when the work
+folder is not supplied. At the default 2 frames per second, 50 frames
+is about 25 seconds of video, the minimum that gives COLMAP enough
+overlap for a small scene.
+
+| Result | Condition |
+| --- | --- |
+| Pass | 50 or more frames |
+| Warn | 20 to 49 frames, or the count cannot be verified |
+| Fail | Fewer than 20 frames |
+
+### 3. COLMAP registration rate
+
+Measured: registered images divided by extracted frames, times 100.
+Registered images are counted from the COLMAP text model at
+`scene/sparse/0/images.txt` in the work folder when present, or taken
+from `registered_images` / `registration_rate` in metadata. If only
+the binary model (`images.bin`) is present, the rate cannot be read
+by a standard library script and this check warns.
+
+| Result | Condition |
+| --- | --- |
+| Pass | 90 percent or more registered |
+| Warn | 75 to 89.9 percent, or the rate cannot be verified |
+| Fail | Below 75 percent |
+
+Below 75 percent the sparse model is missing whole parts of the
+capture path. The trained result cannot be trusted to cover the scene.
+
+### 4. Training completion
+
+Measured: `iterations` in metadata, plus the stage timings in
+`stage_durations_seconds`. The stages `colmap_mapper`, `gof_train`,
+`gof_extract_mesh`, and `collision` must each be present with a
+duration greater than zero.
+
+| Result | Condition |
+| --- | --- |
+| Pass | 30,000 iterations and all four stages present and timed |
+| Warn | 7,000 to 29,999 iterations, all four stages present and timed |
+| Fail | Under 7,000 iterations, or any of the four stages missing or timed at zero |
+
+30,000 is the Phase 1 default and the value the plan's example
+commands use. 7,000 is the usual early checkpoint in Gaussian
+splatting training; below it the splat and mesh are not converged
+enough to judge.
+
+### 5. Run time
+
+Measured: sum of all values in `stage_durations_seconds`, in seconds.
+
+| Result | Condition |
+| --- | --- |
+| Pass | Greater than zero and 4 hours (14,400 seconds) or less |
+| Warn | Over 4 hours and 8 hours (28,800 seconds) or less |
+| Fail | Over 8 hours, or no timings at all |
+
+Four hours is a generous budget for one room to building scale scene
+at 30,000 iterations on a 4060 Ti. Over 8 hours means something is
+wrong with the capture size, the resolution setting, or the machine,
+and the run should be investigated rather than accepted.
+
+### 6. Splat sanity (visuals/scene.ply)
+
+Measured: the file exists, starts with a valid PLY header, and the
+header's vertex count is the Gaussian count. File size is a supporting
+signal only; the header count is the measurement.
+
+| Result | Condition |
+| --- | --- |
+| Pass | Valid PLY, 50,000 or more Gaussians |
+| Warn | Valid PLY, 10,000 to 49,999 Gaussians |
+| Fail | File missing, not a valid PLY, or under 10,000 Gaussians |
+
+### 7. Mesh sanity (geometry/high_quality_mesh.ply)
+
+Measured: the file exists, starts with a valid PLY header, and the
+header gives vertex and face (triangle) counts.
+
+| Result | Condition |
+| --- | --- |
+| Pass | Valid PLY, 10,000 or more vertices and 5,000 or more faces |
+| Warn | Valid PLY, 1,000 to 9,999 vertices or 500 to 4,999 faces |
+| Fail | File missing, not a valid PLY, under 1,000 vertices, or under 500 faces |
+
+These are sanity floors, not quality scores. A mesh can clear them
+and still look wrong. That is what the human visual check is for.
+
+### 8. Collision mesh presence
+
+Measured: `geometry/collision_mesh.glb` exists and starts with the
+binary glTF header (magic `glTF`, version 2). The companion
+`geometry/scene.voxel.json` must exist and parse as JSON.
+
+| Result | Condition |
+| --- | --- |
+| Pass | Collision GLB valid and at least 1,024 bytes, voxel JSON present and valid |
+| Warn | Collision GLB valid but under 1,024 bytes, or voxel JSON missing or invalid |
+| Fail | Collision GLB missing, or its header is not binary glTF version 2 |
+
+Presence and format only. Walkability is a separate question, and for
+the demo footage it is not a fair test. See the next section.
+
+### 9. Segmentation
+
+Measured: files matching `*.ply` inside `segmentation/`.
+
+| Result | Condition |
+| --- | --- |
+| Pass | At least one per object PLY file |
+| Warn | Folder exists but is empty |
+| Fail | Folder missing |
+
+An empty folder warns rather than fails because Phase 1 reserves the
+folder without filling it, and a run can be accepted for geometry and
+collision before Phase 3 segmentation lands. Once Phase 3 is merged,
+this warn should be revisited.
+
+### 10. Peak video memory (VRAM), once Phase 2 lands
+
+Measured: peak video memory in megabytes from metadata, when Phase 2
+writes it (`vram_peak_mb`, `peak_vram_mb`, or a nested equivalent).
+The card is an RTX 4060 Ti with 16 GB, which is 16,384 MB.
+
+| Result | Condition |
+| --- | --- |
+| Pass | Reported, and 15,000 MB or less |
+| Warn | Not reported yet, or 15,001 to 16,384 MB |
+| Fail | Over 16,384 MB |
+
+Not reported warns rather than fails until Phase 2 lands, because
+Phase 1 metadata has no video memory field at all. Over the physical
+card size fails because the number cannot be a true peak for this
+card, or the run needed memory the target machine does not have.
+
+## Known limits of the demo footage
+
+The demo footage is an outdoor drone flight (DJI Mini 4 Pro, published
+SplatScene sample). The pipeline's collision stage is written for
+interiors: splat-transform is seeded at `0,1.6,0` (eye height at the
+origin, a point inside a room) and carves navigable space out of the
+voxel grid from that seed.
+
+Fair expectations for a demo footage run:
+
+1. Frame extraction, COLMAP, training, mesh extraction, and splat
+   export are all fair to judge at the full thresholds above. Outdoor
+   flight with good forward overlap is a normal COLMAP workload.
+2. Collision mesh PRESENCE and FORMAT are fair to judge (check 8).
+   Collision mesh WALKABILITY is not. There is no room, no floor at
+   the seed point, and no interior navigable volume in an aerial
+   outdoor scene. A carved result that looks odd, or a cluster filter
+   that keeps an unexpected connected component, does not by itself
+   fail the demo run. Walkability acceptance waits for a real
+   interior iPhone capture.
+3. Segmentation is not part of the demo expectation. The folder is
+   expected to be empty (warn, check 9) until Phase 3 lands.
+4. Scale is uncalibrated. A drone flight carries no reliable metre
+   scale for this pipeline, so voxel size (0.05) and seed height
+   (1.6) are nominal numbers for the demo, not physical claims.
+5. Nothing about the demo run proves the interior use case. The plan's
+   success criteria (walkable collision mesh with no major holes in
+   navigable areas, segmented objects that can be isolated, clean
+   import into Blender and Unreal Engine) still require a real
+   interior iPhone 15 Pro Max capture on the 4060 Ti machine.
+
+## Human checks (required for acceptance, not in the script)
+
+A run is accepted only when the script verdict is PASS or WARN with
+every warn explained, AND a human confirms all of these:
+
+1. The high quality mesh, opened in Blender, recognisably matches the
+   captured space, with no major missing surfaces in the main area.
+2. The splat, opened in a PLY viewer or in Unreal Engine, recognisably
+   matches the captured space and is not a cloud of floaters.
+3. For an interior capture only: the collision mesh, imported into
+   Unreal Engine, is walkable end to end with no major holes in
+   navigable areas.
+4. Both the mesh and the splat import with no errors in Blender and
+   in Unreal Engine.
+
+## How to run the harness
+
+```
+python validate.py output
+python validate.py output --work-dir output-work
+python validate.py output --json
+```
+
+With no `--work-dir`, the script looks for the default work folder
+beside the output folder (`<output>-work`) and uses it when present.
+Without any work folder, checks 2 and 3 warn as "cannot be verified"
+and the rest of the verdict still stands.
+
+## Status
+
+1. This document and `validate.py` are Phase 5's harness, proven by
+   unit tests on fixture folders, including a failing fixture.
+2. The full pipeline has NOT been run end to end on the demo video.
+   No 4060 Ti machine is set up yet. The real end to end validation,
+   and any parameter tuning that follows from it, is still pending
+   that machine.
+3. Open dependency: Phase 4's richer metadata field names are not
+   settled yet. See "Dependency on Phase 4" above.

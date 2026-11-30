@@ -1,0 +1,496 @@
+"""splat2world Phase 5: validation harness.
+
+Reads a finished pipeline run's output folder (and, when available, its
+work folder) and prints a one page verdict against VALIDATION.md.
+
+    python validate.py <output-dir> [--work-dir <work-dir>] [--json]
+
+Exit code: 0 for PASS or WARN, 1 for FAIL, 2 when the output folder
+itself cannot be read at all.
+
+Standard library only. No fallbacks in the house sense: a missing
+required output is a FAIL naming the file, never a substituted check.
+
+What is read, and where it comes from:
+
+    metadata.json                 Phase 1 fields (see orchestrator.py),
+                                  plus richer Phase 2 / Phase 4 fields
+                                  when present (recognised, not required)
+    visuals/scene.ply             PLY header vertex count = Gaussian count
+    geometry/high_quality_mesh.ply  PLY header vertex and face counts
+    geometry/collision_mesh.glb   binary glTF header (magic, version)
+    geometry/scene.voxel.json     must exist and parse as JSON
+    segmentation/*.ply            per object files (Phase 3)
+    <work>/scene/images/          extracted frames (count)
+    <work>/scene/sparse/0/images.txt  COLMAP registered images (count)
+
+The Phase 4 field names are not settled yet (see VALIDATION.md,
+"Dependency on Phase 4"). Every richer field below is optional: when
+present it is used, when absent the file based check runs instead or
+the check warns. Nothing Phase 4 related is required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+PASS = "PASS"
+WARN = "WARN"
+FAIL = "FAIL"
+
+# Thresholds. Every number here is stated in VALIDATION.md; keep the two
+# in sync when either changes.
+FRAMES_PASS = 50
+FRAMES_WARN = 20
+REGISTRATION_PASS = 90.0
+REGISTRATION_WARN = 75.0
+ITERATIONS_PASS = 30000
+ITERATIONS_WARN = 7000
+RUNTIME_PASS_SECONDS = 4 * 60 * 60
+RUNTIME_WARN_SECONDS = 8 * 60 * 60
+GAUSSIANS_PASS = 50000
+GAUSSIANS_WARN = 10000
+MESH_VERTICES_PASS = 10000
+MESH_VERTICES_WARN = 1000
+MESH_FACES_PASS = 5000
+MESH_FACES_WARN = 500
+COLLISION_PASS_BYTES = 1024
+VRAM_PASS_MB = 15000
+VRAM_CARD_MB = 16384
+
+REQUIRED_STAGES = ("colmap_mapper", "gof_train", "gof_extract_mesh", "collision")
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
+
+
+@dataclass
+class Check:
+    name: str
+    status: str
+    detail: str
+
+
+@dataclass
+class Report:
+    output_dir: str
+    checks: list[Check] = field(default_factory=list)
+
+    @property
+    def verdict(self) -> str:
+        if any(check.status == FAIL for check in self.checks):
+            return FAIL
+        if any(check.status == WARN for check in self.checks):
+            return WARN
+        return PASS
+
+    def exit_code(self) -> int:
+        return 1 if self.verdict == FAIL else 0
+
+
+# ---------------------------------------------------------------------------
+# Small parsers (pure, standard library only)
+# ---------------------------------------------------------------------------
+
+
+def parse_ply_header(path: Path) -> dict | None:
+    """Return {'vertex': int, 'face': int, 'format': str} or None.
+
+    Reads only the header (up to end_header, capped). A file that does
+    not start with the PLY magic, or has no end_header in the first
+    64 KB, is not a PLY this harness can judge and returns None.
+    """
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(65536)
+    except OSError:
+        return None
+    if not raw.startswith(b"ply"):
+        return None
+    header_end = raw.find(b"end_header")
+    if header_end == -1:
+        return None
+    header = raw[:header_end].decode("ascii", errors="replace")
+    result: dict = {"vertex": 0, "face": 0, "format": ""}
+    for line in header.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "format":
+            result["format"] = parts[1]
+        if len(parts) == 3 and parts[0] == "element":
+            if parts[1] == "vertex":
+                result["vertex"] = int(parts[2]) if parts[2].isdigit() else 0
+            if parts[1] == "face":
+                result["face"] = int(parts[2]) if parts[2].isdigit() else 0
+    return result
+
+
+def parse_glb_header(path: Path) -> dict | None:
+    """Return {'version': int, 'length': int} for a binary glTF, or None."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(12)
+    except OSError:
+        return None
+    if len(raw) < 12 or raw[:4] != b"glTF":
+        return None
+    version, length = struct.unpack("<II", raw[4:12])
+    return {"version": version, "length": length}
+
+
+def count_colmap_registered_images(images_txt: Path) -> int | None:
+    """Count images in a COLMAP text model images.txt, or None.
+
+    Format: comment lines start with '#'; each image takes two lines
+    (the image line, then its points line, which may be empty).
+    """
+    try:
+        lines = images_txt.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    count = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index].strip()
+        index += 1
+        if not line or line.startswith("#"):
+            continue
+        count += 1
+        index += 1  # skip the points line for this image
+    return count
+
+
+def find_number(data: object, names: tuple[str, ...]) -> float | None:
+    """First numeric value whose key is in names, searching nested dicts."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in names and isinstance(value, (int, float)):
+                return float(value)
+        for value in data.values():
+            found = find_number(value, names)
+            if found is not None:
+                return found
+    return None
+
+
+def find_vram_peak_mb(metadata: dict) -> float | None:
+    """Peak VRAM in MB from any recognised spelling, or None.
+
+    Recognised: an exact key in the preferred list, or any key that
+    mentions both vram (or gpu memory) and peak / max.
+    """
+    exact = find_number(metadata, ("vram_peak_mb", "peak_vram_mb", "vram_max_mb"))
+    if exact is not None:
+        return exact
+
+    def walk(data: object) -> float | None:
+        if isinstance(data, dict):
+            for key, value in data.items():
+                lowered = key.lower()
+                if (
+                    isinstance(value, (int, float))
+                    and ("vram" in lowered or "gpu_memory" in lowered)
+                    and ("peak" in lowered or "max" in lowered)
+                ):
+                    return float(value)
+            for value in data.values():
+                found = walk(value)
+                if found is not None:
+                    return found
+        return None
+
+    return walk(metadata)
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+
+def _default_work_dir(output_dir: Path) -> Path:
+    name = output_dir.name or "output"
+    return output_dir.parent / f"{name}-work"
+
+
+def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
+    output_dir = Path(output_dir)
+    report = Report(output_dir=str(output_dir))
+    checks = report.checks
+
+    if work_dir is None:
+        candidate = _default_work_dir(output_dir)
+        if candidate.is_dir():
+            work_dir = candidate
+    if work_dir is not None:
+        work_dir = Path(work_dir)
+
+    # 1. Metadata present and real.
+    metadata: dict = {}
+    metadata_file = output_dir / "metadata.json"
+    if not metadata_file.is_file():
+        checks.append(Check("metadata", FAIL, "metadata.json missing"))
+    else:
+        try:
+            metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata.json is not a JSON object")
+        except (ValueError, OSError) as error:
+            checks.append(Check("metadata", FAIL, f"metadata.json unreadable: {error}"))
+            metadata = {}
+        else:
+            if metadata.get("dry_run") is True:
+                checks.append(
+                    Check("metadata", FAIL, "metadata.json is a dry run, not a real run")
+                )
+            else:
+                checks.append(Check("metadata", PASS, "metadata.json present, real run"))
+
+    durations = metadata.get("stage_durations_seconds")
+    if not isinstance(durations, dict):
+        durations = {}
+
+    # 2. Frames extracted.
+    frames: int | None = None
+    if work_dir is not None and (work_dir / "scene" / "images").is_dir():
+        frames = sum(
+            1
+            for entry in (work_dir / "scene" / "images").iterdir()
+            if entry.is_file() and entry.suffix.lower() in IMAGE_SUFFIXES
+        )
+    if frames is None:
+        from_metadata = find_number(metadata, ("frames_extracted", "frame_count"))
+        if from_metadata is not None:
+            frames = int(from_metadata)
+    if frames is None:
+        checks.append(
+            Check("frames_extracted", WARN, "cannot be verified (no work folder, no metadata field)")
+        )
+    elif frames >= FRAMES_PASS:
+        checks.append(Check("frames_extracted", PASS, f"{frames} frames"))
+    elif frames >= FRAMES_WARN:
+        checks.append(Check("frames_extracted", WARN, f"{frames} frames (pass is {FRAMES_PASS}+)"))
+    else:
+        checks.append(Check("frames_extracted", FAIL, f"{frames} frames (fail is under {FRAMES_WARN})"))
+
+    # 3. COLMAP registration rate.
+    rate: float | None = None
+    rate_detail = ""
+    if work_dir is not None:
+        for sparse_model in sorted((work_dir / "scene" / "sparse").glob("*")):
+            images_txt = sparse_model / "images.txt"
+            if images_txt.is_file():
+                registered = count_colmap_registered_images(images_txt)
+                if registered is not None and frames:
+                    rate = 100.0 * registered / frames
+                    rate_detail = f"{registered} of {frames} images registered"
+                break
+    if rate is None:
+        from_metadata = find_number(metadata, ("registration_rate",))
+        registered_meta = find_number(metadata, ("registered_images",))
+        if from_metadata is not None:
+            rate = from_metadata
+            rate_detail = f"rate from metadata: {rate:.1f} percent"
+        elif registered_meta is not None and frames:
+            rate = 100.0 * registered_meta / frames
+            rate_detail = f"{int(registered_meta)} of {frames} images registered (metadata)"
+    if rate is None:
+        checks.append(
+            Check("colmap_registration", WARN, "cannot be verified (no COLMAP text model, no metadata field)")
+        )
+    elif rate >= REGISTRATION_PASS:
+        checks.append(Check("colmap_registration", PASS, f"{rate:.1f} percent, {rate_detail}"))
+    elif rate >= REGISTRATION_WARN:
+        checks.append(Check("colmap_registration", WARN, f"{rate:.1f} percent, {rate_detail}"))
+    else:
+        checks.append(Check("colmap_registration", FAIL, f"{rate:.1f} percent, {rate_detail}"))
+
+    # 4. Training completion.
+    iterations = metadata.get("iterations")
+    missing_stages = [
+        stage
+        for stage in REQUIRED_STAGES
+        if not isinstance(durations.get(stage), (int, float)) or durations[stage] <= 0
+    ]
+    if not isinstance(iterations, (int, float)):
+        checks.append(Check("training_completion", FAIL, "metadata has no iteration count"))
+    elif missing_stages:
+        checks.append(
+            Check(
+                "training_completion",
+                FAIL,
+                f"stage timings missing or zero for: {', '.join(missing_stages)}",
+            )
+        )
+    elif iterations >= ITERATIONS_PASS:
+        checks.append(Check("training_completion", PASS, f"{int(iterations)} iterations, all stages timed"))
+    elif iterations >= ITERATIONS_WARN:
+        checks.append(
+            Check("training_completion", WARN, f"{int(iterations)} iterations (pass is {ITERATIONS_PASS})")
+        )
+    else:
+        checks.append(
+            Check("training_completion", FAIL, f"{int(iterations)} iterations (fail is under {ITERATIONS_WARN})")
+        )
+
+    # 5. Run time.
+    total_seconds = sum(
+        value for value in durations.values() if isinstance(value, (int, float))
+    )
+    if total_seconds <= 0:
+        checks.append(Check("run_time", FAIL, "no stage timings in metadata"))
+    elif total_seconds <= RUNTIME_PASS_SECONDS:
+        checks.append(Check("run_time", PASS, f"total stage time {total_seconds:.0f}s"))
+    elif total_seconds <= RUNTIME_WARN_SECONDS:
+        checks.append(Check("run_time", WARN, f"total stage time {total_seconds:.0f}s (pass is 4h or less)"))
+    else:
+        checks.append(Check("run_time", FAIL, f"total stage time {total_seconds:.0f}s (fail is over 8h)"))
+
+    # 6. Splat sanity.
+    splat_file = output_dir / "visuals" / "scene.ply"
+    gaussians = find_number(metadata, ("gaussian_count",))
+    if not splat_file.is_file():
+        checks.append(Check("splat_sanity", FAIL, "visuals/scene.ply missing"))
+    else:
+        header = parse_ply_header(splat_file)
+        if header is None:
+            checks.append(Check("splat_sanity", FAIL, "visuals/scene.ply is not a valid PLY"))
+        else:
+            count = header["vertex"]
+            if gaussians is not None and int(gaussians) != count:
+                detail = f"{count} Gaussians in PLY header, metadata says {int(gaussians)}"
+            else:
+                detail = f"{count} Gaussians"
+            if count >= GAUSSIANS_PASS:
+                checks.append(Check("splat_sanity", PASS, detail))
+            elif count >= GAUSSIANS_WARN:
+                checks.append(Check("splat_sanity", WARN, f"{detail} (pass is {GAUSSIANS_PASS}+)"))
+            else:
+                checks.append(Check("splat_sanity", FAIL, f"{detail} (fail is under {GAUSSIANS_WARN})"))
+
+    # 7. Mesh sanity.
+    mesh_file = output_dir / "geometry" / "high_quality_mesh.ply"
+    if not mesh_file.is_file():
+        checks.append(Check("mesh_sanity", FAIL, "geometry/high_quality_mesh.ply missing"))
+    else:
+        header = parse_ply_header(mesh_file)
+        if header is None:
+            checks.append(Check("mesh_sanity", FAIL, "high_quality_mesh.ply is not a valid PLY"))
+        else:
+            vertices, faces = header["vertex"], header["face"]
+            detail = f"{vertices} vertices, {faces} faces"
+            if vertices >= MESH_VERTICES_PASS and faces >= MESH_FACES_PASS:
+                checks.append(Check("mesh_sanity", PASS, detail))
+            elif vertices >= MESH_VERTICES_WARN and faces >= MESH_FACES_WARN:
+                checks.append(Check("mesh_sanity", WARN, f"{detail} (pass is {MESH_VERTICES_PASS}+ vertices, {MESH_FACES_PASS}+ faces)"))
+            else:
+                checks.append(Check("mesh_sanity", FAIL, f"{detail} (fail is under {MESH_VERTICES_WARN} vertices or {MESH_FACES_WARN} faces)"))
+
+    # 8. Collision mesh presence.
+    collision_file = output_dir / "geometry" / "collision_mesh.glb"
+    voxel_file = output_dir / "geometry" / "scene.voxel.json"
+    voxel_ok = False
+    if voxel_file.is_file():
+        try:
+            json.loads(voxel_file.read_text(encoding="utf-8"))
+            voxel_ok = True
+        except (ValueError, OSError):
+            voxel_ok = False
+    if not collision_file.is_file():
+        checks.append(Check("collision_mesh", FAIL, "geometry/collision_mesh.glb missing"))
+    else:
+        glb = parse_glb_header(collision_file)
+        size = collision_file.stat().st_size
+        if glb is None or glb["version"] != 2:
+            checks.append(Check("collision_mesh", FAIL, "collision_mesh.glb is not binary glTF version 2"))
+        elif size < COLLISION_PASS_BYTES:
+            checks.append(Check("collision_mesh", WARN, f"collision_mesh.glb valid glTF but only {size} bytes"))
+        elif not voxel_ok:
+            checks.append(Check("collision_mesh", WARN, "collision_mesh.glb valid, scene.voxel.json missing or invalid"))
+        else:
+            checks.append(Check("collision_mesh", PASS, f"collision_mesh.glb valid glTF v2, {size} bytes, voxel JSON valid"))
+
+    # 9. Segmentation.
+    segmentation_dir = output_dir / "segmentation"
+    if not segmentation_dir.is_dir():
+        checks.append(Check("segmentation", FAIL, "segmentation/ folder missing"))
+    else:
+        objects = list(segmentation_dir.glob("*.ply"))
+        if objects:
+            checks.append(Check("segmentation", PASS, f"{len(objects)} per object PLY file(s)"))
+        else:
+            checks.append(Check("segmentation", WARN, "segmentation/ exists but is empty (expected before Phase 3)"))
+
+    # 10. Peak VRAM (Phase 2 field, optional until Phase 2 lands).
+    vram = find_vram_peak_mb(metadata) if metadata else None
+    if vram is None:
+        checks.append(Check("vram_peak", WARN, "no peak VRAM in metadata yet (Phase 2 field)"))
+    elif vram > VRAM_CARD_MB:
+        checks.append(Check("vram_peak", FAIL, f"peak VRAM {vram:.0f} MB over the 16 GB card ({VRAM_CARD_MB} MB)"))
+    elif vram > VRAM_PASS_MB:
+        checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MB (pass is {VRAM_PASS_MB} MB or less)"))
+    else:
+        checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MB"))
+
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Reporting and command line
+# ---------------------------------------------------------------------------
+
+
+def format_report(report: Report) -> str:
+    lines = [
+        "splat2world validation verdict",
+        f"output folder: {report.output_dir}",
+        "-" * 72,
+    ]
+    for check in report.checks:
+        lines.append(f"[{check.status}] {check.name}: {check.detail}")
+    counts = {
+        status: sum(1 for check in report.checks if check.status == status)
+        for status in (PASS, WARN, FAIL)
+    }
+    lines.append("-" * 72)
+    lines.append(
+        f"overall: {report.verdict} "
+        f"({counts[PASS]} pass, {counts[WARN]} warn, {counts[FAIL]} fail)"
+    )
+    lines.append("Criteria: VALIDATION.md. Human visual checks are still required.")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="validate",
+        description="splat2world Phase 5: validate a finished run against VALIDATION.md.",
+    )
+    parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--work-dir", type=Path, default=None)
+    parser.add_argument("--json", action="store_true", help="print the verdict as JSON")
+    args = parser.parse_args(argv)
+
+    if not args.output_dir.is_dir():
+        print(f"error: output folder not found: {args.output_dir}", file=sys.stderr)
+        return 2
+
+    report = validate_run(args.output_dir, work_dir=args.work_dir)
+    if args.json:
+        payload = {
+            "output_dir": report.output_dir,
+            "verdict": report.verdict,
+            "checks": [
+                {"name": check.name, "status": check.status, "detail": check.detail}
+                for check in report.checks
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_report(report))
+    return report.exit_code()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
