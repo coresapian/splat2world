@@ -1,0 +1,304 @@
+# splat2world metadata contract: output directory and metadata.json
+
+Phase 8 (branch `phase8-metadata`). This document is the authoritative
+schema for the pipeline's structured output directory and its
+`metadata.json`. It was produced by auditing the metadata-writing code
+in every phase worktree, not from the phase chats' summaries. Where a
+key is owned by a branch that is still building (Phases 6 and 7), the
+entry says so and is marked as reported, not read from code.
+
+The merge of the phase branches must be checked against this document:
+after the merge, one real run's `metadata.json` must be able to carry
+every key listed here, with the types, units, and absence rules stated.
+
+Sources, per section:
+
+- Phase 1 base: read from `orchestrator.py` at `phase1-orchestrator`
+  d76f5ed, plus the Phase 8 base fix on this branch.
+- Phase 2: read from `orchestrator.py` at `phase2-vram` 3e61d42.
+- Phase 3: read from `orchestrator.py` at `phase3-vcar` 641f760.
+- Phase 4: read from `orchestrator.py` at `phase4-quality` 8d568a1.
+- Phase 5: read from `validate.py` and `VALIDATION.md` at
+  `phase5-validation` 5874467. Phase 5 writes no metadata; it is the
+  reader whose expectations this contract must satisfy.
+- Phase 6: no code exists yet (worktree still at d76f5ed). The planned
+  keys below are the ones Phase 5's grader already encodes, pending
+  direct confirmation from the Phase 6 chat.
+- Phase 7: no code exists yet (worktree still at d76f5ed). No keys are
+  recorded for Phase 7 until the Phase 7 chat states them.
+- Phase 2b: design only, no pipeline code, no metadata keys.
+
+## Output directory layout
+
+Created by `_make_output_layout` on every run, including dry runs:
+
+```
+output/
+  geometry/
+    high_quality_mesh.ply    faithful mesh from Gaussian Opacity Fields
+    collision_mesh.glb       collision mesh from splat-transform
+    scene.voxel.json         voxel grid written by splat-transform
+    scene.voxel.bin          voxel companion data, when splat-transform writes it
+  visuals/
+    scene.ply                trained Gaussian splat
+  segmentation/
+    object_<name>.ply        per-object Gaussian subsets (Phase 3, --segment only)
+    lerf_ovs_summary.csv     VCAR runner summary (Phase 3, --segment only)
+  metadata.json
+```
+
+Notes against the plan's Output Specification (Section 8):
+
+- The plan names `geometry/high_quality_mesh.glb` as the primary mesh.
+  Phases 1 to 5 deliver `high_quality_mesh.ply`. Phase 6 is chartered
+  to add the GLB and make it primary; see the Phase 6 section below.
+- The plan's flow diagram names `segmented_objects/*.ply`; the built
+  layout is `segmentation/object_<name>.ply`. The built layout wins.
+- `geometry/scene.collision.glb` is a transient name: splat-transform
+  writes it beside the voxel JSON and the orchestrator renames it to
+  `collision_mesh.glb` in the same run. It must not appear in a
+  finished output directory.
+- The work directory (COLMAP scene and GOF model) lives beside the
+  output directory as `<output-name>-work` by default, never inside
+  the output directory. It is not part of this contract.
+
+## metadata.json: top-level keys
+
+Every key below is written by exactly the branches named. A key owned
+by another phase branch is absent from a run whose branch does not
+include that phase, until the branches are merged. "Always" means
+every run of that branch, real or dry, writes the key.
+
+### Phase 1 base keys (branch phase1-orchestrator, plus Phase 8 fix)
+
+| Key | Type | Unit / meaning | Absence rule |
+| --- | --- | --- | --- |
+| `input` | string | path of the input video file or image folder, as given | always |
+| `dry_run` | boolean | true when no stage ran | always |
+| `iterations` | integer | GOF training iterations requested | always |
+| `resolution` | integer | GOF resolution downscale factor (`-r`) | always |
+| `fps` | number | frames per second extracted from video inputs (ffmpeg `fps=` filter). Phase 8 fix: the base used this parameter but never recorded it before this branch | always (Phase 8 and later; absent in pre Phase 8 files) |
+| `seed_pos` | string | collision seed point, `"x,y,z"` in metres, the splat-transform `--seed-pos` value. Default `"0,1.6,0"` (eye height, for interiors). This is the plan's seed point, and it is recorded | always |
+| `voxel_size` | number | collision voxel size, metres | always |
+| `collision_mesh` | string | `"smooth"` or `"faces"` | always |
+| `matcher` | string | `"sequential"` or `"exhaustive"` (COLMAP matcher) | always |
+| `stage_durations_seconds` | object | stage name to elapsed seconds (number). See stage list below | always; on dry runs every value is 0.0 |
+| `total_duration_seconds` | number | sum of `stage_durations_seconds`. Phase 8 fix | always (Phase 8 and later) |
+| `gaussian_count` | integer or null | number of Gaussians: the vertex count of `visuals/scene.ply`, read from its PLY header after export. Phase 8 fix: before this branch the base wrote no Gaussian count at any level | null on dry runs; absent in pre Phase 8 files |
+| `mesh_vertex_count` | integer or null | vertex count of `geometry/high_quality_mesh.ply`, from its PLY header. Phase 8 fix | null on dry runs; absent in pre Phase 8 files |
+| `mesh_triangle_count` | integer or null | the plan's mesh triangle count: the face count of `geometry/high_quality_mesh.ply`. Each PLY face in the GOF mesh is one triangle. Phase 8 fix | null on dry runs; absent in pre Phase 8 files |
+| `mesh_face_count` | integer or null | the same number as `mesh_triangle_count`, under the name Phase 4's summary and Phase 5's grader already use. Both names are always written together with equal values | null on dry runs; absent in pre Phase 8 files |
+| `outputs` | object | short name to absolute path string. Base keys: `high_quality_mesh`, `collision_mesh`, `scene_splat`, `voxel_json`, `metadata` | always |
+| `output_dir` | string | absolute path of the output directory | always |
+
+Not recorded by any branch, by design: the work directory path, the
+GOF checkout path, and the tool binary names (except
+`vram.nvidia_smi_bin`). These are machine environment, not run
+parameters. If a future phase needs them recorded, it adds them as new
+keys; it does not repurpose existing ones.
+
+Stage names inside `stage_durations_seconds`:
+
+| Stage | When present |
+| --- | --- |
+| `frame_extract` | video inputs only |
+| `prepare_images` | image-folder inputs only, real runs only (a dry run's durations have no `prepare_images` key) |
+| `colmap_feature_extractor` | always |
+| `colmap_sequential_matcher` or `colmap_exhaustive_matcher` | always, per `matcher` |
+| `colmap_mapper` | always |
+| `gof_train` | always |
+| `gof_extract_mesh` | always |
+| `vcar_segmentation` | Phase 3 branch, only when segmentation is enabled |
+| `collision` | always |
+| `mesh_to_glb` | Phase 6 branch, planned (see below) |
+| `quality_checks` | Phase 4 branch, real runs only |
+
+The export copies (splat and mesh into the output layout) are not a
+timed stage on any branch; their time is inside no duration. This is
+recorded here so the gap is a decision, not an oversight.
+
+Failure rule, all branches: if any stage fails, `run_pipeline` raises
+and `metadata.json` is not written at all. The one exception is a
+Phase 4 quality failure: metadata is written first, with the failed
+`quality_checks`, and only then does the run raise. A missing
+`metadata.json` therefore means "the run died mid-pipeline", never
+"the run succeeded without a record". Closing this gap for stage
+failures is base work, but it changes failure behaviour on every
+branch and is deliberately not bundled into the Phase 8 fix.
+
+### Phase 2 key (branch phase2-vram)
+
+`vram`: object, always written on that branch, including dry runs.
+
+| Subkey | Type | Unit / meaning |
+| --- | --- | --- |
+| `stage` | string | always `"gof_train"`: the only monitored stage |
+| `available` | boolean | true when at least one sample succeeded |
+| `peak_mib` | integer or null | peak graphics card memory used during `gof_train`, in mebibytes (MiB, 1 MiB = 1,048,576 bytes). The largest `memory.used` across graphics cards, polled with nvidia-smi. This is the plan's VRAM peak |
+| `samples` | integer | number of successful samples |
+| `nvidia_smi_bin` | string | the nvidia-smi binary name or path used |
+| `poll_interval_seconds` | number | polling interval, seconds |
+| `unavailable_reason` | string or null | why monitoring is unavailable; null when `available` is true |
+
+Absence rules: the whole `vram` key is absent from any run whose
+branch does not include Phase 2. On a dry run it is present with
+`available` false, `peak_mib` null, `samples` 0, and
+`unavailable_reason` `"dry_run: monitoring not run"`. Monitoring
+failure never fails the pipeline; it records `available` false and a
+reason. Only `gof_train` is monitored: there is no VRAM record for
+COLMAP, mesh extraction, segmentation, or collision on any branch,
+so "VRAM peaks" in the plan is satisfied for the training stage only.
+That is a recorded limitation, owned by Phase 2's charter.
+
+### Phase 3 keys (branch phase3-vcar)
+
+`segmentation`: object, always written on that branch.
+
+| Subkey | Type | Meaning |
+| --- | --- | --- |
+| `enabled` | boolean | whether `--segment` was given |
+| `config` | string or null | VCAR prompt configuration path; null when not enabled |
+| `data_root` | string or null | VCAR data root path; null when not enabled |
+| `api_url` | string | VCAR API URL (default `http://localhost:8000`) |
+| `outputs` | array of strings | paths of the copied `object_<name>.ply` files. Empty when not enabled. On a dry run with segmentation enabled and a readable configuration, these are the planned target paths |
+| `summary` | string or null | path of `segmentation/lerf_ovs_summary.csv`; null when not enabled |
+
+`outputs.segmentation_dir`: string, the segmentation directory path.
+Added to the base `outputs` object on this branch, always.
+
+Absence rules: `segmentation` and `outputs.segmentation_dir` are
+absent from any run whose branch does not include Phase 3. The
+`segmentation/` directory itself exists (empty) on every run of every
+branch.
+
+### Phase 4 key (branch phase4-quality)
+
+`quality_checks`: object, always written on that branch. On a dry run
+(or before checks run) it is the skipped form:
+`{passed: null, skipped: true, reason: string, thresholds: {...},
+checks: [], summary: {}}`.
+
+On a real run: `{passed: boolean, skipped: false, reason: null,
+thresholds: {...}, checks: [...], summary: {...}}`.
+
+`thresholds`: the six quality floors in force, by configuration name:
+`quality_min_registered_fraction` (number, 0 to 1),
+`quality_min_mesh_vertices`, `quality_min_mesh_faces`,
+`quality_min_gaussians`, `quality_min_collision_mesh_bytes`,
+`quality_min_segment_gaussians` (all integers).
+
+`checks`: one entry per check, each
+`{name, passed (boolean or null), skipped (boolean), measured,
+thresholds, detail (string)}`. Check names:
+`colmap_registered_fraction`, `high_quality_mesh_ply`,
+`splat_gaussian_count`, `collision_mesh_glb`, `segmentation_outputs`.
+The `segmentation_outputs` check is skipped (`passed` null) when
+segmentation was not enabled. Measured values per check, as written
+by the code:
+
+- `colmap_registered_fraction`: `{extracted_images, registered_images
+  (integer or null), registered_fraction (number, 0 to 1), error
+  (string or null)}`
+- `high_quality_mesh_ply`: `{path, size_bytes, format, vertex_count,
+  face_count, error}`, counts integer or null
+- `splat_gaussian_count`: `{path, size_bytes, format, gaussian_count,
+  error}`, count integer or null
+- `collision_mesh_glb`: `{path, size_bytes, glb_version,
+  glb_declared_length, error}`, integers or null
+- `segmentation_outputs`: `{enabled, expected_objects (array of
+  strings), files: [{object, path, size_bytes, gaussian_count,
+  error}], summary_file: {path, size_bytes, error} or null}`
+
+`summary`: flat headline counts. Keys:
+`colmap_extracted_images` (integer), `colmap_registered_images`
+(integer or null), `colmap_registered_fraction` (number, a fraction
+in [0, 1], not a percent), `mesh_vertex_count`, `mesh_face_count`,
+`mesh_size_bytes`, `gaussian_count`, `splat_size_bytes`,
+`collision_mesh_size_bytes` (integers or null), and
+`segmentation_enabled` (boolean), `segmentation_expected_objects`,
+`segmentation_present_objects` (integers).
+
+Contract warning: the plan-required counts exist on this branch only
+inside `quality_checks` (`summary.gaussian_count`,
+`summary.mesh_face_count`, and the per-check measured values). The
+Phase 8 top-level counts do not replace them; after the merge both
+records exist and must agree, because both are read from the same
+exported PLY headers. Phase 5's grader cross-checks them and warns on
+a mismatch.
+
+Absence rule: the whole `quality_checks` key is absent from any run
+whose branch does not include Phase 4.
+
+### Phase 6 planned keys (branch phase6-glb, reported, not yet code)
+
+Pending direct confirmation from the Phase 6 chat; the following is
+what Phase 5's grader already encodes as the Phase 6 contract, read
+from `validate.py` check 12 at 5874467:
+
+- `outputs.high_quality_mesh_glb`: string path of
+  `geometry/high_quality_mesh.glb`.
+- `outputs.high_quality_mesh_ply`: string path of the retained PLY.
+- `outputs.high_quality_mesh`: repointed to the GLB path (this is a
+  change to a Phase 1-owned key's value, agreed with Phase 5; the key
+  name does not change).
+- `stage_durations_seconds.mesh_to_glb`: number, seconds for the
+  conversion stage.
+- A run counts as Phase 6 indicated, for grading, when either the
+  `high_quality_mesh_glb` output key or the `mesh_to_glb` timing is
+  present.
+
+This section must be replaced with the as-built keys, read from
+Phase 6's code, once that branch lands.
+
+### Phase 7 planned keys (branch phase7-cleanup, not yet stated)
+
+No keys recorded. The Phase 7 chat has been asked directly for its
+planned keys, including whether cleanup rewrites
+`geometry/high_quality_mesh.ply` in place (which would make counts
+recorded before cleanup stale) or writes a new file. This section
+must be filled from their answer and then verified against their
+code when it lands.
+
+## What Phase 5's grader reads (reader contract)
+
+`validate.py` reads, by exact name: `dry_run`, `iterations`,
+`stage_durations_seconds` (requiring `colmap_mapper`, `gof_train`,
+`gof_extract_mesh`, and `collision` to be present and above zero),
+`vram` (exact Phase 2 shape), `segmentation` (`enabled`, `outputs`),
+`quality_checks` (`passed`, `skipped`, `reason`, `checks`), and
+`outputs.high_quality_mesh_glb`. It also searches recursively, at any
+nesting level, for these numeric names: `gaussian_count`,
+`mesh_vertex_count`, `mesh_face_count`, `mesh_triangle_count`,
+`colmap_registered_fraction`, `colmap_extracted_images`,
+`colmap_registered_images`, `frames_extracted`, `frame_count`,
+`registered_images`, `registration_rate`. Writers must not rename any
+of these; a rename silently downgrades the grader to file-derived
+values and warnings.
+
+## Plan compliance: Automation Layer duty 7, field by field
+
+The plan requires `metadata.json` to contain: Gaussian count, mesh
+triangle count, processing times, seed points and parameters used,
+and VRAM peaks.
+
+| Plan field | Status across branches | Where it lives |
+| --- | --- | --- |
+| Gaussian count | Gap in the Phase 1 base, fixed by Phase 8; also present nested on Phase 4 | top-level `gaussian_count` (Phase 8); `quality_checks.summary.gaussian_count` (Phase 4) |
+| Mesh triangle count | Gap in the Phase 1 base, fixed by Phase 8; also present nested on Phase 4 as face count | top-level `mesh_triangle_count` and `mesh_face_count` (Phase 8); `quality_checks.summary.mesh_face_count` (Phase 4) |
+| Processing times | Present in the base for every subprocess stage; no total before Phase 8; export copies untimed; stage-failure runs write no metadata | `stage_durations_seconds`, `total_duration_seconds` (Phase 8) |
+| Seed points and parameters used | Seed point present from Phase 1 (`seed_pos`). One parameter gap: `fps` was used but not recorded, fixed by Phase 8. All other run parameters were already recorded | `seed_pos`, `iterations`, `resolution`, `fps`, `voxel_size`, `collision_mesh`, `matcher` |
+| VRAM peaks | Absent from the base; supplied by Phase 2 for the training stage only | `vram.peak_mib` (Phase 2), unit mebibytes |
+
+## Rules for future phases
+
+1. Add new information as a new top-level key, or as a new subkey of
+   your own phase's key. Never rename, repurpose, or delete another
+   phase's key.
+2. State the unit in this document for every number (seconds,
+   mebibytes, metres, counts).
+3. Every key needs an absence rule: when is it missing, null, or
+   empty, and what must a reader conclude from that?
+4. If your stage produces a file, add its path to `outputs` and its
+   duration to `stage_durations_seconds` under your stage's name.
+5. Update this document in the same commit as the code that changes
+   the schema.

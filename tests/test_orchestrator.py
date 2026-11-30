@@ -23,12 +23,14 @@ for _candidate in (_HERE, _HERE.parent):
 
 from orchestrator import (  # noqa: E402
     Config,
+    _base_metadata,
     build_collision_command,
     build_colmap_commands,
     build_frame_extract_command,
     build_gof_commands,
     gof_mesh_path,
     model_dir,
+    read_ply_counts,
     run_pipeline,
     scene_dir,
     splat_path,
@@ -257,6 +259,102 @@ class RunPipelineTests(unittest.TestCase):
             cfg.gof_dir.mkdir(parents=True)  # empty: no train.py inside
             with self.assertRaises(FileNotFoundError):
                 run_pipeline(cfg, dry_run=False)
+
+
+class PlyCountsTests(unittest.TestCase):
+    def _write_ply(self, root: Path, name: str, header: str) -> Path:
+        path = root / name
+        path.write_bytes(header.encode("ascii") + b"\x00\x01\x02\x03")
+        return path
+
+    def test_read_ply_counts_vertex_and_face(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_ply(
+                Path(tmp),
+                "mesh.ply",
+                "ply\nformat binary_little_endian 1.0\n"
+                "element vertex 123\nproperty float x\n"
+                "element face 45\nproperty list uchar int vertex_indices\n"
+                "end_header\n",
+            )
+            self.assertEqual(read_ply_counts(path), (123, 45))
+
+    def test_read_ply_counts_missing_face_counts_as_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_ply(
+                Path(tmp),
+                "splat.ply",
+                "ply\nformat binary_little_endian 1.0\n"
+                "element vertex 999\nproperty float x\nend_header\n",
+            )
+            self.assertEqual(read_ply_counts(path), (999, 0))
+
+    def test_read_ply_counts_rejects_non_ply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_ply(Path(tmp), "bad.ply", "not a ply file\n")
+            with self.assertRaises(ValueError):
+                read_ply_counts(path)
+
+    def test_read_ply_counts_rejects_missing_vertex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_ply(
+                Path(tmp),
+                "bad.ply",
+                "ply\nformat ascii 1.0\nelement face 3\nend_header\n",
+            )
+            with self.assertRaises(ValueError):
+                read_ply_counts(path)
+
+
+class MetadataContractTests(unittest.TestCase):
+    def test_base_metadata_records_fps_total_and_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), fps=3.5)
+            counts = {
+                "gaussian_count": 50000,
+                "mesh_vertex_count": 20000,
+                "mesh_triangle_count": 39000,
+                "mesh_face_count": 39000,
+            }
+            metadata = _base_metadata(
+                cfg, False, {"gof_train": 10.0, "collision": 2.5}, counts=counts
+            )
+            self.assertEqual(metadata["fps"], 3.5)
+            self.assertEqual(metadata["total_duration_seconds"], 12.5)
+            self.assertEqual(metadata["gaussian_count"], 50000)
+            self.assertEqual(metadata["mesh_vertex_count"], 20000)
+            self.assertEqual(metadata["mesh_triangle_count"], 39000)
+            self.assertEqual(
+                metadata["mesh_triangle_count"], metadata["mesh_face_count"]
+            )
+
+    def test_base_metadata_counts_default_to_null(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            metadata = _base_metadata(cfg, True, {"gof_train": 0.0})
+            for key in (
+                "gaussian_count",
+                "mesh_vertex_count",
+                "mesh_triangle_count",
+                "mesh_face_count",
+            ):
+                self.assertIn(key, metadata)
+                self.assertIsNone(metadata[key], key)
+            self.assertEqual(metadata["fps"], cfg.fps)
+            self.assertEqual(metadata["total_duration_seconds"], 0.0)
+
+    def test_dry_run_metadata_carries_null_counts_and_fps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            result = run_pipeline(cfg, dry_run=True)
+            self.assertIsNone(result["gaussian_count"])
+            self.assertIsNone(result["mesh_triangle_count"])
+            self.assertEqual(result["fps"], cfg.fps)
+            self.assertEqual(result["total_duration_seconds"], 0.0)
 
 
 if __name__ == "__main__":

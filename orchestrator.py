@@ -20,7 +20,9 @@ Output layout (under --output-dir):
     visuals/scene.ply                trained Gaussian splat
     segmentation/                    reserved for Phase 3 (VCAR)
     metadata.json                    inputs, parameters, stage timings,
-                                     output file paths
+                                     output file paths, Gaussian count,
+                                     mesh vertex and triangle counts
+                                     (Phase 8 contract: METADATA.md)
 
 House rule, enforced throughout: NO FALLBACKS. A missing external tool is
 detected before anything runs and raises FileNotFoundError naming the tool.
@@ -163,6 +165,59 @@ def output_paths(cfg: Config) -> dict[str, str]:
         "scene_splat": str(splat_out_path(cfg)),
         "voxel_json": str(voxel_out_path(cfg)),
         "metadata": str(metadata_path(cfg)),
+    }
+
+
+def read_ply_counts(path: Path) -> tuple[int, int]:
+    """(vertex count, face count) from a PLY file header.
+
+    In a trained splat PLY each vertex is one Gaussian; in the Gaussian
+    Opacity Fields mesh PLY each face is one triangle. Only the header
+    is read (the element lines sit before end_header, near the top of
+    the file). Raises ValueError when the file does not start with the
+    PLY magic, has no end_header within the first 64 KB, or declares
+    no vertex element: a count that cannot be read must be loud, never
+    a silent zero.
+    """
+    with open(path, "rb") as handle:
+        raw = handle.read(65536)
+    if not raw.startswith(b"ply"):
+        raise ValueError(f"not a PLY file (missing ply magic): {path}")
+    header_end = raw.find(b"end_header")
+    if header_end == -1:
+        raise ValueError(f"PLY header has no end_header in the first 64 KB: {path}")
+    counts: dict[str, int] = {}
+    for line in raw[:header_end].decode("ascii", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "element":
+            try:
+                counts[parts[1]] = int(parts[2])
+            except ValueError:
+                raise ValueError(
+                    f"PLY element line has a non-integer count: {line!r} in {path}"
+                ) from None
+    if "vertex" not in counts:
+        raise ValueError(f"PLY file has no vertex element: {path}")
+    return counts["vertex"], counts.get("face", 0)
+
+
+def _output_counts(cfg: Config) -> dict:
+    """Plan-required counts for metadata, read from the exported files.
+
+    Called once, after the export copies exist, so the numbers describe
+    exactly the files in the output layout (visuals/scene.ply and
+    geometry/high_quality_mesh.ply), not the work folder originals.
+    """
+    gaussian_count, _splat_faces = read_ply_counts(splat_out_path(cfg))
+    mesh_vertex_count, mesh_face_count = read_ply_counts(mesh_out_path(cfg))
+    return {
+        "gaussian_count": gaussian_count,
+        "mesh_vertex_count": mesh_vertex_count,
+        # The plan names this the mesh triangle count; Phase 4 and
+        # Phase 5 already call the same number mesh_face_count, so both
+        # names are written, always with the same value.
+        "mesh_triangle_count": mesh_face_count,
+        "mesh_face_count": mesh_face_count,
     }
 
 
@@ -378,17 +433,35 @@ def _write_metadata(cfg: Config, metadata: dict) -> dict:
     return metadata
 
 
-def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> dict:
+def _base_metadata(
+    cfg: Config, dry_run: bool, durations: dict[str, float], counts: dict | None = None
+) -> dict:
+    if counts is None:
+        # No exported files to count (a dry run): the keys are still
+        # written, as null, so a reader can tell "not counted" apart
+        # from a pre Phase 8 file that has no count keys at all.
+        counts = {
+            "gaussian_count": None,
+            "mesh_vertex_count": None,
+            "mesh_triangle_count": None,
+            "mesh_face_count": None,
+        }
     return {
         "input": str(cfg.input_path),
         "dry_run": dry_run,
         "iterations": cfg.iterations,
         "resolution": cfg.resolution,
+        "fps": cfg.fps,
         "seed_pos": cfg.seed_pos,
         "voxel_size": cfg.voxel_size,
         "collision_mesh": cfg.collision_mesh,
         "matcher": cfg.matcher,
         "stage_durations_seconds": durations,
+        "total_duration_seconds": sum(durations.values()),
+        "gaussian_count": counts["gaussian_count"],
+        "mesh_vertex_count": counts["mesh_vertex_count"],
+        "mesh_triangle_count": counts["mesh_triangle_count"],
+        "mesh_face_count": counts["mesh_face_count"],
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
     }
@@ -467,7 +540,7 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     produced.replace(collision_out_path(cfg))
     print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
 
-    metadata = _base_metadata(cfg, False, durations)
+    metadata = _base_metadata(cfg, False, durations, counts=_output_counts(cfg))
     return _write_metadata(cfg, metadata)
 
 
