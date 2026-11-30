@@ -60,8 +60,8 @@ MESH_VERTICES_WARN = 1000
 MESH_FACES_PASS = 5000
 MESH_FACES_WARN = 500
 COLLISION_PASS_BYTES = 1024
-VRAM_PASS_MB = 15000
-VRAM_CARD_MB = 16384
+VRAM_PASS_MIB = 15000
+VRAM_CARD_MIB = 16384
 
 REQUIRED_STAGES = ("colmap_mapper", "gof_train", "gof_extract_mesh", "collision")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
@@ -211,7 +211,12 @@ def get_vram_info(metadata: dict) -> tuple[float | None, str | None]:
 
 
 def find_vram_peak_mb(metadata: dict) -> float | None:
-    """Peak VRAM in MB or MiB from get_vram_info (kept for callers)."""
+    """Peak VRAM from get_vram_info (kept for callers).
+
+    The Phase 2 value is MiB. A pre Phase 2 vram_peak_mb value, if one
+    is ever read, is compared against the same MiB thresholds; the
+    difference is under 5 percent and no such file exists yet.
+    """
     peak, _reason = get_vram_info(metadata)
     return peak
 
@@ -442,10 +447,10 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         )
     elif vram is None:
         checks.append(Check("vram_peak", WARN, "no peak VRAM in metadata yet (Phase 2 field)"))
-    elif vram > VRAM_CARD_MB:
-        checks.append(Check("vram_peak", FAIL, f"peak VRAM {vram:.0f} MiB over the 16 GB card ({VRAM_CARD_MB} MiB)"))
-    elif vram > VRAM_PASS_MB:
-        checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MiB (pass is {VRAM_PASS_MB} MiB or less)"))
+    elif vram > VRAM_CARD_MIB:
+        checks.append(Check("vram_peak", FAIL, f"peak VRAM {vram:.0f} MiB over the 16 GB card ({VRAM_CARD_MIB} MiB)"))
+    elif vram > VRAM_PASS_MIB:
+        checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MiB (pass is {VRAM_PASS_MIB} MiB or less)"))
     else:
         checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MiB (vram.peak_mib, gof_train)"))
 
