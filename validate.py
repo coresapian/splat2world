@@ -412,8 +412,23 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         else:
             vertices, faces = header["vertex"], header["face"]
             detail = f"{vertices} vertices, {faces} faces"
+            # Cross-check against Phase 4's exact summary keys
+            # (quality_checks.summary.mesh_vertex_count and
+            # mesh_face_count). Two records of the same file that
+            # disagree are a warn, never a silent pass.
+            summary_vertices = find_number(metadata, ("mesh_vertex_count",))
+            summary_faces = find_number(metadata, ("mesh_face_count",))
+            mismatch = (
+                (summary_vertices is not None and int(summary_vertices) != vertices)
+                or (summary_faces is not None and int(summary_faces) != faces)
+            )
+            if mismatch:
+                detail += (
+                    f" (Phase 4 summary says {summary_vertices} vertices, "
+                    f"{summary_faces} faces: mismatch)"
+                )
             if vertices >= MESH_VERTICES_PASS and faces >= MESH_FACES_PASS:
-                checks.append(Check("mesh_sanity", PASS, detail))
+                checks.append(Check("mesh_sanity", WARN if mismatch else PASS, detail))
             elif vertices >= MESH_VERTICES_WARN and faces >= MESH_FACES_WARN:
                 checks.append(Check("mesh_sanity", WARN, f"{detail} (pass is {MESH_VERTICES_PASS}+ vertices, {MESH_FACES_PASS}+ faces)"))
             else:

@@ -293,6 +293,19 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertEqual(report.verdict, FAIL)
             self.assertEqual(report.exit_code(), 1)
 
+    def test_phase4_mesh_summary_mismatch_warns(self):
+        """Summary mesh counts that disagree with the PLY header warn."""
+        quality = good_metadata()["quality_checks"]
+        summary = dict(quality["summary"], mesh_vertex_count=999)
+        quality = dict(quality, summary=summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_sanity"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
+
     def test_phase4_skipped_warns(self):
         quality = {
             "passed": None,
