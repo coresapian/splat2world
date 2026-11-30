@@ -468,6 +468,20 @@ Measured: the top level `quality_checks` object Phase 4 writes (see
 | Warn | No `quality_checks` key (a pre Phase 4 run), or `skipped` is true, or `passed` is null without skipped |
 | Fail | `passed` is false; the verdict names the failed Phase 4 checks |
 
+Third follow on (Phase 4 commit 86c743f): no new check and no
+renamed key. Inside `high_quality_mesh_ply`, the measured data
+gains `cleanup_vertices_after`, `cleanup_faces_after`, and
+`cleanup_cross_check` (one of match, mismatch, skipped, not_run),
+and the summary gains `mesh_cleanup_counts_match` (true, false, or
+null when the cross-check did not run; summary keys now total
+seventeen). In a merged run Phase 4 fails that check when the mesh
+file counts differ from Phase 7's cleanup after counts, which
+fails the run through the gate here as usual. Check 7 reads the
+match verdict as a record: false counts as a disagreement and
+warns, on top of this harness's own identical cross-check against
+the cleanup record. Metadata from earlier Phase 4 commits simply
+lacks the key, which changes nothing.
+
 Second follow on (Phase 4 commit fa51db4, verified against its
 code): a sixth check, `high_quality_mesh_glb`, inserted third,
 grades Phase 6's primary mesh GLB against the same floors as the

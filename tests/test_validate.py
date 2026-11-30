@@ -194,6 +194,7 @@ def good_metadata(**overrides) -> dict:
                 "mesh_glb_triangle_count": 90000,
                 "mesh_glb_size_bytes": 2048,
                 "mesh_counts_match": True,
+                "mesh_cleanup_counts_match": True,
             },
         },
     }
@@ -437,6 +438,17 @@ class PassingFixtureTests(unittest.TestCase):
             report = validate_run(output_dir, work_dir=work_dir)
             self.assertEqual(check_status(report, "mesh_sanity"), WARN)
             self.assertNotEqual(report.verdict, FAIL)
+
+    def test_phase4_cleanup_match_false_warns_mesh(self):
+        quality = good_metadata()["quality_checks"]
+        summary = dict(quality["summary"], mesh_cleanup_counts_match=False)
+        quality = dict(quality, summary=summary)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_sanity"), WARN)
 
     def test_mesh_cleanup_skipped_record_grades_nothing(self):
         cleanup = dict(

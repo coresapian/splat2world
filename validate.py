@@ -528,6 +528,22 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             # cleanup ran, vertices_after and faces_after are the
             # counts of the mesh file in the output folder. A skipped
             # record (dry run, counts null) grades nothing.
+            # Phase 4's own cleanup cross-check verdict (commit
+            # 86c743f): quality_checks.summary.mesh_cleanup_counts_match
+            # is false exactly when Phase 4 found the mesh file counts
+            # differing from the cleanup record. Absent on pre
+            # 86c743f metadata, which changes nothing here.
+            quality_for_cleanup = metadata.get("quality_checks") if metadata else None
+            p4_cleanup_match = None
+            if isinstance(quality_for_cleanup, dict) and isinstance(
+                quality_for_cleanup.get("summary"), dict
+            ):
+                p4_cleanup_match = quality_for_cleanup["summary"].get(
+                    "mesh_cleanup_counts_match"
+                )
+            if p4_cleanup_match is False:
+                mismatch = True
+                detail += " (Phase 4 mesh_cleanup_counts_match is false)"
             cleanup = metadata.get("mesh_cleanup") if metadata else None
             if isinstance(cleanup, dict) and cleanup.get("skipped") is not True:
                 after_vertices = cleanup.get("vertices_after")
