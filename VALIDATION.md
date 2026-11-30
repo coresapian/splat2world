@@ -188,6 +188,17 @@ rules):
    calibration, 95 chunk generation, 171 optimization) on an RTX
    A6000 with 48 GB, and a 16 GB 4060 Ti running chunks serially is
    expected to exceed 8 hours on a real scene.
+4. Segmentation is out of scope for the chunked profile entirely
+   (Phase 3 follow up, 2026-11-29). Check 9 grades only the flat
+   Phase 1 pipeline shape. Phase 3's stage consumes a VCAR data root
+   model directory per scene (`cfg_args`,
+   `point_cloud/iteration_30000/point_cloud.ply`, `images/`,
+   `sparse/0`, masks) plus a prompt CSV; it does not read
+   `visuals/scene.ply`. A chunked run produces no single VCAR ready
+   model (N chunk splats, no mesh, and `merged.hier` feeds nothing
+   downstream), so per chunk VCAR would be a separate variant that
+   nobody has designed. The chunked profile must not carry a
+   segmentation criterion until that variant is designed and built.
 
 ## Acceptance table
 
@@ -344,6 +355,12 @@ list must exist.
 | Pass | `enabled` is false (not requested; the empty folder is by design and this check is not applicable), or `enabled` is true with at least one `object_*.ply`, every listed output present, and `lerf_ovs_summary.csv` present |
 | Warn | No `segmentation` key in metadata at all (a pre Phase 3 run) and the folder exists but is empty |
 | Fail | Folder missing, or `enabled` is true with no `object_*.ply`, a listed output missing, or the summary CSV missing |
+
+Scope: this check applies to the flat Phase 1 pipeline shape only.
+Phase 3's input contract is a VCAR data root model directory per
+scene, not `visuals/scene.ply`; a chunked H3DGS run has no VCAR
+ready model, so segmentation is excluded from the planned chunked
+profile (see the H3DGS section, point 4).
 
 Untested, stated by Phase 3 and repeated here: VCAR has never been
 run for real (no 4060 Ti machine is set up), and whether a GOF
