@@ -763,7 +763,7 @@ def _cc_labels_fast(libs, vertex_count, faces_arr, workers):
     np, coo_matrix, sp_cc = libs
     n = vertex_count
     if n == 0:
-        return np.zeros(0, dtype=np.int64)
+        return np.zeros(0, dtype=np.int64), 1
     if faces_arr.shape[1] > 1:
         first = np.repeat(faces_arr[:, 0], faces_arr.shape[1] - 1)
         others = faces_arr[:, 1:].reshape(-1)
