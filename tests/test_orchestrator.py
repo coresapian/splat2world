@@ -11,6 +11,7 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 # Make ``orchestrator`` importable both when this file lives in tests/
@@ -461,6 +462,80 @@ class MeshCleanupTests(unittest.TestCase):
             self.assertEqual(
                 result["mesh_cleanup"]["thresholds"]["outlier_sigma"], 5.0)
             self.assertIn("mesh_cleanup", result["stage_durations_seconds"])
+
+
+
+
+class MeshCleanupFastPathTests(unittest.TestCase):
+    """Fast path (numpy/scipy) must match the pure-Python code exactly."""
+
+    def setUp(self):
+        import orchestrator
+        self.orch = orchestrator
+        if orchestrator._fast_libs() is None:
+            self.skipTest("numpy/scipy not installed; fallback only")
+
+    def test_fast_and_pure_agree_on_fixtures(self):
+        main = grid_mesh(size=5)
+        far = grid_mesh(origin=(100.0, 0.0, 0.0), size=5)
+        positions, faces = combine(main, far)
+        positions = positions + [(0.2, 0.2, 0.1), (3.8, 3.8, 0.1)]
+        for params in ((5.0, 10, 0.01), (1.0, 3, 0.1)):
+            pure = self.orch._clean_mesh_pure(
+                positions, faces, *params)
+            fast = self.orch._clean_mesh_fast(
+                positions, faces, *params)
+            self.assertIsNotNone(fast)
+            self.assertEqual(pure, fast)
+            with unittest.mock.patch.dict(
+                    "os.environ", {"SPLAT2WORLD_CLEANUP_FAST": "0"}):
+                self.assertEqual(pure, self.orch.clean_mesh(
+                    positions, faces, *params))
+
+    def test_parallel_connected_components_match_pure(self):
+        # 300x300 grid: 356k star edges, above the parallel threshold,
+        # plus a separate small grid and isolated vertices.
+        size = 300
+        positions, faces = grid_mesh(size=size)
+        small = grid_mesh(origin=(500.0, 0.0, 0.0), size=4)
+        positions, faces = combine((positions, faces), small)
+        positions = positions + [(1.0, 1.0, 1.0), (2.0, 2.0, 2.0)]
+        libs = self.orch._fast_libs()
+        np = libs[0]
+        faces_arr = np.asarray(faces, dtype=np.int64)
+        labels, workers = self.orch._cc_labels_fast(
+            libs, len(positions), faces_arr, 4)
+        self.assertGreater(workers, 1)
+        groups = {}
+        for vertex, label in enumerate(labels.tolist()):
+            groups.setdefault(label, []).append(vertex)
+        fast_groups = sorted(groups.values())
+        pure_groups = sorted(self.orch._connected_components(
+            len(positions), faces))
+        self.assertEqual(pure_groups, fast_groups)
+
+    def test_binary_file_fast_path_bytes_match_pure(self):
+        main = grid_mesh(size=5)
+        far = grid_mesh(origin=(100.0, 0.0, 0.0), size=5)
+        positions, faces = combine(main, far)
+        outputs = []
+        for forced_pure in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "mesh.ply"
+                mesh = PlyMesh(
+                    "binary_little_endian", [],
+                    [("x", ("scalar", "float")), ("y", ("scalar", "float")),
+                     ("z", ("scalar", "float"))],
+                    [("vertex_indices", ("list", "uchar", "int"))],
+                    [[x, y, z] for x, y, z in positions],
+                    [[list(face)] for face in faces])
+                write_ply_mesh(target, mesh)
+                cfg = make_cfg(Path(tmp))
+                env = {"SPLAT2WORLD_CLEANUP_FAST": "0"} if forced_pure else {}
+                with unittest.mock.patch.dict("os.environ", env):
+                    result = clean_mesh_file(target, cfg)
+                outputs.append((result, target.read_bytes()))
+        self.assertEqual(outputs[0], outputs[1])
 
 
 if __name__ == "__main__":
