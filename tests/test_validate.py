@@ -361,6 +361,33 @@ class PassingFixtureTests(unittest.TestCase):
             gate = [c for c in report.checks if c.name == "quality_checks_gate"][0]
             self.assertIn("1 skipped", gate.detail)
 
+    def test_gate_fail_names_only_passed_false_entries(self):
+        """A skipped entry (passed null) is never named as failed.
+
+        The exact Phase 4 scenario: a non segmented run that failed
+        another check must not list segmentation_outputs as failed.
+        """
+        quality = good_metadata()["quality_checks"]
+        checks = []
+        for entry in quality["checks"]:
+            if entry["name"] == "splat_gaussian_count":
+                checks.append(dict(entry, passed=False))
+            elif entry["name"] == "segmentation_outputs":
+                checks.append(dict(entry, passed=None, skipped=True))
+            else:
+                checks.append(entry)
+        quality = dict(quality, passed=False, checks=checks)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            gate = [c for c in report.checks if c.name == "quality_checks_gate"][0]
+            self.assertEqual(gate.status, FAIL)
+            self.assertIn("splat_gaussian_count", gate.detail)
+            self.assertNotIn("segmentation_outputs", gate.detail)
+            self.assertEqual(report.verdict, FAIL)
+
     def test_segmentation_phase4_count_conflict_fails(self):
         """Phase 4 summary present < expected fails check 9."""
         quality = good_metadata()["quality_checks"]
