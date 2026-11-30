@@ -1,13 +1,15 @@
 """Unit tests for the splat2world Phase 1 orchestrator.
 
 Standard library ``unittest`` only. These tests pin the command-building
-interface and the dry-run behaviour of ``orchestrator``; they never run
-COLMAP, GOF, ffmpeg, or splat-transform for real.
+interface, the dry-run behaviour of ``orchestrator``, and the PLY to GLB
+conversion (valid GLB container, counts preserved exactly); they never
+run COLMAP, GOF, ffmpeg, or splat-transform for real.
 
 Run from the repo root with:  python -m unittest discover -s tests
 """
 
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -27,8 +29,12 @@ from orchestrator import (  # noqa: E402
     build_colmap_commands,
     build_frame_extract_command,
     build_gof_commands,
+    convert_ply_to_glb,
     gof_mesh_path,
+    mesh_glb_out_path,
+    mesh_out_path,
     model_dir,
+    output_paths,
     run_pipeline,
     scene_dir,
     splat_path,
@@ -214,6 +220,166 @@ class PathHelperTests(unittest.TestCase):
             self.assertTrue(str(point_cloud).startswith(str(model_dir(cfg))))
 
 
+def write_ascii_tetrahedron_ply(path: Path) -> None:
+    """A 4-vertex, 4-face ASCII PLY test fixture (a tetrahedron)."""
+    path.write_text(
+        "ply\n"
+        "format ascii 1.0\n"
+        "element vertex 4\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "property float nx\n"
+        "property float ny\n"
+        "property float nz\n"
+        "element face 4\n"
+        "property list uchar int vertex_indices\n"
+        "end_header\n"
+        "0 0 0 0 0 1\n"
+        "1 0 0 0 0 1\n"
+        "0 1 0 0 0 1\n"
+        "0 0 1 0 0 1\n"
+        "3 0 2 1\n"
+        "3 0 1 3\n"
+        "3 1 2 3\n"
+        "3 2 0 3\n",
+        encoding="ascii",
+    )
+
+
+def write_binary_cube_ply(path: Path) -> None:
+    """An 8-vertex, 6-quad-face binary little-endian PLY fixture.
+
+    No normals in the file, so conversion must compute them. The quad
+    faces must fan-triangulate to 12 triangles with no vertex added.
+    """
+    vertices = [
+        (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0, 1.0), (0.0, 1.0, 0.0),
+        (1.0, 0.0, 0.0), (1.0, 0.0, 1.0), (1.0, 1.0, 1.0), (1.0, 1.0, 0.0),
+    ]
+    faces = [
+        (0, 1, 2, 3), (7, 6, 5, 4), (0, 4, 5, 1),
+        (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0),
+    ]
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        "element vertex 8\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        "element face 6\n"
+        "property list uchar int vertex_indices\n"
+        "end_header\n"
+    ).encode("ascii")
+    body = bytearray()
+    for vertex in vertices:
+        body.extend(struct.pack("<fff", *vertex))
+    for face in faces:
+        body.extend(struct.pack("<B", len(face)))
+        body.extend(struct.pack("<" + "i" * len(face), *face))
+    path.write_bytes(header + bytes(body))
+
+
+def parse_glb(path: Path):
+    """Parse a GLB container. Returns (header, gltf_json, bin_chunk)."""
+    data = path.read_bytes()
+    magic, version, length = struct.unpack_from("<4sII", data, 0)
+    header = {"magic": magic, "version": version, "length": length, "file_size": len(data)}
+    json_length, json_type = struct.unpack_from("<I4s", data, 12)
+    gltf = json.loads(data[20:20 + json_length])
+    bin_offset = 20 + json_length
+    bin_length, bin_type = struct.unpack_from("<I4s", data, bin_offset)
+    bin_chunk = data[bin_offset + 8:bin_offset + 8 + bin_length]
+    return header, gltf, bin_chunk, json_type, bin_type
+
+
+class MeshToGlbTests(unittest.TestCase):
+    def test_glb_output_paths_match_plan_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertEqual(mesh_glb_out_path(cfg).name, "high_quality_mesh.glb")
+            self.assertEqual(mesh_glb_out_path(cfg).parent.name, "geometry")
+            # The PLY is retained beside the GLB under its Phase 1 name.
+            self.assertEqual(mesh_out_path(cfg).name, "high_quality_mesh.ply")
+            paths = output_paths(cfg)
+            self.assertTrue(paths["high_quality_mesh"].endswith("high_quality_mesh.glb"))
+            self.assertTrue(paths["high_quality_mesh_glb"].endswith("high_quality_mesh.glb"))
+            self.assertTrue(paths["high_quality_mesh_ply"].endswith("high_quality_mesh.ply"))
+
+    def test_convert_ascii_ply_produces_valid_glb_and_preserves_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "mesh.ply"
+            target = root / "mesh.glb"
+            write_ascii_tetrahedron_ply(source)
+
+            vertex_count, face_count, triangle_count = convert_ply_to_glb(source, target)
+
+            self.assertEqual((vertex_count, face_count, triangle_count), (4, 4, 4))
+            header, gltf, bin_chunk, json_type, bin_type = parse_glb(target)
+            # Valid GLB container: magic, version, declared length.
+            self.assertEqual(header["magic"], b"glTF")
+            self.assertEqual(header["version"], 2)
+            self.assertEqual(header["length"], header["file_size"])
+            # First chunk is JSON, second is BIN, lengths line up.
+            self.assertEqual(json_type, b"JSON")
+            self.assertEqual(bin_type, b"BIN\x00")
+            self.assertEqual(gltf["asset"]["version"], "2.0")
+            self.assertEqual(gltf["buffers"][0]["byteLength"], len(bin_chunk))
+            # Counts survive in the accessors: 4 positions, 4 normals,
+            # 4 triangles times 3 indices.
+            accessors = gltf["accessors"]
+            position_accessor = accessors[gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
+            self.assertEqual(position_accessor["count"], 4)
+            self.assertEqual(position_accessor["type"], "VEC3")
+            normal_accessor = accessors[gltf["meshes"][0]["primitives"][0]["attributes"]["NORMAL"]]
+            self.assertEqual(normal_accessor["count"], 4)
+            index_accessor = accessors[gltf["meshes"][0]["primitives"][0]["indices"]]
+            self.assertEqual(index_accessor["count"], 12)
+            # Positions survive exactly, in order.
+            view = gltf["bufferViews"][position_accessor["bufferView"]]
+            positions = struct.unpack_from("<12f", bin_chunk, view["byteOffset"])
+            self.assertEqual(positions, (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0))
+
+    def test_convert_binary_ply_preserves_vertices_and_triangulates_faces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "mesh.ply"
+            target = root / "mesh.glb"
+            write_binary_cube_ply(source)
+
+            vertex_count, face_count, triangle_count = convert_ply_to_glb(source, target)
+
+            # 6 quad faces fan-triangulate to 12 triangles; no vertex
+            # is added, removed, or reordered.
+            self.assertEqual((vertex_count, face_count, triangle_count), (8, 6, 12))
+            header, gltf, _bin, _jt, _bt = parse_glb(target)
+            self.assertEqual(header["length"], header["file_size"])
+            primitive = gltf["meshes"][0]["primitives"][0]
+            self.assertEqual(gltf["accessors"][primitive["attributes"]["POSITION"]]["count"], 8)
+            # The source carried no normals, so the converter computed
+            # one normal per vertex.
+            self.assertEqual(gltf["accessors"][primitive["attributes"]["NORMAL"]]["count"], 8)
+            self.assertEqual(gltf["accessors"][primitive["indices"]]["count"], 36)
+
+    def test_convert_missing_ply_raises_file_not_found_naming_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            missing = root / "no-such-mesh.ply"
+            with self.assertRaises(FileNotFoundError) as raised:
+                convert_ply_to_glb(missing, root / "out.glb")
+            self.assertIn("no-such-mesh.ply", str(raised.exception))
+
+    def test_convert_non_ply_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "mesh.ply"
+            source.write_bytes(b"this is not a ply file\n")
+            with self.assertRaises(ValueError):
+                convert_ply_to_glb(source, root / "out.glb")
+
+
 class RunPipelineTests(unittest.TestCase):
     def _cfg_with_image_input(self, root: Path, **overrides) -> Config:
         input_dir = root / "input"
@@ -239,6 +405,19 @@ class RunPipelineTests(unittest.TestCase):
             metadata = json.loads(metadata_file.read_text())
             self.assertEqual(metadata["iterations"], 30000)
             self.assertEqual(metadata["seed_pos"], cfg.seed_pos)
+            # The GLB conversion is part of the plan even in a dry run:
+            # its output is promised in the outputs record and its
+            # stage timing is present, at zero, like the other stages.
+            self.assertTrue(
+                metadata["outputs"]["high_quality_mesh"].endswith("high_quality_mesh.glb")
+            )
+            self.assertTrue(
+                metadata["outputs"]["high_quality_mesh_glb"].endswith("high_quality_mesh.glb")
+            )
+            self.assertTrue(
+                metadata["outputs"]["high_quality_mesh_ply"].endswith("high_quality_mesh.ply")
+            )
+            self.assertEqual(metadata["stage_durations_seconds"]["mesh_to_glb"], 0.0)
 
             # A dry run must not touch the tools or produce stage outputs.
             self.assertEqual(list(cfg.gof_dir.iterdir()), [])

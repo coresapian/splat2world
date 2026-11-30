@@ -3,9 +3,10 @@
 The Phase 1 orchestrator takes an iPhone video, or a folder of images, and
 runs the whole pipeline in order: frame extraction (video only), COLMAP,
 Gaussian Opacity Fields training, Gaussian Opacity Fields mesh extraction,
-and splat-transform collision generation. One command, no manual steps
-between stages. If any stage fails, or any tool is missing, the run stops
-and says so. It never substitutes another tool.
+PLY to GLB conversion of that mesh, and splat-transform collision
+generation. One command, no manual steps between stages. If any stage
+fails, or any tool is missing, the run stops and says so. It never
+substitutes another tool.
 
 ## Quick start
 
@@ -33,7 +34,8 @@ python orchestrator.py --input capture.mov --output-dir output --gof-dir /path/t
 
 This extracts frames from the video at 2 frames per second (the default
 `--fps`), runs COLMAP on them, trains for 30,000 iterations (the default
-`--iterations`), extracts the mesh, and builds the collision mesh. Training
+`--iterations`), extracts the mesh, converts it to GLB, and builds the
+collision mesh. Training
 is the long stage. Expect it to take a while on a 4060 Ti; the orchestrator
 prints each stage as it starts so progress is visible.
 
@@ -75,6 +77,7 @@ A completed run writes this layout under the `--output-dir` folder:
 ```
 output/
 ├── geometry/
+│   ├── high_quality_mesh.glb
 │   ├── high_quality_mesh.ply
 │   ├── collision_mesh.glb
 │   ├── scene.voxel.json
@@ -86,11 +89,23 @@ output/
 └── metadata.json
 ```
 
+This matches the engineering plan's output layout: the primary faithful
+mesh is `geometry/high_quality_mesh.glb`. The `high_quality_mesh.ply`
+file beside it is the one deliberate addition to that layout, kept for
+two stated reasons: it is the mesh exactly as Gaussian Opacity Fields
+extracted it, so it is the lossless source the GLB was converted from
+and the file to go back to if a GLB ever needs regenerating; and Blender
+edits PLY natively, so the editing workflow Phase 1 already documented
+keeps working unchanged. The GLB is converted from that PLY with vertex
+and face counts preserved exactly, so the two files describe the same
+mesh in two formats, not two different meshes.
+
 What each output is for:
 
 | File | What it is | What it is for |
 | --- | --- | --- |
-| `geometry/high_quality_mesh.ply` | The mesh extracted from the trained Gaussian Opacity Fields model | The geometry source of truth. Edit it in Blender. It is the reference the collision and gameplay geometry should match. |
+| `geometry/high_quality_mesh.glb` | The mesh extracted from the trained Gaussian Opacity Fields model, converted from PLY to the GLB form of glTF 2.0 by the orchestrator's own `mesh_to_glb` stage | The primary faithful mesh in the plan's layout, and the geometry source of truth. Import it into Blender or Unreal Engine. It is the reference the collision and gameplay geometry should match. |
+| `geometry/high_quality_mesh.ply` | The same mesh exactly as Gaussian Opacity Fields extracted it, retained beside the GLB (see the note under the layout above) | The lossless conversion source, and the form to edit in Blender if you prefer its native PLY import. Same vertices and faces as the GLB. |
 | `geometry/collision_mesh.glb` | The collision mesh built by splat-transform (its `.collision.glb` output, renamed) | Unreal Engine collision. Import it as the static collision for the scene so a player can walk through the space and collide with walls and objects. |
 | `geometry/scene.voxel.json` and `geometry/scene.voxel.bin` | The voxel data the collision mesh was built from, kept as a pair | Raycast and broad-phase collision queries, and rebuilding the collision mesh at a different setting without re-running the whole pipeline. The two files belong together; keep both. |
 | `visuals/scene.ply` | The trained Gaussian splat, the point cloud file from the trained model | Photoreal visual appearance in Unreal Engine, rendered through NanoGS or StarLightGS. This is what the scene looks like; it is not used for collision or gameplay geometry. |
@@ -110,10 +125,12 @@ than asking one format to do both jobs.
   does not watch video memory and does not split a large scene into chunks
   for training. If a scene runs out of memory on the 16 GB card, raise
   `--resolution` and run again. Automatic chunked training is Phase 2.
-- **No .glb conversion of the high-quality mesh yet.** The high-quality
-  mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
-  Opacity Fields extracts it. Only the collision mesh is a `.glb` in
-  Phase 1.
+- **The .glb conversion of the high-quality mesh is in.** The
+  high-quality mesh is delivered as `high_quality_mesh.glb`, the primary
+  form in the plan's layout, converted from the Gaussian Opacity Fields
+  PLY by the orchestrator itself with no extra tool to install. The PLY
+  is retained beside it, for the reasons given in the output layout
+  section above.
 - **No Blender or Unreal automation.** The outputs are files ready to
   import. Importing them, and any manual cleanup, happens in Blender and
   Unreal as normal.

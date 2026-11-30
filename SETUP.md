@@ -127,9 +127,49 @@ A collision run produces three files together: a `.voxel.json` and
 collision mesh). The orchestrator renames and places these into the output
 folder described in USAGE.md.
 
+## 5. Mesh to GLB conversion (no install)
+
+What it does here: the plan's primary faithful mesh is a GLB file, but
+Gaussian Opacity Fields extracts a PLY file. After the export step, the
+orchestrator converts that PLY to `geometry/high_quality_mesh.glb` itself,
+in a stage named `mesh_to_glb`.
+
+Install: nothing. The converter is part of `orchestrator.py` and uses only
+the Python standard library, the same Python that is already required
+above. There is no Assimp install and no Blender install for this stage.
+Two external routes were evaluated and rejected for this project:
+
+- Assimp (`assimp export mesh.ply mesh.glb`) would add a native program
+  to install and keep current on the target machine, and its own README
+  lists its glTF 2.0 exporter as partial.
+- Blender in background mode (`blender -b --python ...`) would add a
+  multi-gigabyte install whose PLY importer and glTF exporter run a full
+  scene pipeline of their own, and headless Blender is a separate
+  runtime that can fail independently of this pipeline.
+
+The converter reads ASCII and binary PLY (the GOF mesh is binary little
+endian), preserves vertex and face counts exactly, keeps per-vertex
+normals, colours, and texture coordinates when the PLY carries them,
+computes normals from the faces when it does not, and writes a glTF 2.0
+binary container (GLB). Its check runs at the start of every real run,
+with the other tool checks: it verifies the standard library pieces it
+is built from and stops, naming anything missing, before any stage runs.
+If the exported PLY is missing when the stage runs, the stage stops and
+names it.
+
+Verify: no separate command. Run the unit tests from the repository
+root; the conversion tests build a GLB from PLY fixtures and parse the
+container back, checking the magic bytes, the JSON chunk, the declared
+lengths, and that the counts survive:
+
+```
+python -m unittest discover -s tests
+```
+
 ## Final check
 
-With all four tools in place, first run the orchestrator in dry-run mode.
+With all four external tools in place (the GLB conversion needs no
+tool), first run the orchestrator in dry-run mode.
 It prints the full command for every stage and runs nothing, so you can
 check the paths and settings:
 

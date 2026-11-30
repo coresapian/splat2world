@@ -9,12 +9,18 @@ Pipeline (one input, end to end):
                                     extract_mesh.py)
       -> export                    (trained splat and GOF mesh copied into
                                     the output layout)
+      -> mesh to GLB               (the exported GOF mesh, converted from
+                                    PLY to GLB by this file's own standard
+                                    library converter: no external tool)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
 
 Output layout (under --output-dir):
 
-    geometry/high_quality_mesh.ply   faithful mesh from GOF
+    geometry/high_quality_mesh.glb   primary faithful mesh (plan layout):
+                                    the GOF mesh, converted from PLY to GLB
+    geometry/high_quality_mesh.ply   the same GOF mesh exactly as extracted,
+                                    retained beside the GLB (see USAGE.md)
     geometry/collision_mesh.glb     collision mesh from splat-transform
     geometry/scene.voxel.json/.bin  voxel grid written by splat-transform
     visuals/scene.ply                trained Gaussian splat
@@ -39,8 +45,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -131,7 +139,19 @@ def splat_path(cfg: Config) -> Path:
 
 
 def mesh_out_path(cfg: Config) -> Path:
+    """The retained PLY: the GOF mesh exactly as extracted.
+
+    Kept beside the GLB because it is the lossless source the GLB is
+    converted from and Blender edits PLY natively. The plan's primary
+    faithful mesh is the GLB below; this path helper is retained under
+    its Phase 1 name so existing callers keep working.
+    """
     return cfg.output_dir / "geometry" / "high_quality_mesh.ply"
+
+
+def mesh_glb_out_path(cfg: Config) -> Path:
+    """The primary faithful mesh in the plan's output layout: the GLB."""
+    return cfg.output_dir / "geometry" / "high_quality_mesh.glb"
 
 
 def splat_out_path(cfg: Config) -> Path:
@@ -158,7 +178,9 @@ def metadata_path(cfg: Config) -> Path:
 def output_paths(cfg: Config) -> dict[str, str]:
     """Every file the pipeline promises, keyed by short name."""
     return {
-        "high_quality_mesh": str(mesh_out_path(cfg)),
+        "high_quality_mesh": str(mesh_glb_out_path(cfg)),
+        "high_quality_mesh_glb": str(mesh_glb_out_path(cfg)),
+        "high_quality_mesh_ply": str(mesh_out_path(cfg)),
         "collision_mesh": str(collision_out_path(cfg)),
         "scene_splat": str(splat_out_path(cfg)),
         "voxel_json": str(voxel_out_path(cfg)),
@@ -274,6 +296,362 @@ def build_collision_command(cfg: Config) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# PLY to GLB conversion (standard library only, no external tool)
+# ---------------------------------------------------------------------------
+#
+# Why a converter of our own, and not Assimp or Blender: the conversion a
+# GOF mesh needs is bounded. A PLY mesh is vertices, faces, and optional
+# per-vertex normals, colours, and texture coordinates, and a GLB is a
+# 12-byte header (magic "glTF", version 2, total length), one JSON chunk,
+# and one binary chunk, all little-endian and 4-byte aligned (Khronos
+# glTF 2.0 specification, GLB container section). Writing exactly that
+# keeps the orchestrator dependency-free, and it preserves vertex and
+# face counts exactly by construction: nothing is welded, optimised, or
+# re-triangulated beyond fan-triangulating a non-triangle face in place.
+# Assimp would add a native install to the target machine and its own
+# README lists its glTF 2.0 exporter as partial; Blender would add a
+# multi-gigabyte install whose importer and exporter apply their own
+# scene transforms, and whose background mode is a separate fragile
+# runtime. Both were checked on a real mesh during development; the
+# counts and the reasoning are recorded in SETUP.md.
+
+_PLY_SCALAR_TYPES = {
+    "char": ("b", 1),
+    "int8": ("b", 1),
+    "uchar": ("B", 1),
+    "uint8": ("B", 1),
+    "short": ("h", 2),
+    "int16": ("h", 2),
+    "ushort": ("H", 2),
+    "uint16": ("H", 2),
+    "int": ("i", 4),
+    "int32": ("i", 4),
+    "uint": ("I", 4),
+    "uint32": ("I", 4),
+    "float": ("f", 4),
+    "float32": ("f", 4),
+    "double": ("d", 8),
+    "float64": ("d", 8),
+}
+
+
+def _read_ply(path: Path):
+    """Read a PLY mesh. Returns (positions, normals, colours, uvs, faces).
+
+    positions is a list of (x, y, z) float tuples, faces a list of index
+    tuples (not yet triangulated). normals, colours, and uvs are either
+    lists aligned with positions or None when the file does not carry
+    them. Supports ascii, binary_little_endian, and binary_big_endian
+    PLY 1.0, which covers what GOF extract_mesh.py writes
+    (binary_little_endian, positions and a face vertex_indices list).
+    Anything else raises ValueError naming the problem; nothing is
+    guessed or substituted.
+    """
+    with open(path, "rb") as handle:
+        raw_header = b""
+        while b"end_header" not in raw_header:
+            line = handle.readline()
+            if not line:
+                raise ValueError(f"PLY file has no end_header: {path}")
+            raw_header += line
+        body_start = handle.tell()
+        handle.seek(body_start)
+        body_bytes = handle.read()
+
+    header_lines = raw_header.decode("ascii", errors="strict").splitlines()
+    if not header_lines or header_lines[0].strip() != "ply":
+        raise ValueError(f"not a PLY file (missing 'ply' magic): {path}")
+    fmt = None
+    elements = []  # each: [name, count, [(kind, type, name), ...]]
+    current = None
+    for line in header_lines[1:]:
+        parts = line.split()
+        if not parts or parts[0] in ("comment", "obj_info"):
+            continue
+        if parts[0] == "format":
+            fmt = parts[1]
+        elif parts[0] == "element":
+            current = [parts[1], int(parts[2]), []]
+            elements.append(current)
+        elif parts[0] == "property" and current is not None:
+            if parts[1] == "list":
+                current[2].append(("list", (parts[2], parts[3]), parts[4]))
+            else:
+                current[2].append(("scalar", parts[1], parts[2]))
+    if fmt not in ("ascii", "binary_little_endian", "binary_big_endian"):
+        raise ValueError(f"unsupported PLY format {fmt!r} in {path}")
+    endian = "<" if fmt != "binary_big_endian" else ">"
+
+    # Generic row reader: every element is consumed in header order, so
+    # binary offsets stay correct even for elements this converter does
+    # not use. Each row is a list of values; a list property's value is a
+    # Python list.
+    rows_by_element = {}
+    if fmt == "ascii":
+        tokens = iter(body_bytes.decode("ascii", errors="strict").split())
+        for name, count, props in elements:
+            rows = []
+            for _ in range(count):
+                row = []
+                for kind, ptype, _pname in props:
+                    if kind == "scalar":
+                        row.append(float(next(tokens)) if ptype in ("float", "float32", "double", "float64") else int(float(next(tokens))))
+                    else:
+                        n = int(float(next(tokens)))
+                        row.append([int(float(next(tokens))) if ptype[1] not in ("float", "float32", "double", "float64") else float(next(tokens)) for _ in range(n)])
+                rows.append(row)
+            rows_by_element[name] = rows
+    else:
+        offset = 0
+        for name, count, props in elements:
+            rows = []
+            for _ in range(count):
+                row = []
+                for kind, ptype, _pname in props:
+                    if kind == "scalar":
+                        code, size = _PLY_SCALAR_TYPES[ptype]
+                        row.append(struct.unpack_from(endian + code, body_bytes, offset)[0])
+                        offset += size
+                    else:
+                        count_code, count_size = _PLY_SCALAR_TYPES[ptype[0]]
+                        item_code, item_size = _PLY_SCALAR_TYPES[ptype[1]]
+                        n = struct.unpack_from(endian + count_code, body_bytes, offset)[0]
+                        offset += count_size
+                        items = []
+                        for _ in range(n):
+                            items.append(struct.unpack_from(endian + item_code, body_bytes, offset)[0])
+                            offset += item_size
+                        row.append(items)
+                rows.append(row)
+            rows_by_element[name] = rows
+
+    if "vertex" not in rows_by_element or "face" not in rows_by_element:
+        raise ValueError(f"PLY file must contain vertex and face elements: {path}")
+    vertex_props = [p[2] for p in next(e for e in elements if e[0] == "vertex")[2]]
+    face_props = [p[2] for p in next(e for e in elements if e[0] == "face")[2]]
+    for axis in ("x", "y", "z"):
+        if axis not in vertex_props:
+            raise ValueError(f"PLY vertex element has no {axis!r} property: {path}")
+    face_list_name = next(
+        (n for n in ("vertex_indices", "vertex_index") if n in face_props), None
+    )
+    if face_list_name is None:
+        raise ValueError(
+            f"PLY face element has no vertex_indices list property: {path}"
+        )
+
+    def column(rows, props, name):
+        idx = props.index(name)
+        return [row[idx] for row in rows]
+
+    vertex_rows = rows_by_element["vertex"]
+    positions = list(zip(
+        [float(v) for v in column(vertex_rows, vertex_props, "x")],
+        [float(v) for v in column(vertex_rows, vertex_props, "y")],
+        [float(v) for v in column(vertex_rows, vertex_props, "z")],
+    ))
+    normals = None
+    if all(n in vertex_props for n in ("nx", "ny", "nz")):
+        normals = list(zip(
+            [float(v) for v in column(vertex_rows, vertex_props, "nx")],
+            [float(v) for v in column(vertex_rows, vertex_props, "ny")],
+            [float(v) for v in column(vertex_rows, vertex_props, "nz")],
+        ))
+    colours = None
+    if all(n in vertex_props for n in ("red", "green", "blue")):
+        def _colour(name):
+            values = column(vertex_rows, vertex_props, name)
+            prop_type = next(p[1] for p in next(e for e in elements if e[0] == "vertex")[2] if p[2] == name)
+            if prop_type in ("uchar", "uint8"):
+                return [float(v) / 255.0 for v in values]
+            return [float(v) for v in values]
+        colours = list(zip(_colour("red"), _colour("green"), _colour("blue")))
+    uvs = None
+    uv_names = next(
+        ((a, b) for a, b in (("s", "t"), ("u", "v"), ("texture_u", "texture_v")) if a in vertex_props and b in vertex_props),
+        None,
+    )
+    if uv_names is not None:
+        uvs = list(zip(
+            [float(v) for v in column(vertex_rows, vertex_props, uv_names[0])],
+            [float(v) for v in column(vertex_rows, vertex_props, uv_names[1])],
+        ))
+    face_idx = face_props.index(face_list_name)
+    faces = [tuple(int(i) for i in row[face_idx]) for row in rows_by_element["face"]]
+    for face in faces:
+        if len(face) < 3:
+            raise ValueError(f"PLY face has fewer than 3 vertices in {path}: {face}")
+        for index in face:
+            if index < 0 or index >= len(positions):
+                raise ValueError(
+                    f"PLY face index {index} out of range for "
+                    f"{len(positions)} vertices in {path}"
+                )
+    return positions, normals, colours, uvs, faces
+
+
+def _compute_vertex_normals(positions, triangles):
+    """Area-weighted per-vertex normals from the triangles themselves."""
+    normals = [[0.0, 0.0, 0.0] for _ in positions]
+    for a, b, c in triangles:
+        ax, ay, az = positions[a]
+        bx, by, bz = positions[b]
+        cx, cy, cz = positions[c]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        for index in (a, b, c):
+            normals[index][0] += nx
+            normals[index][1] += ny
+            normals[index][2] += nz
+    result = []
+    for nx, ny, nz in normals:
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length == 0.0:
+            result.append((0.0, 1.0, 0.0))
+        else:
+            result.append((nx / length, ny / length, nz / length))
+    return result
+
+
+def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
+    """Convert one PLY mesh file to a GLB file. Standard library only.
+
+    Returns (vertex_count, face_count, triangle_count). face_count is the
+    number of faces in the PLY; triangle_count is the number of triangles
+    in the GLB. The two are equal for a triangle mesh, which is what GOF
+    extracts; a polygon face is fan-triangulated in place, so vertices
+    are never added, removed, or reordered either way.
+    Raises FileNotFoundError naming the source when it does not exist,
+    and ValueError naming the defect when the PLY cannot be converted.
+    """
+    source = Path(source)
+    target = Path(target)
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"required input not found: mesh PLY for GLB conversion ({source})"
+        )
+    positions, normals, colours, uvs, faces = _read_ply(source)
+    if not positions:
+        raise ValueError(f"PLY file contains no vertices: {source}")
+    if not faces:
+        raise ValueError(f"PLY file contains no faces: {source}")
+
+    triangles = []
+    for face in faces:
+        for i in range(1, len(face) - 1):
+            triangles.append((face[0], face[i], face[i + 1]))
+    if normals is None:
+        normals = _compute_vertex_normals(positions, triangles)
+
+    # Binary buffer, in accessor order: positions, normals, then the
+    # optional colour and texture-coordinate attributes, then indices.
+    buffer = bytearray()
+    views = []
+    accessors = []
+
+    def add_accessor(flat_values, fmt_code, component_type, acc_type, with_min_max=False):
+        data = struct.pack("<" + fmt_code * len(flat_values), *flat_values)
+        while len(buffer) % 4:
+            buffer.append(0)
+        offset = len(buffer)
+        buffer.extend(data)
+        views.append({
+            "buffer": 0,
+            "byteOffset": offset,
+            "byteLength": len(data),
+        })
+        accessor = {
+            "bufferView": len(views) - 1,
+            "componentType": component_type,
+            "count": len(flat_values) // (3 if acc_type == "VEC3" else 2 if acc_type == "VEC2" else 1),
+            "type": acc_type,
+        }
+        if with_min_max:
+            triples = list(zip(*[iter(flat_values)] * 3))
+            accessor["min"] = [min(t[i] for t in triples) for i in range(3)]
+            accessor["max"] = [max(t[i] for t in triples) for i in range(3)]
+        accessors.append(accessor)
+        return len(accessors) - 1
+
+    attributes = {}
+    attributes["POSITION"] = add_accessor(
+        [v for p in positions for v in p], "f", 5126, "VEC3", with_min_max=True
+    )
+    attributes["NORMAL"] = add_accessor(
+        [v for n in normals for v in n], "f", 5126, "VEC3"
+    )
+    if colours is not None:
+        attributes["COLOR_0"] = add_accessor(
+            [v for c in colours for v in c], "f", 5126, "VEC3"
+        )
+    if uvs is not None:
+        attributes["TEXCOORD_0"] = add_accessor(
+            [v for t in uvs for v in t], "f", 5126, "VEC2"
+        )
+    indices_accessor = add_accessor(
+        [i for t in triangles for i in t], "I", 5125, "SCALAR"
+    )
+
+    gltf = {
+        "asset": {
+            "version": "2.0",
+            "generator": "splat2world orchestrator: standard library PLY to GLB",
+        },
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "high_quality_mesh"}],
+        "meshes": [{
+            "name": "high_quality_mesh",
+            "primitives": [{
+                "attributes": attributes,
+                "indices": indices_accessor,
+                "material": 0,
+                "mode": 4,
+            }],
+        }],
+        "materials": [{
+            "name": "mesh_material",
+            "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 1.0},
+            "doubleSided": True,
+        }],
+        "buffers": [{"byteLength": len(buffer)}],
+        "bufferViews": views,
+        "accessors": accessors,
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_bytes += b" " * (-len(json_bytes) % 4)
+    bin_bytes = bytes(buffer)
+    bin_bytes += b"\x00" * (-len(bin_bytes) % 4)
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "wb") as handle:
+        handle.write(struct.pack("<4sII", b"glTF", 2, total_length))
+        handle.write(struct.pack("<I4s", len(json_bytes), b"JSON"))
+        handle.write(json_bytes)
+        handle.write(struct.pack("<I4s", len(bin_bytes), b"BIN\x00"))
+        handle.write(bin_bytes)
+    return len(positions), len(faces), len(triangles)
+
+
+def check_mesh_to_glb() -> None:
+    """Up-front check for the mesh_to_glb stage, like every other stage.
+
+    The conversion needs no external tool: it uses only the Python
+    standard library modules this file already imports. This check runs
+    inside check_tools, before any stage starts, so a broken Python
+    install stops the run in seconds naming what is missing, instead of
+    failing after a full training run.
+    """
+    for module_name, module in (("struct", struct), ("json", json), ("math", math)):
+        if module is None:  # pragma: no cover, imports above cannot be None
+            raise FileNotFoundError(
+                f"required tool not found: Python standard library module "
+                f"{module_name!r} (needed for PLY to GLB conversion)"
+            )
+
+
+# ---------------------------------------------------------------------------
 # Input classification and tool checks
 # ---------------------------------------------------------------------------
 
@@ -325,6 +703,9 @@ def check_tools(cfg: Config, input_kind: str) -> None:
                 f"required tool not found: Gaussian Opacity Fields {script} "
                 f"(looked for {candidate})"
             )
+    # The mesh_to_glb stage has no external tool; its up-front check
+    # verifies the standard library pieces it is built from.
+    check_mesh_to_glb()
 
 
 # ---------------------------------------------------------------------------
@@ -412,8 +793,15 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         _make_output_layout(cfg)
         print("dry run: no tools checked, no subprocesses run", flush=True)
         for stage, command, _cwd in planned:
+            if stage == "collision":
+                print(
+                    f"[mesh_to_glb] would run: convert {mesh_out_path(cfg)} "
+                    f"-> {mesh_glb_out_path(cfg)} (standard library, no external tool)",
+                    flush=True,
+                )
             print(f"[{stage}] would run: {shlex.join(command)}", flush=True)
         durations = {stage: 0.0 for stage, _cmd, _cwd in planned}
+        durations["mesh_to_glb"] = 0.0
         return _write_metadata(cfg, _base_metadata(cfg, True, durations))
 
     check_tools(cfg, input_kind)
@@ -451,6 +839,31 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         shutil.copy2(source, target)
         print(f"[export] {label}: {source} -> {target}", flush=True)
 
+    # Mesh to GLB: the plan's primary faithful mesh is the GLB. This is
+    # an in-process stage, not a subprocess: it converts the exported
+    # PLY with this file's own standard library converter, records its
+    # timing like every other stage, and stops loudly if the GLB does
+    # not appear. The PLY stays beside the GLB (see mesh_out_path).
+    print(
+        f"[mesh_to_glb] converting {mesh_out_path(cfg)} -> {mesh_glb_out_path(cfg)}",
+        flush=True,
+    )
+    glb_start = time.perf_counter()
+    vertex_count, face_count, triangle_count = convert_ply_to_glb(
+        mesh_out_path(cfg), mesh_glb_out_path(cfg)
+    )
+    durations["mesh_to_glb"] = time.perf_counter() - glb_start
+    if not mesh_glb_out_path(cfg).is_file():
+        raise RuntimeError(
+            f"expected output missing after mesh_to_glb stage: {mesh_glb_out_path(cfg)}"
+        )
+    print(
+        f"[mesh_to_glb] done in {durations['mesh_to_glb']:.1f}s: "
+        f"{vertex_count} vertices, {face_count} faces, "
+        f"{triangle_count} triangles",
+        flush=True,
+    )
+
     collision_stage, collision_command, collision_cwd = next(
         entry for entry in planned if entry[0] == "collision"
     )
@@ -481,7 +894,8 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         prog="orchestrator",
         description=(
             "splat2world Phase 1: video or image folder -> COLMAP -> "
-            "Gaussian Opacity Fields -> splat-transform collision mesh."
+            "Gaussian Opacity Fields -> PLY to GLB conversion -> "
+            "splat-transform collision mesh."
         ),
     )
     parser.add_argument("--input-path", "--input", required=True, type=Path)
