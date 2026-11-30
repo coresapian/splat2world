@@ -566,7 +566,17 @@ non-triangle faces cannot be distinguished from a broken conversion
 by header counts alone and would fail parity for human review,
 which is the safe direction. Phase 6 verified the triangle case on
 real public meshes (Lucy100k and Wuson, counts exact, the first
-also read back independently through Assimp).
+also read back independently through Assimp). One known
+difference between the two GLB graders, recorded for merge time
+(Phase 6's ack, 2026-11-29): Phase 4's `high_quality_mesh_glb`
+check keeps the flat exact equality rule, so the ASCII
+non-triangle case that passes here on a computed expectation
+surfaces as a failure there, and therefore fails the run through
+check 11's gate. Both graders fail safe, neither passes a wrong
+count silently, and neither is affected on real GOF output, which
+is triangles. Not a conflict to resolve now; a merge that ever
+feeds non-triangle meshes to the pipeline should reconcile the
+two rules deliberately.
 
 Ordering note for a merged run, recorded 2026-11-29 from both
 branches' code: Phase 7's cleanup rewrites the output PLY after
