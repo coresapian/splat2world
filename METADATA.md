@@ -17,7 +17,9 @@ Sources, per section:
   d76f5ed, plus the Phase 8 base fix on this branch.
 - Phase 2: read from `orchestrator.py` at `phase2-vram` 3e61d42.
 - Phase 3: read from `orchestrator.py` at `phase3-vcar` 641f760.
-- Phase 4: read from `orchestrator.py` at `phase4-quality` 8d568a1.
+- Phase 4: read from `orchestrator.py` at `phase4-quality` 86c743f
+  (the GLB check landed at fa51db4 and the cleanup cross-check at
+  86c743f, both after the first audit pass at 8d568a1).
 - Phase 5: read from `validate.py` and `VALIDATION.md` at
   `phase5-validation` 5874467. Phase 5 writes no metadata; it is the
   reader whose expectations this contract must satisfy.
@@ -210,18 +212,34 @@ thresholds: {...}, checks: [...], summary: {...}}`.
 
 `checks`: one entry per check, each
 `{name, passed (boolean or null), skipped (boolean), measured,
-thresholds, detail (string)}`. Check names:
+thresholds, detail (string)}`. Six checks, in written order:
 `colmap_registered_fraction`, `high_quality_mesh_ply`,
-`splat_gaussian_count`, `collision_mesh_glb`, `segmentation_outputs`.
-The `segmentation_outputs` check is skipped (`passed` null) when
-segmentation was not enabled. Measured values per check, as written
-by the code:
+`high_quality_mesh_glb`, `splat_gaussian_count`, `collision_mesh_glb`,
+`segmentation_outputs`. The `segmentation_outputs` check is skipped
+(`passed` null) when segmentation was not enabled. Measured values
+per check, as written by the code:
 
 - `colmap_registered_fraction`: `{extracted_images, registered_images
   (integer or null), registered_fraction (number, 0 to 1), error
   (string or null)}`
 - `high_quality_mesh_ply`: `{path, size_bytes, format, vertex_count,
-  face_count, error}`, counts integer or null
+  face_count, error, cleanup_vertices_after, cleanup_faces_after,
+  cleanup_cross_check}`, counts integer or null.
+  `cleanup_cross_check` is one of `"not_run"`, `"skipped"`, `"match"`,
+  `"mismatch"`: `run_quality_checks` accepts the Phase 7 cleanup
+  result dict as an optional argument, and when cleanup ran
+  (enabled and not skipped) the measured PLY counts must equal
+  `mesh_cleanup.vertices_after` and `faces_after` exactly, or this
+  check fails. On the Phase 4 branch alone no dict is supplied and
+  the cross-check records `"not_run"`.
+- `high_quality_mesh_glb`: `{path, size_bytes, vertex_count,
+  triangle_count, ply_vertex_count, ply_face_count, counts_match,
+  error}`, counts integer or null, `counts_match` boolean or null.
+  The GLB is Phase 6's primary mesh: it must be a valid GLB whose
+  accessor vertex and triangle counts meet the same floors as the
+  PLY check (no new threshold keys; it reuses
+  `quality_min_mesh_vertices` and `quality_min_mesh_faces`), and its
+  counts must equal the PLY counts exactly, or this check fails.
 - `splat_gaussian_count`: `{path, size_bytes, format, gaussian_count,
   error}`, count integer or null
 - `collision_mesh_glb`: `{path, size_bytes, glb_version,
@@ -230,14 +248,18 @@ by the code:
   strings), files: [{object, path, size_bytes, gaussian_count,
   error}], summary_file: {path, size_bytes, error} or null}`
 
-`summary`: flat headline counts. Keys:
+`summary`: flat headline counts, seventeen keys:
 `colmap_extracted_images` (integer), `colmap_registered_images`
 (integer or null), `colmap_registered_fraction` (number, a fraction
 in [0, 1], not a percent), `mesh_vertex_count`, `mesh_face_count`,
-`mesh_size_bytes`, `gaussian_count`, `splat_size_bytes`,
-`collision_mesh_size_bytes` (integers or null), and
-`segmentation_enabled` (boolean), `segmentation_expected_objects`,
-`segmentation_present_objects` (integers).
+`mesh_size_bytes`, `mesh_cleanup_counts_match` (boolean or null:
+true on `"match"`, false on `"mismatch"`, null otherwise),
+`mesh_glb_vertex_count`, `mesh_glb_triangle_count`,
+`mesh_glb_size_bytes`, `mesh_counts_match` (boolean or null),
+`gaussian_count`, `splat_size_bytes`, `collision_mesh_size_bytes`
+(integers or null), and `segmentation_enabled` (boolean),
+`segmentation_expected_objects`, `segmentation_present_objects`
+(integers).
 
 Contract warning: the plan-required counts exist on this branch only
 inside `quality_checks` (`summary.gaussian_count`,
