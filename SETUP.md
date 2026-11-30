@@ -1,6 +1,6 @@
-# splat2world Phase 1: Setup
+# splat2world: Setup
 
-How to prepare a machine to run the Phase 1 orchestrator. The orchestrator is a
+How to prepare a machine to run the orchestrator (Phase 1 pipeline plus Phase 2 part 1 VRAM monitoring). The orchestrator is a
 single Python file, standard library only. Everything else in this pipeline is
 an external tool, and the orchestrator checks for each one before it starts.
 If a tool is missing, the run stops with an error naming the tool. It never
@@ -127,6 +127,28 @@ A collision run produces three files together: a `.voxel.json` and
 collision mesh). The orchestrator renames and places these into the output
 folder described in USAGE.md.
 
+## 5. nvidia-smi (VRAM monitoring only, not a required tool)
+
+What it does here: video memory monitoring only. While Gaussian Opacity
+Fields training runs, the orchestrator polls `nvidia-smi` for the graphics
+card memory in use and records the peak in `metadata.json` under `vram`.
+
+`nvidia-smi` normally ships with the NVIDIA driver, so on a machine with a
+working driver install there is usually nothing extra to install. The
+orchestrator does not check for it in its opening tool check and a real
+run does not stop if it is missing: training still runs, and the metadata
+records `vram.available` as `false` with an `unavailable_reason`. That is
+an instrumentation gap, not a pipeline failure.
+
+Verify, if you want monitoring on the target machine:
+
+```
+nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+```
+
+This should print one integer per graphics card: memory used, in
+mebibytes.
+
 ## Final check
 
 With all four tools in place, first run the orchestrator in dry-run mode.
@@ -150,5 +172,6 @@ its first stage.
 | Orchestrator stops with a "tool not found" error naming `colmap`, `ffmpeg`, or `splat-transform` | That program is not installed, or it is installed but not on your path | Install it as described above, confirm its verify command works in the same terminal, then run again |
 | Orchestrator stops because `train.py` or `extract_mesh.py` is missing | The path passed as `--gof-dir` is wrong, or the GOF clone is incomplete | Check the path points at the root of the GOF clone, and re-clone or complete the clone if a file is missing |
 | CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
+| `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |

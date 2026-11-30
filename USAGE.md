@@ -1,11 +1,19 @@
-# splat2world Phase 1: Usage
+# splat2world: Usage
+
+Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training).
 
 The Phase 1 orchestrator takes an iPhone video, or a folder of images, and
 runs the whole pipeline in order: frame extraction (video only), COLMAP,
 Gaussian Opacity Fields training, Gaussian Opacity Fields mesh extraction,
 and splat-transform collision generation. One command, no manual steps
-between stages. If any stage fails, or any tool is missing, the run stops
-and says so. It never substitutes another tool.
+between stages. If any stage fails, or any required tool is missing, the
+run stops and says so. It never substitutes another tool. While the
+Gaussian Opacity Fields training stage runs, the orchestrator also polls
+the graphics card memory in use with `nvidia-smi` (once per second by
+default) and records the peak in `metadata.json` under `vram`. That
+monitoring is instrumentation only: if `nvidia-smi` is absent or fails,
+the run continues and `metadata.json` records that monitoring was
+unavailable, with the reason.
 
 ## Quick start
 
@@ -66,7 +74,9 @@ Every option, with its default and what it means in plain English:
 | `--collision-mesh` | `smooth` | The style of collision mesh. `smooth` builds a smoothed marching-cubes mesh. `faces` builds a watertight mesh whose faces match the voxel grid exactly. |
 | `--matcher` | `sequential` | How COLMAP pairs images. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. |
 | `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model) and the Gaussian Opacity Fields model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
-| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. |
+| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. A dry run does not monitor VRAM; its metadata records VRAM monitoring as unavailable because it was a dry run. |
+| `--nvidia-smi-bin` | `nvidia-smi` | The `nvidia-smi` program to poll for video memory during Gaussian Opacity Fields training. Only used for monitoring. If it is not found, training still runs and the metadata records monitoring as unavailable. |
+| `--vram-poll-interval` | `1.0` | Seconds between video memory polls during training. Must be greater than zero. Smaller values sample more often and add a little more overhead; larger values can miss a short peak. |
 
 ## Output layout
 
@@ -95,7 +105,7 @@ What each output is for:
 | `geometry/scene.voxel.json` and `geometry/scene.voxel.bin` | The voxel data the collision mesh was built from, kept as a pair | Raycast and broad-phase collision queries, and rebuilding the collision mesh at a different setting without re-running the whole pipeline. The two files belong together; keep both. |
 | `visuals/scene.ply` | The trained Gaussian splat, the point cloud file from the trained model | Photoreal visual appearance in Unreal Engine, rendered through NanoGS or StarLightGS. This is what the scene looks like; it is not used for collision or gameplay geometry. |
 | `segmentation/` | An empty folder in Phase 1 | Reserved for per-object splat files in Phase 3, when segmentation is added. |
-| `metadata.json` | A record of the run | What was run, with which settings, and what it produced: input, parameters, stage timings, Gaussian count, and mesh triangle count where the tools report them. Check this first when comparing two runs. |
+| `metadata.json` | A record of the run | What was run, with which settings, and what it produced: input, parameters, stage timings, and a `vram` entry for the training stage (`peak_mib` in mebibytes, `samples`, `available`, and `unavailable_reason` when monitoring could not run). Check this first when comparing two runs. |
 
 The split that matters: the mesh is the truth for geometry and collision,
 the splat is the truth for appearance. The hybrid output keeps both, rather
@@ -106,10 +116,15 @@ than asking one format to do both jobs.
 - **No VCAR segmentation yet.** Nothing is split into per-object splats.
   The `segmentation/` output folder is reserved for this and stays empty.
   Segmentation is Phase 3.
-- **No VRAM monitoring and no hierarchical chunking yet.** The orchestrator
-  does not watch video memory and does not split a large scene into chunks
-  for training. If a scene runs out of memory on the 16 GB card, raise
-  `--resolution` and run again. Automatic chunked training is Phase 2.
+- **VRAM monitoring is in; hierarchical chunking is not.** Since Phase 2
+  part 1, the orchestrator watches video memory during Gaussian Opacity
+  Fields training and records the peak in `metadata.json`. It does not
+  act on that peak and does not split a large scene into chunks for
+  training. If a scene runs out of memory on the 16 GB card, raise
+  `--resolution` and run again. Automatic chunked training is the other
+  half of Phase 2 and is not built yet: it needs a design decision first,
+  because switching trainers mid-run would conflict with this project's
+  no-fallbacks rule for pipeline stages.
 - **No .glb conversion of the high-quality mesh yet.** The high-quality
   mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
   Opacity Fields extracts it. Only the collision mesh is a `.glb` in

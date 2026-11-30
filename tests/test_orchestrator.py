@@ -23,12 +23,15 @@ for _candidate in (_HERE, _HERE.parent):
 
 from orchestrator import (  # noqa: E402
     Config,
+    VramMonitor,
     build_collision_command,
     build_colmap_commands,
     build_frame_extract_command,
     build_gof_commands,
+    build_nvidia_smi_command,
     gof_mesh_path,
     model_dir,
+    parse_nvidia_smi_memory_used,
     run_pipeline,
     scene_dir,
     splat_path,
@@ -67,6 +70,13 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.voxel_size, 0.05)
             self.assertEqual(cfg.collision_mesh, "smooth")
             self.assertEqual(cfg.matcher, "sequential")
+            self.assertEqual(cfg.nvidia_smi_bin, "nvidia-smi")
+            self.assertEqual(cfg.vram_poll_interval_seconds, 1.0)
+
+    def test_config_rejects_non_positive_vram_poll_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                make_cfg(Path(tmp), vram_poll_interval_seconds=0)
 
 
 class FrameExtractCommandTests(unittest.TestCase):
@@ -214,6 +224,93 @@ class PathHelperTests(unittest.TestCase):
             self.assertTrue(str(point_cloud).startswith(str(model_dir(cfg))))
 
 
+class VramParsingTests(unittest.TestCase):
+    def test_nvidia_smi_command_structure(self):
+        command = build_nvidia_smi_command("nvidia-smi")
+        self.assertEqual(command[0], "nvidia-smi")
+        self.assertIn("--query-gpu=memory.used", command)
+        self.assertIn("--format=csv,noheader,nounits", command)
+
+    def test_parse_single_gpu(self):
+        self.assertEqual(parse_nvidia_smi_memory_used("1234\n"), [1234])
+
+    def test_parse_multiple_gpus_and_whitespace(self):
+        self.assertEqual(
+            parse_nvidia_smi_memory_used(" 100 \n2500\n\n"), [100, 2500]
+        )
+
+    def test_parse_extra_fields_ignored(self):
+        self.assertEqual(parse_nvidia_smi_memory_used("4096, 16384\n"), [4096])
+
+    def test_parse_empty_output(self):
+        self.assertEqual(parse_nvidia_smi_memory_used(""), [])
+        self.assertEqual(parse_nvidia_smi_memory_used("\n  \n"), [])
+
+    def test_parse_garbage_raises(self):
+        with self.assertRaises(ValueError):
+            parse_nvidia_smi_memory_used("not-a-number\n")
+
+
+class VramMonitorTests(unittest.TestCase):
+    def test_peak_tracking_with_fake_sampler(self):
+        samples = iter([100, 900, 400, 900])
+        monitor = VramMonitor(sampler=lambda: next(samples))
+        for _ in range(4):
+            monitor.sample_once()
+        self.assertTrue(monitor.available)
+        self.assertEqual(monitor.peak_mib, 900)
+        self.assertEqual(monitor.sample_count, 4)
+        data = monitor.to_dict()
+        self.assertEqual(data["stage"], "gof_train")
+        self.assertEqual(data["peak_mib"], 900)
+        self.assertEqual(data["samples"], 4)
+        self.assertIs(data["available"], True)
+        self.assertIsNone(data["unavailable_reason"])
+
+    def test_missing_nvidia_smi_is_recorded_not_raised(self):
+        def missing():
+            raise FileNotFoundError("nvidia-smi not found (looked for 'nvidia-smi' on PATH)")
+
+        monitor = VramMonitor(sampler=missing)
+        self.assertIsNone(monitor.sample_once())
+        self.assertFalse(monitor.available)
+        self.assertIsNone(monitor.peak_mib)
+        self.assertEqual(monitor.sample_count, 0)
+        self.assertIn("nvidia-smi not found", monitor.unavailable_reason)
+
+    def test_sampler_error_is_recorded_not_raised(self):
+        def boom():
+            raise RuntimeError("nvidia-smi failed with exit code 9")
+
+        monitor = VramMonitor(sampler=boom)
+        self.assertIsNone(monitor.sample_once())
+        self.assertFalse(monitor.available)
+        self.assertIn("RuntimeError", monitor.unavailable_reason)
+
+    def test_threaded_monitor_records_peak_and_stops(self):
+        import time as _time
+
+        values = [10, 700, 20]
+        state = {"i": 0}
+
+        def sampler():
+            value = values[min(state["i"], len(values) - 1)]
+            state["i"] += 1
+            return value
+
+        monitor = VramMonitor(poll_interval_seconds=0.01, sampler=sampler)
+        monitor.start()
+        _time.sleep(0.08)
+        monitor.stop()
+        self.assertTrue(monitor.available)
+        self.assertEqual(monitor.peak_mib, 700)
+        self.assertGreaterEqual(monitor.sample_count, 2)
+
+    def test_monitor_rejects_non_positive_interval(self):
+        with self.assertRaises(ValueError):
+            VramMonitor(poll_interval_seconds=0)
+
+
 class RunPipelineTests(unittest.TestCase):
     def _cfg_with_image_input(self, root: Path, **overrides) -> Config:
         input_dir = root / "input"
@@ -239,6 +336,15 @@ class RunPipelineTests(unittest.TestCase):
             metadata = json.loads(metadata_file.read_text())
             self.assertEqual(metadata["iterations"], 30000)
             self.assertEqual(metadata["seed_pos"], cfg.seed_pos)
+            # Phase 2 part 1: dry runs record VRAM monitoring as
+            # unavailable (not run), with no peak, and never fail.
+            self.assertIn("vram", metadata)
+            self.assertIs(metadata["vram"]["available"], False)
+            self.assertIsNone(metadata["vram"]["peak_mib"])
+            self.assertEqual(metadata["vram"]["samples"], 0)
+            self.assertEqual(metadata["vram"]["stage"], "gof_train")
+            self.assertIn("dry_run", metadata["vram"]["unavailable_reason"])
+            self.assertEqual(result["vram"], metadata["vram"])
 
             # A dry run must not touch the tools or produce stage outputs.
             self.assertEqual(list(cfg.gof_dir.iterdir()), [])

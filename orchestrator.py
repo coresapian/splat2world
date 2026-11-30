@@ -12,6 +12,14 @@ Pipeline (one input, end to end):
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
 
+    While the Gaussian Opacity Fields training stage runs, video memory
+    (VRAM) use is polled with nvidia-smi and the peak is recorded in
+    metadata.json (Phase 2, part 1). Monitoring is instrumentation only:
+    it never kills or fails the training run, and if nvidia-smi is absent
+    or fails, metadata records that monitoring was unavailable and the
+    pipeline continues. That exception applies to monitoring only; the
+    pipeline stages themselves still get no fallbacks.
+
 Output layout (under --output-dir):
 
     geometry/high_quality_mesh.ply   faithful mesh from GOF
@@ -43,6 +51,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,12 +83,19 @@ class Config:
     voxel_size: float = 0.05
     collision_mesh: str = "smooth"
     matcher: str = "sequential"
+    nvidia_smi_bin: str = "nvidia-smi"
+    vram_poll_interval_seconds: float = 1.0
 
     def __post_init__(self) -> None:
         self.input_path = Path(self.input_path)
         self.output_dir = Path(self.output_dir)
         self.work_dir = Path(self.work_dir)
         self.gof_dir = Path(self.gof_dir)
+        if self.vram_poll_interval_seconds <= 0:
+            raise ValueError(
+                "vram_poll_interval_seconds must be greater than zero, "
+                f"got {self.vram_poll_interval_seconds!r}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -328,19 +344,199 @@ def check_tools(cfg: Config, input_kind: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# VRAM monitoring (Phase 2, part 1: instrumentation only, never a stage)
+# ---------------------------------------------------------------------------
+
+
+def build_nvidia_smi_command(nvidia_smi_bin: str) -> list[str]:
+    """nvidia-smi: memory used per graphics card, in mebibytes, no header."""
+    return [
+        nvidia_smi_bin,
+        "--query-gpu=memory.used",
+        "--format=csv,noheader,nounits",
+    ]
+
+
+def parse_nvidia_smi_memory_used(output: str) -> list[int]:
+    """Parse nvidia-smi csv,noheader,nounits memory.used output.
+
+    One line per graphics card, one integer (mebibytes) per line. Extra
+    comma-separated fields after the first are ignored, so output with
+    additional queried fields still parses. Empty output returns an empty
+    list. A non-empty line whose first field is not an integer raises
+    ValueError: garbage from the tool must be visible, not silently read
+    as zero.
+    """
+    values: list[int] = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        first = stripped.split(",", 1)[0].strip()
+        try:
+            values.append(int(first))
+        except ValueError:
+            raise ValueError(
+                f"unparseable nvidia-smi memory.used line: {line!r}"
+            ) from None
+    return values
+
+
+def _sample_vram_used_mib(nvidia_smi_bin: str) -> int:
+    """One live sample: the largest memory.used across graphics cards.
+
+    Raises FileNotFoundError if nvidia-smi is absent, RuntimeError if it
+    exits non-zero or reports no values. Callers that monitor must catch
+    these; see VramMonitor.
+    """
+    if shutil.which(nvidia_smi_bin) is None:
+        raise FileNotFoundError(
+            f"nvidia-smi not found (looked for {nvidia_smi_bin!r} on PATH)"
+        )
+    result = subprocess.run(
+        build_nvidia_smi_command(nvidia_smi_bin),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"nvidia-smi failed with exit code {result.returncode}"
+        )
+    values = parse_nvidia_smi_memory_used(result.stdout)
+    if not values:
+        raise RuntimeError("nvidia-smi reported no memory.used values")
+    return max(values)
+
+
+class VramMonitor:
+    """Poll graphics card memory in a background thread and track the peak.
+
+    Monitoring must never kill, slow, or fail the work it watches, so
+    every sampling error is caught inside the monitor: it is recorded in
+    ``unavailable_reason`` and polling stops (for a missing nvidia-smi) or
+    the sample is skipped. ``sampler`` is injectable for tests: a callable
+    returning one sample in mebibytes, or raising like the real sampler.
+    """
+
+    def __init__(
+        self,
+        nvidia_smi_bin: str = "nvidia-smi",
+        poll_interval_seconds: float = 1.0,
+        sampler=None,
+    ) -> None:
+        if poll_interval_seconds <= 0:
+            raise ValueError(
+                "poll_interval_seconds must be greater than zero, "
+                f"got {poll_interval_seconds!r}"
+            )
+        self.nvidia_smi_bin = nvidia_smi_bin
+        self.poll_interval_seconds = float(poll_interval_seconds)
+        self._sampler = sampler if sampler is not None else (
+            lambda: _sample_vram_used_mib(self.nvidia_smi_bin)
+        )
+        self.peak_mib: int | None = None
+        self.sample_count: int = 0
+        self.available: bool = False
+        self.unavailable_reason: str | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._fatal = False
+
+    def sample_once(self) -> int | None:
+        """Take one sample, updating the peak. Never raises."""
+        try:
+            value = self._sampler()
+        except FileNotFoundError as error:
+            self.unavailable_reason = str(error)
+            self._fatal = True
+            return None
+        except Exception as error:  # monitoring must never fail the run
+            self.unavailable_reason = f"{type(error).__name__}: {error}"
+            return None
+        if value is None:
+            self.unavailable_reason = "nvidia-smi sampler returned no value"
+            return None
+        value = int(value)
+        self.available = True
+        self.unavailable_reason = None
+        self.sample_count += 1
+        if self.peak_mib is None or value > self.peak_mib:
+            self.peak_mib = value
+        return value
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.sample_once()
+            if self._fatal:
+                break
+            self._stop.wait(self.poll_interval_seconds)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="vram-monitor", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.poll_interval_seconds + 5.0)
+            self._thread = None
+
+    def to_dict(self) -> dict:
+        """The metadata.json ``vram`` entry for the training stage."""
+        return {
+            "stage": "gof_train",
+            "available": self.available,
+            "peak_mib": self.peak_mib,
+            "samples": self.sample_count,
+            "nvidia_smi_bin": self.nvidia_smi_bin,
+            "poll_interval_seconds": self.poll_interval_seconds,
+            "unavailable_reason": self.unavailable_reason,
+        }
+
+
+def _unavailable_vram(cfg: Config, reason: str) -> dict:
+    monitor = VramMonitor(
+        nvidia_smi_bin=cfg.nvidia_smi_bin,
+        poll_interval_seconds=cfg.vram_poll_interval_seconds,
+    )
+    monitor.unavailable_reason = reason
+    return monitor.to_dict()
+
+
+# ---------------------------------------------------------------------------
 # Stage execution
 # ---------------------------------------------------------------------------
 
 
-def _run(stage: str, command: list[str], cwd: Path | None = None) -> float:
+def _run(
+    stage: str,
+    command: list[str],
+    cwd: Path | None = None,
+    vram_monitor: VramMonitor | None = None,
+) -> float:
     """Run one command with visible progress. Returns elapsed seconds.
 
     check semantics are handled manually so a failure raises RuntimeError
-    naming the stage, the exit code, and the exact command.
+    naming the stage, the exit code, and the exact command. If a VRAM
+    monitor is given, it polls in the background for exactly the duration
+    of this command and is always stopped afterwards, even on failure;
+    the monitor itself never raises.
     """
     print(f"[{stage}] $ {shlex.join(command)}", flush=True)
     start = time.perf_counter()
-    result = subprocess.run(command, cwd=cwd)
+    if vram_monitor is not None:
+        vram_monitor.start()
+    try:
+        result = subprocess.run(command, cwd=cwd)
+    finally:
+        if vram_monitor is not None:
+            vram_monitor.stop()
     elapsed = time.perf_counter() - start
     if result.returncode != 0:
         raise RuntimeError(
@@ -378,7 +574,11 @@ def _write_metadata(cfg: Config, metadata: dict) -> dict:
     return metadata
 
 
-def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> dict:
+def _base_metadata(
+    cfg: Config, dry_run: bool, durations: dict[str, float], vram: dict | None = None
+) -> dict:
+    if vram is None:
+        vram = _unavailable_vram(cfg, "monitoring not run")
     return {
         "input": str(cfg.input_path),
         "dry_run": dry_run,
@@ -389,6 +589,7 @@ def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> d
         "collision_mesh": cfg.collision_mesh,
         "matcher": cfg.matcher,
         "stage_durations_seconds": durations,
+        "vram": vram,
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
     }
@@ -414,7 +615,8 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         for stage, command, _cwd in planned:
             print(f"[{stage}] would run: {shlex.join(command)}", flush=True)
         durations = {stage: 0.0 for stage, _cmd, _cwd in planned}
-        return _write_metadata(cfg, _base_metadata(cfg, True, durations))
+        vram = _unavailable_vram(cfg, "dry_run: monitoring not run")
+        return _write_metadata(cfg, _base_metadata(cfg, True, durations, vram=vram))
 
     check_tools(cfg, input_kind)
 
@@ -433,13 +635,26 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             shutil.copy2(image, images_dir(cfg) / image.name)
         durations["prepare_images"] = time.perf_counter() - start
 
+    # VRAM monitoring covers only the training stage: that is the stage
+    # the 16 GB budget in ENGINEERING_PLAN.md is about. One monitor for
+    # the whole run_pipeline call, started and stopped inside _run.
+    vram_monitor = VramMonitor(
+        nvidia_smi_bin=cfg.nvidia_smi_bin,
+        poll_interval_seconds=cfg.vram_poll_interval_seconds,
+    )
+
     # Every planned stage except collision runs first: the collision
     # command reads the exported splat (output/visuals/scene.ply), which
     # only exists after the export copy below.
     for stage, command, cwd in planned:
         if stage == "collision":
             continue
-        durations[stage] = _run(stage, command, cwd=cwd)
+        durations[stage] = _run(
+            stage,
+            command,
+            cwd=cwd,
+            vram_monitor=vram_monitor if stage == "gof_train" else None,
+        )
 
     # Export: the trained splat and the GOF mesh move into the output layout.
     for source, target, label in (
@@ -467,7 +682,7 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     produced.replace(collision_out_path(cfg))
     print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
 
-    metadata = _base_metadata(cfg, False, durations)
+    metadata = _base_metadata(cfg, False, durations, vram=vram_monitor.to_dict())
     return _write_metadata(cfg, metadata)
 
 
@@ -480,8 +695,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser = argparse.ArgumentParser(
         prog="orchestrator",
         description=(
-            "splat2world Phase 1: video or image folder -> COLMAP -> "
-            "Gaussian Opacity Fields -> splat-transform collision mesh."
+            "splat2world: video or image folder -> COLMAP -> "
+            "Gaussian Opacity Fields (with VRAM monitoring) -> "
+            "splat-transform collision mesh."
         ),
     )
     parser.add_argument("--input-path", "--input", required=True, type=Path)
@@ -499,6 +715,8 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--voxel-size", type=float, default=0.05)
     parser.add_argument("--collision-mesh", default="smooth", choices=("smooth", "faces"))
     parser.add_argument("--matcher", default="sequential", choices=("sequential", "exhaustive"))
+    parser.add_argument("--nvidia-smi-bin", default="nvidia-smi")
+    parser.add_argument("--vram-poll-interval", type=float, default=1.0, dest="vram_poll_interval")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     work_dir = args.work_dir
@@ -523,6 +741,8 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         voxel_size=args.voxel_size,
         collision_mesh=args.collision_mesh,
         matcher=args.matcher,
+        nvidia_smi_bin=args.nvidia_smi_bin,
+        vram_poll_interval_seconds=args.vram_poll_interval,
     )
     return cfg, args.dry_run
 
