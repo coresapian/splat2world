@@ -6,6 +6,8 @@ venv/
 .env
 
 # Pipeline data and outputs (large, regenerable)
+work/
+*-work/
 data/
 captures/
 output/

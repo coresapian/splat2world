@@ -14,10 +14,16 @@ Full design: [ENGINEERING_PLAN.md](ENGINEERING_PLAN.md) (v2.1, 2026-11-29)
 
 ## Status
 
-Repository created locally on 2026-11-29 from the engineering plan. No pipeline code yet.
+Phase 1 built on 2026-11-29: `orchestrator.py` runs the minimal pipeline
+end to end (COLMAP → GOF train → GOF extract_mesh → splat-transform
+collision mesh), with unit tests in `tests/`. It has not yet been run
+against a real capture on the 4060 Ti machine.
+
+- Setup on the target machine: [SETUP.md](SETUP.md)
+- Running it and reading the outputs: [USAGE.md](USAGE.md)
 
 Roadmap (from the plan):
-1. Phase 1: Minimal orchestrator (COLMAP → GOF train → GOF extract_mesh → splat-transform)
+1. Phase 1: Minimal orchestrator (COLMAP → GOF train → GOF extract_mesh → splat-transform) — built, awaiting a real-capture run
 2. Phase 2: VRAM monitoring and Hierarchical 3D Gaussians fallback
 3. Phase 3: VCAR automated segmentation
 4. Phase 4: Quality checks and metadata generation
