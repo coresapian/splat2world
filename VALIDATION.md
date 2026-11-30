@@ -70,13 +70,38 @@ memory peaks; Phase 1 metadata does not contain any of those three.
 This harness derives Gaussian count and triangle count from the PLY
 file headers instead, and treats video memory as a warn when absent.
 
-## Dependency on Phase 4 (not settled yet)
+## Dependency on Phase 4 (settled 2026-11-29)
 
 Phase 4 adds quality checks and richer metadata on its own branch
 (`phase4-quality`, chat bdc59f7d-3a85-4c31-992b-4018cf162c8d). At the
-time this harness was written, that branch had not diverged from
-Phase 1 (both at d76f5ed), so the exact new field names are NOT
-settled yet. This is the one open dependency.
+time this harness was first written, that branch had not diverged
+from Phase 1 (both at d76f5ed), so the exact new field names were
+not settled. They are now: Phase 4 shipped at commit 30a6ad2, and
+the layout below was verified both from the Phase 4 chat's direct
+report and by reading its `orchestrator.py` in its worktree.
+
+Phase 4 adds exactly ONE top level metadata key, `quality_checks`,
+with subkeys `passed` (true, false, or null when skipped),
+`skipped`, `reason`, `thresholds`, `checks`, and `summary`. The
+`checks` entries are named `colmap_registered_fraction`,
+`high_quality_mesh_ply`, `splat_gaussian_count`, and
+`collision_mesh_glb`, each with `name`, `passed`, `measured`,
+`thresholds`, and `detail`. The `summary` keys are
+`colmap_extracted_images`, `colmap_registered_images`,
+`colmap_registered_fraction` (a fraction between 0 and 1, not a
+percent), `mesh_vertex_count`, `mesh_face_count`, `mesh_size_bytes`,
+`gaussian_count`, `splat_size_bytes`, and
+`collision_mesh_size_bytes`. Metadata is written before a failed
+check raises, so a failed run still carries the full record. A dry
+run records `skipped` true and `passed` null.
+
+Conflicts with this harness's first guesses, surfaced and fixed, not
+picked silently: the first version looked for `frames_extracted`,
+`registered_images`, `registration_rate`, and
+`mesh_triangle_count`. The real names are `colmap_extracted_images`,
+`colmap_registered_images`, `colmap_registered_fraction`, and
+`mesh_face_count`. The harness now reads the real names (check 11,
+and the summary as a source for checks 2 and 3).
 
 To stay safe, `validate.py` does not require any Phase 4 field. It:
 
@@ -97,9 +122,10 @@ its first spelling list (`vram_peak_mb` and friends) would not have
 matched `vram.peak_mib`. That conflict was surfaced to the Phase 2
 chat, not picked silently. The Phase 4 half remains open above.
 
-When Phase 4 lands, re-check the recognised names against its actual
-metadata and add any new spelling to that list in `validate.py`. Do
-not make a Phase 4 field required until every supported run writes it.
+That re-check is done (see above). `quality_checks` itself is still
+not required for a verdict on a pre Phase 4 run: absent warns in
+check 11, it does not fail. On a run that carries it, its `passed`
+value is binding: see check 11.
 
 ## Out of scope: the Hierarchical 3D Gaussians path (Phase 2b)
 
@@ -344,6 +370,33 @@ not checked by this harness. It is a future extension that needs
 David's approval and new metadata fields first. No real measured
 peak exists yet on either side: there has been no 4060 Ti run.
 
+### 11. Phase 4 quality gate
+
+Measured: the top level `quality_checks` object Phase 4 writes (see
+"Dependency on Phase 4" above for its exact layout).
+
+| Result | Condition |
+| --- | --- |
+| Pass | `passed` is true |
+| Warn | No `quality_checks` key (a pre Phase 4 run), or `skipped` is true, or `passed` is null without skipped |
+| Fail | `passed` is false; the verdict names the failed Phase 4 checks |
+
+How the two threshold sets relate, stated plainly so neither is
+misread as the other. Phase 4's thresholds are the in pipeline
+minimum floor, and the pipeline itself fails the run below them:
+registered fraction 0.5, mesh vertices 1,000, mesh faces 1,000,
+Gaussians 10,000, collision mesh 1,024 bytes. This document's
+criteria are acceptance criteria, and are stricter for a pass:
+registration pass at 0.90 (warn under it, fail under 0.75),
+Gaussians pass at 50,000, mesh pass at 10,000 vertices and 5,000
+faces. One place where the floor is stricter than this document's
+own fail line: mesh faces, where Phase 4 fails a run under 1,000
+faces while check 7 alone would only warn from 500. The gate rule
+above resolves that in the safe direction: a run Phase 4 failed is
+a fail here, whatever the individual file checks say. Both sets are
+reasoned defaults, not tuned on a real capture; Phase 4 says the
+same about its own thresholds.
+
 ## Known limits of the demo footage
 
 The demo footage is an outdoor drone flight (DJI Mini 4 Pro, published
@@ -411,5 +464,7 @@ and the rest of the verdict still stands.
    No 4060 Ti machine is set up yet. The real end to end validation,
    and any parameter tuning that follows from it, is still pending
    that machine.
-3. Open dependency: Phase 4's richer metadata field names are not
-   settled yet. See "Dependency on Phase 4" above.
+3. Dependencies settled: Phase 2's `vram` object (check 10) and
+   Phase 4's `quality_checks` object (check 11) are both integrated
+   at their exact shipped layouts. Still open: Phase 3's VCAR output
+   shape, and everything about the H3DGS path (see its section).

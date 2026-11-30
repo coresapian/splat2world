@@ -24,10 +24,13 @@ What is read, and where it comes from:
     <work>/scene/images/          extracted frames (count)
     <work>/scene/sparse/0/images.txt  COLMAP registered images (count)
 
-The Phase 4 field names are not settled yet (see VALIDATION.md,
-"Dependency on Phase 4"). Every richer field below is optional: when
-present it is used, when absent the file based check runs instead or
-the check warns. Nothing Phase 4 related is required.
+Phase 4's layout is settled (branch phase4-quality, commit 30a6ad2,
+verified against its orchestrator.py): one top level key
+"quality_checks" with passed, skipped, reason, thresholds, checks,
+summary. See check 11 in validate_run and VALIDATION.md. The summary
+values are used when present; the file based checks remain the
+independent source, and a pre Phase 4 run without the key warns in
+check 11 instead of failing.
 """
 
 from __future__ import annotations
@@ -277,7 +280,10 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             if entry.is_file() and entry.suffix.lower() in IMAGE_SUFFIXES
         )
     if frames is None:
-        from_metadata = find_number(metadata, ("frames_extracted", "frame_count"))
+        from_metadata = find_number(
+            metadata,
+            ("frames_extracted", "frame_count", "colmap_extracted_images"),
+        )
         if from_metadata is not None:
             frames = int(from_metadata)
     if frames is None:
@@ -304,8 +310,17 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                     rate_detail = f"{registered} of {frames} images registered"
                 break
     if rate is None:
+        # Phase 4's exact summary key is a fraction in [0, 1], not a
+        # percent: quality_checks.summary.colmap_registered_fraction.
+        fraction = find_number(metadata, ("colmap_registered_fraction",))
+        if fraction is not None:
+            rate = fraction * 100.0 if fraction <= 1.0 else fraction
+            rate_detail = "rate from Phase 4 quality_checks summary"
+    if rate is None:
         from_metadata = find_number(metadata, ("registration_rate",))
-        registered_meta = find_number(metadata, ("registered_images",))
+        registered_meta = find_number(
+            metadata, ("registered_images", "colmap_registered_images")
+        )
         if from_metadata is not None:
             rate = from_metadata
             rate_detail = f"rate from metadata: {rate:.1f} percent"
@@ -453,6 +468,52 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MiB (pass is {VRAM_PASS_MIB} MiB or less)"))
     else:
         checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MiB (vram.peak_mib, gof_train)"))
+
+    # 11. Phase 4 quality gate (exact layout, branch phase4-quality,
+    # commit 30a6ad2, verified against its orchestrator.py).
+    # quality_checks is the in pipeline minimum floor: the pipeline
+    # writes it to metadata BEFORE raising on a failed check, so a
+    # failed run still carries the record. Acceptance rule here: a
+    # run Phase 4 itself failed cannot be accepted, whatever the
+    # file based checks above say on their own.
+    quality = metadata.get("quality_checks") if metadata else None
+    if not isinstance(quality, dict):
+        checks.append(
+            Check("quality_checks_gate", WARN, "no quality_checks in metadata (pre Phase 4 run)")
+        )
+    elif quality.get("skipped") is True:
+        checks.append(
+            Check(
+                "quality_checks_gate",
+                WARN,
+                f"quality checks skipped: {quality.get('reason')}",
+            )
+        )
+    elif quality.get("passed") is True:
+        entries = quality.get("checks")
+        count = len(entries) if isinstance(entries, list) else 0
+        checks.append(
+            Check("quality_checks_gate", PASS, f"Phase 4 quality_checks passed ({count} checks)")
+        )
+    elif quality.get("passed") is False:
+        failed_names = []
+        entries = quality.get("checks")
+        if isinstance(entries, list):
+            failed_names = [
+                str(entry.get("name"))
+                for entry in entries
+                if isinstance(entry, dict) and entry.get("passed") is False
+            ]
+        detail = "Phase 4 quality_checks failed"
+        if failed_names:
+            detail += f": {', '.join(failed_names)}"
+        if quality.get("reason"):
+            detail += f" (reason: {quality.get('reason')})"
+        checks.append(Check("quality_checks_gate", FAIL, detail))
+    else:
+        checks.append(
+            Check("quality_checks_gate", WARN, "quality_checks present but passed is neither true, false, nor skipped")
+        )
 
     return report
 

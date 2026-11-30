@@ -80,6 +80,41 @@ def good_metadata(**overrides) -> dict:
         },
         "outputs": {},
         "output_dir": "output",
+        # Phase 4's exact layout (phase4-quality, commit 30a6ad2),
+        # matching the fixture files built by build_run below.
+        "quality_checks": {
+            "passed": True,
+            "skipped": False,
+            "reason": None,
+            "thresholds": {
+                "quality_min_registered_fraction": 0.5,
+                "quality_min_mesh_vertices": 1000,
+                "quality_min_mesh_faces": 1000,
+                "quality_min_gaussians": 10000,
+                "quality_min_collision_mesh_bytes": 1024,
+            },
+            "checks": [
+                {"name": "colmap_registered_fraction", "passed": True,
+                 "measured": 0.95, "thresholds": {}, "detail": "ok"},
+                {"name": "high_quality_mesh_ply", "passed": True,
+                 "measured": {}, "thresholds": {}, "detail": "ok"},
+                {"name": "splat_gaussian_count", "passed": True,
+                 "measured": 120000, "thresholds": {}, "detail": "ok"},
+                {"name": "collision_mesh_glb", "passed": True,
+                 "measured": 4096, "thresholds": {}, "detail": "ok"},
+            ],
+            "summary": {
+                "colmap_extracted_images": 60,
+                "colmap_registered_images": 57,
+                "colmap_registered_fraction": 0.95,
+                "mesh_vertex_count": 50000,
+                "mesh_face_count": 90000,
+                "mesh_size_bytes": 2048,
+                "gaussian_count": 120000,
+                "splat_size_bytes": 2048,
+                "collision_mesh_size_bytes": 4096,
+            },
+        },
     }
     metadata.update(overrides)
     return metadata
@@ -218,11 +253,61 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertNotEqual(report.verdict, FAIL)
 
     def test_no_work_folder_warns_on_frames_and_registration(self):
+        """No work folder and no Phase 4 summary: both warn, not fail."""
         with tempfile.TemporaryDirectory() as tmp:
-            output_dir, _work = build_run(Path(tmp), with_work=False)
+            output_dir, _work = build_run(
+                Path(tmp),
+                metadata=good_metadata(quality_checks=None),
+                with_work=False,
+            )
             report = validate_run(output_dir, work_dir=Path(tmp) / "nope")
             self.assertEqual(check_status(report, "frames_extracted"), WARN)
             self.assertEqual(check_status(report, "colmap_registration"), WARN)
+            self.assertEqual(check_status(report, "quality_checks_gate"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
+
+    def test_phase4_summary_supplies_frames_and_registration(self):
+        """With a Phase 4 summary, no work folder is needed for 2 and 3."""
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, _work = build_run(Path(tmp), with_work=False)
+            report = validate_run(output_dir, work_dir=Path(tmp) / "nope")
+            self.assertEqual(check_status(report, "frames_extracted"), PASS)
+            self.assertEqual(check_status(report, "colmap_registration"), PASS)
+            self.assertEqual(check_status(report, "quality_checks_gate"), PASS)
+
+    def test_phase4_gate_failure_fails_verdict(self):
+        """A run Phase 4 itself failed cannot be accepted."""
+        quality = good_metadata()["quality_checks"]
+        quality = dict(quality, passed=False)
+        quality["checks"] = [
+            dict(entry, passed=False) if entry["name"] == "splat_gaussian_count" else entry
+            for entry in quality["checks"]
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "quality_checks_gate"), FAIL)
+            self.assertIn("splat_gaussian_count", report.checks[-1].detail)
+            self.assertEqual(report.verdict, FAIL)
+            self.assertEqual(report.exit_code(), 1)
+
+    def test_phase4_skipped_warns(self):
+        quality = {
+            "passed": None,
+            "skipped": True,
+            "reason": "dry run",
+            "thresholds": {},
+            "checks": [],
+            "summary": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(quality_checks=quality)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "quality_checks_gate"), WARN)
             self.assertNotEqual(report.verdict, FAIL)
 
 
