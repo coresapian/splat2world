@@ -9,6 +9,10 @@ Pipeline (one input, end to end):
                                     extract_mesh.py)
       -> export                    (trained splat and GOF mesh copied into
                                     the output layout)
+      -> mesh cleanup              (Phase 7, Automation Layer duty 6:
+                                    outlier removal and small component
+                                    filtering on the exported mesh, in
+                                    place; see clean_mesh)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
 
@@ -20,7 +24,14 @@ Output layout (under --output-dir):
     visuals/scene.ply                trained Gaussian splat
     segmentation/                    reserved for Phase 3 (VCAR)
     metadata.json                    inputs, parameters, stage timings,
-                                     output file paths
+                                     output file paths, and, under the
+                                     top-level key "mesh_cleanup", the
+                                     cleanup counts and thresholds
+
+Phase 7 metadata note: this branch adds exactly one new top-level
+metadata key, "mesh_cleanup". The Phase 2 VRAM work adds its own key
+"vram" and the Phase 4 quality work adds "quality_checks"; nothing in
+"mesh_cleanup" uses those names, and no Phase 1 key is renamed.
 
 House rule, enforced throughout: NO FALLBACKS. A missing external tool is
 detected before anything runs and raises FileNotFoundError naming the tool.
@@ -39,8 +50,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -74,12 +87,24 @@ class Config:
     voxel_size: float = 0.05
     collision_mesh: str = "smooth"
     matcher: str = "sequential"
+    cleanup_enabled: bool = True
+    cleanup_outlier_sigma: float = 5.0
+    cleanup_min_component_vertices: int = 10
+    cleanup_min_component_fraction: float = 0.01
 
     def __post_init__(self) -> None:
         self.input_path = Path(self.input_path)
         self.output_dir = Path(self.output_dir)
         self.work_dir = Path(self.work_dir)
         self.gof_dir = Path(self.gof_dir)
+        if self.cleanup_outlier_sigma <= 0:
+            raise ValueError("cleanup_outlier_sigma must be greater than zero")
+        if self.cleanup_min_component_vertices < 1:
+            raise ValueError("cleanup_min_component_vertices must be at least 1")
+        if not 0.0 <= self.cleanup_min_component_fraction <= 1.0:
+            raise ValueError(
+                "cleanup_min_component_fraction must be between 0 and 1"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -327,6 +352,495 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             )
 
 
+
+# ---------------------------------------------------------------------------
+# Mesh cleanup (Phase 7, Automation Layer duty 6)
+# ---------------------------------------------------------------------------
+#
+# Cleanup runs on the extracted high-quality mesh only, after mesh
+# extraction and the export copy, in place at
+# geometry/high_quality_mesh.ply, and before every downstream consumer:
+# the Phase 6 mesh-to-GLB conversion (which must read the cleaned PLY),
+# and the delivered mesh itself. It does NOT touch
+# visuals/scene.ply: that file is the appearance layer, and it is also
+# the collision stage's input, so the collision stage is unchanged by
+# cleanup. No external tool is used: the PLY reader, writer, and
+# cleanup below are standard library only, like the rest of this file.
+#
+# The two rules, both stated in full in USAGE.md:
+#
+# 1. Outlier removal. Connected components are built from faces that
+#    share a vertex (a vertex in no face is its own component). The
+#    largest component, by vertex count, is the main body. Its
+#    centroid, and the mean and standard deviation of its vertices'
+#    distances from that centroid, define the scale of the scene.
+#    A separate component is an outlier component when its centroid
+#    is farther from the main body centroid than both the main
+#    body's radius (its farthest vertex distance) and the mean plus
+#    cleanup_outlier_sigma times the standard deviation. A vertex
+#    of the main body itself is a spike outlier when its distance
+#    exceeds that same mean plus sigma times standard deviation
+#    limit. Every face that touches a removed vertex is removed.
+#    The default sigma is 5.0: a conservative five standard
+#    deviations, so legitimate corners of a room, which sit well
+#    inside that limit in a connected mesh, are not cut, while
+#    stray geometry tens of units away is.
+#
+# 2. Small component filtering. After outlier removal, components
+#    are rebuilt. A component other than the largest is dropped
+#    when its vertex count is below the larger of
+#    cleanup_min_component_vertices (default 10 vertices: below
+#    that a fragment carries no usable surface) and
+#    cleanup_min_component_fraction times the largest component's
+#    vertex count (default 0.01, one percent: the floor scales
+#    with scene size instead of staying absolute). The largest
+#    component is always kept, even if it is itself small, so a
+#    tiny but clean mesh passes through unchanged in counts.
+
+_PLY_SCALAR_TYPES = {
+    "char": ("b", 1), "int8": ("b", 1),
+    "uchar": ("B", 1), "uint8": ("B", 1),
+    "short": ("h", 2), "int16": ("h", 2),
+    "ushort": ("H", 2), "uint16": ("H", 2),
+    "int": ("i", 4), "int32": ("i", 4),
+    "uint": ("I", 4), "uint32": ("I", 4),
+    "float": ("f", 4), "float32": ("f", 4),
+    "double": ("d", 8), "float64": ("d", 8),
+}
+
+
+class PlyMesh:
+    """A parsed PLY mesh: header shape plus vertex and face rows.
+
+    Each row is a list of values aligned with the matching property
+    list; a list property's value is itself a list.
+    """
+
+    def __init__(self, fmt, comments, vertex_properties, face_properties,
+                 vertices, faces):
+        self.format = fmt
+        self.comments = comments
+        self.vertex_properties = vertex_properties
+        self.face_properties = face_properties
+        self.vertices = vertices
+        self.faces = faces
+
+    def positions(self):
+        """(x, y, z) per vertex, located by property name."""
+        names = [name for name, _kind in self.vertex_properties]
+        try:
+            ix, iy, iz = names.index("x"), names.index("y"), names.index("z")
+        except ValueError:
+            raise ValueError("PLY vertex element has no x, y, z properties")
+        return [(row[ix], row[iy], row[iz]) for row in self.vertices]
+
+    def face_indices(self):
+        """Vertex index list per face, located by the list property."""
+        for idx, (_name, kind) in enumerate(self.face_properties):
+            if kind[0] == "list":
+                return [list(row[idx]) for row in self.faces]
+        raise ValueError("PLY face element has no list property for indices")
+
+
+def _parse_ply_header(raw):
+    """Split raw PLY bytes into (format, comments, elements, body)."""
+    lines = []
+    pos = 0
+    while True:
+        end = raw.find(b"\n", pos)
+        if end == -1:
+            raise ValueError("PLY header has no end_header line")
+        line = raw[pos:end].rstrip(b"\r").decode("ascii")
+        pos = end + 1
+        lines.append(line)
+        if line == "end_header":
+            break
+    if not lines or lines[0] != "ply":
+        raise ValueError("not a PLY file: first line is not 'ply'")
+    fmt = None
+    comments = []
+    elements = []  # [name, count, [(prop_name, kind), ...]]
+    current = None
+    for line in lines[1:-1]:
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "format":
+            fmt = parts[1]
+        elif parts[0] == "comment":
+            comments.append(line[len("comment"):].strip())
+        elif parts[0] == "element":
+            current = [parts[1], int(parts[2]), []]
+            elements.append(current)
+        elif parts[0] == "property" and current is not None:
+            if parts[1] == "list":
+                kind = ("list", parts[2], parts[3])
+                current[2].append((parts[4], kind))
+            else:
+                current[2].append((parts[2], ("scalar", parts[1])))
+        else:
+            raise ValueError(f"unsupported PLY header line: {line!r}")
+    if fmt not in ("ascii", "binary_little_endian", "binary_big_endian"):
+        raise ValueError(f"unsupported PLY format: {fmt!r}")
+    return fmt, comments, elements, raw[pos:]
+
+
+def _ply_struct(fmt, type_name):
+    code, _size = _PLY_SCALAR_TYPES[type_name]
+    endian = "<" if fmt == "binary_little_endian" else ">"
+    return struct.Struct(endian + code)
+
+
+def read_ply_mesh(path):
+    """Read a vertex/face PLY file (ascii or binary) into a PlyMesh."""
+    raw = Path(path).read_bytes()
+    fmt, comments, elements, body = _parse_ply_header(raw)
+    names = [name for name, _count, _props in elements]
+    if names != ["vertex", "face"]:
+        raise ValueError(
+            f"unsupported PLY elements {names}: expected ['vertex', 'face']"
+        )
+    rows_by_element = {}
+    if fmt == "ascii":
+        tokens = body.decode("ascii").split()
+        cursor = 0
+
+        def take():
+            nonlocal cursor
+            value = tokens[cursor]
+            cursor += 1
+            return value
+
+        for name, count, props in elements:
+            rows = []
+            for _ in range(count):
+                row = []
+                for _pname, kind in props:
+                    if kind[0] == "list":
+                        n = int(take())
+                        item_code = _PLY_SCALAR_TYPES[kind[2]][0]
+                        row.append([
+                            struct.unpack(item_code, struct.pack(item_code, float(take())))[0]
+                            if item_code in "fd" else int(take())
+                            for _ in range(n)
+                        ])
+                    elif _PLY_SCALAR_TYPES[kind[1]][0] in "fd":
+                        row.append(float(take()))
+                    else:
+                        row.append(int(take()))
+                rows.append(row)
+            rows_by_element[name] = rows
+    else:
+        offset = 0
+        for name, count, props in elements:
+            rows = []
+            compiled = []
+            for _pname, kind in props:
+                if kind[0] == "list":
+                    compiled.append((kind, _ply_struct(fmt, kind[1]),
+                                       _ply_struct(fmt, kind[2])))
+                else:
+                    compiled.append((kind, _ply_struct(fmt, kind[1]), None))
+            for _ in range(count):
+                row = []
+                for kind, first, second in compiled:
+                    if kind[0] == "list":
+                        n = first.unpack_from(body, offset)[0]
+                        offset += first.size
+                        values = []
+                        for _ in range(n):
+                            values.append(second.unpack_from(body, offset)[0])
+                            offset += second.size
+                        row.append(values)
+                    else:
+                        row.append(first.unpack_from(body, offset)[0])
+                        offset += first.size
+                rows.append(row)
+            rows_by_element[name] = rows
+    _vn, _vc, vertex_props = elements[0]
+    _fn, _fc, face_props = elements[1]
+    return PlyMesh(fmt, comments, vertex_props, face_props,
+                   rows_by_element["vertex"], rows_by_element["face"])
+
+
+def _format_ascii_value(kind, value):
+    if kind[0] == "scalar" and _PLY_SCALAR_TYPES[kind[1]][0] in "fd":
+        return repr(float(value))
+    return str(int(value))
+
+
+def write_ply_mesh(path, mesh):
+    """Write a PlyMesh back in its original format and property shape."""
+    header_lines = ["ply"]
+    if mesh.format == "ascii":
+        header_lines.append("format ascii 1.0")
+    else:
+        header_lines.append(f"format {mesh.format} 1.0")
+    for comment in mesh.comments:
+        header_lines.append(f"comment {comment}" if comment else "comment")
+    for name, rows, props in (
+        ("vertex", mesh.vertices, mesh.vertex_properties),
+        ("face", mesh.faces, mesh.face_properties),
+    ):
+        header_lines.append(f"element {name} {len(rows)}")
+        for pname, kind in props:
+            if kind[0] == "list":
+                header_lines.append(
+                    f"property list {kind[1]} {kind[2]} {pname}")
+            else:
+                header_lines.append(f"property {kind[1]} {pname}")
+    header_lines.append("end_header")
+    header = ("\n".join(header_lines) + "\n").encode("ascii")
+    chunks = [header]
+    if mesh.format == "ascii":
+        lines = []
+        for rows, props in ((mesh.vertices, mesh.vertex_properties),
+                            (mesh.faces, mesh.face_properties)):
+            for row in rows:
+                parts = []
+                for value, (_pname, kind) in zip(row, props):
+                    if kind[0] == "list":
+                        parts.append(str(len(value)))
+                        item_kind = ("scalar", kind[2])
+                        parts.extend(
+                            _format_ascii_value(item_kind, item)
+                            for item in value)
+                    else:
+                        parts.append(_format_ascii_value(kind, value))
+                lines.append(" ".join(parts))
+        chunks.append(("\n".join(lines) + "\n").encode("ascii"))
+    else:
+        body = bytearray()
+        for rows, props in ((mesh.vertices, mesh.vertex_properties),
+                            (mesh.faces, mesh.face_properties)):
+            for row in rows:
+                for value, (_pname, kind) in zip(row, props):
+                    if kind[0] == "list":
+                        body += _ply_struct(mesh.format, kind[1]).pack(len(value))
+                        item_struct = _ply_struct(mesh.format, kind[2])
+                        for item in value:
+                            body += item_struct.pack(item)
+                    else:
+                        body += _ply_struct(mesh.format, kind[1]).pack(value)
+        chunks.append(bytes(body))
+    Path(path).write_bytes(b"".join(chunks))
+
+
+def _connected_components(vertex_count, faces):
+    """Components of vertices joined by faces; isolated vertices alone."""
+    parent = list(range(vertex_count))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for face in faces:
+        for other in face[1:]:
+            ra, rb = find(face[0]), find(other)
+            if ra != rb:
+                parent[ra] = rb
+    groups = {}
+    for vertex in range(vertex_count):
+        groups.setdefault(find(vertex), []).append(vertex)
+    return list(groups.values())
+
+
+def _centroid(positions, indices):
+    n = len(indices)
+    return tuple(sum(positions[i][axis] for i in indices) / n
+                 for axis in range(3))
+
+
+def _distance(a, b):
+    return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+
+def clean_mesh(positions, faces, outlier_sigma=5.0,
+               min_component_vertices=10, min_component_fraction=0.01):
+    """Apply both cleanup rules to (positions, faces).
+
+    Returns (keep_vertices, keep_faces, stats): sorted vertex indices
+    and face indices (into the input lists) that survive, plus the
+    counts dict stored under metadata key "mesh_cleanup" (without
+    the enabled/skipped wrapper, which clean_mesh_file adds).
+    """
+    vertex_count = len(positions)
+    face_count = len(faces)
+    stats = {
+        "vertices_before": vertex_count,
+        "faces_before": face_count,
+        "vertices_after": vertex_count,
+        "faces_after": face_count,
+        "outlier_vertices_removed": 0,
+        "outlier_faces_removed": 0,
+        "small_component_vertices_removed": 0,
+        "small_component_faces_removed": 0,
+        "components_before": 0,
+        "components_after": 0,
+        "components_dropped_outlier": 0,
+        "components_dropped_small": 0,
+        "thresholds": {
+            "outlier_sigma": outlier_sigma,
+            "min_component_vertices": min_component_vertices,
+            "min_component_fraction": min_component_fraction,
+        },
+    }
+    if vertex_count == 0:
+        return [], [], stats
+
+    components = _connected_components(vertex_count, faces)
+    stats["components_before"] = len(components)
+    largest = max(components, key=lambda comp: (len(comp), comp))
+    center = _centroid(positions, largest)
+    distances = [_distance(positions[i], center) for i in largest]
+    mean = sum(distances) / len(distances)
+    variance = sum((d - mean) ** 2 for d in distances) / len(distances)
+    limit = mean + outlier_sigma * math.sqrt(variance)
+    radius = max(distances)
+
+    removed_vertices = set()
+    dropped_outlier_components = 0
+    for comp in components:
+        if comp is largest or set(comp) == set(largest):
+            continue
+        comp_center = _centroid(positions, comp)
+        if _distance(comp_center, center) > max(radius, limit):
+            removed_vertices.update(comp)
+            dropped_outlier_components += 1
+    for vertex, dist in zip(largest, distances):
+        if dist > limit:
+            removed_vertices.add(vertex)
+    outlier_faces = {
+        idx for idx, face in enumerate(faces)
+        if any(v in removed_vertices for v in face)
+    }
+    stats["outlier_vertices_removed"] = len(removed_vertices)
+    stats["outlier_faces_removed"] = len(outlier_faces)
+    stats["components_dropped_outlier"] = dropped_outlier_components
+
+    keep_vertices = [v for v in range(vertex_count)
+                     if v not in removed_vertices]
+    keep_faces = [f for f in range(face_count) if f not in outlier_faces]
+
+    # Small component filtering, on the components that remain.
+    remaining_components = _connected_components(
+        vertex_count, [faces[f] for f in keep_faces])
+    # _connected_components covers every vertex; restrict to kept ones
+    # and drop groups that lost all their vertices to outlier removal.
+    remaining_components = [
+        [v for v in comp if v not in removed_vertices]
+        for comp in remaining_components
+    ]
+    remaining_components = [c for c in remaining_components if c]
+    if remaining_components:
+        largest_after = max(remaining_components,
+                            key=lambda comp: (len(comp), comp))
+        floor = max(min_component_vertices,
+                    math.ceil(min_component_fraction * len(largest_after)))
+        small_vertices = set()
+        small_components = 0
+        for comp in remaining_components:
+            if comp is largest_after or set(comp) == set(largest_after):
+                continue
+            if len(comp) < floor:
+                small_vertices.update(comp)
+                small_components += 1
+        if small_vertices:
+            small_faces = {
+                f for f in keep_faces
+                if any(v in small_vertices for v in faces[f])
+            }
+            stats["small_component_vertices_removed"] = len(small_vertices)
+            stats["small_component_faces_removed"] = len(small_faces)
+            stats["components_dropped_small"] = small_components
+            keep_vertices = [v for v in keep_vertices
+                             if v not in small_vertices]
+            keep_faces = [f for f in keep_faces if f not in small_faces]
+
+    keep_set = set(keep_vertices)
+    final_components = _connected_components(
+        vertex_count, [faces[f] for f in keep_faces])
+    stats["components_after"] = len([
+        c for c in final_components if any(v in keep_set for v in c)
+    ]) if keep_vertices else 0
+    stats["vertices_after"] = len(keep_vertices)
+    stats["faces_after"] = len(keep_faces)
+    return keep_vertices, keep_faces, stats
+
+
+def mesh_cleanup_thresholds(cfg):
+    return {
+        "outlier_sigma": cfg.cleanup_outlier_sigma,
+        "min_component_vertices": cfg.cleanup_min_component_vertices,
+        "min_component_fraction": cfg.cleanup_min_component_fraction,
+    }
+
+
+def skipped_mesh_cleanup(cfg, reason):
+    """The metadata "mesh_cleanup" value when no cleanup was run."""
+    return {
+        "enabled": bool(cfg.cleanup_enabled),
+        "skipped": True,
+        "reason": reason,
+        "vertices_before": None,
+        "faces_before": None,
+        "vertices_after": None,
+        "faces_after": None,
+        "outlier_vertices_removed": 0,
+        "outlier_faces_removed": 0,
+        "small_component_vertices_removed": 0,
+        "small_component_faces_removed": 0,
+        "components_before": None,
+        "components_after": None,
+        "components_dropped_outlier": 0,
+        "components_dropped_small": 0,
+        "thresholds": mesh_cleanup_thresholds(cfg),
+    }
+
+
+def clean_mesh_file(path, cfg):
+    """Clean one PLY mesh file in place; return the metadata dict.
+
+    The file is rewritten only when something was actually removed,
+    so a clean mesh keeps its exact original bytes.
+    """
+    mesh = read_ply_mesh(path)
+    positions = mesh.positions()
+    faces = mesh.face_indices()
+    keep_vertices, keep_faces, stats = clean_mesh(
+        positions, faces,
+        outlier_sigma=cfg.cleanup_outlier_sigma,
+        min_component_vertices=cfg.cleanup_min_component_vertices,
+        min_component_fraction=cfg.cleanup_min_component_fraction,
+    )
+    result = {"enabled": True, "skipped": False, "reason": None}
+    result.update(stats)
+    removed = (stats["vertices_before"] - stats["vertices_after"]
+               + stats["faces_before"] - stats["faces_after"])
+    if removed:
+        remap = {old: new for new, old in enumerate(keep_vertices)}
+        mesh.vertices = [mesh.vertices[old] for old in keep_vertices]
+        face_index_pos = next(
+            idx for idx, (_n, kind) in enumerate(mesh.face_properties)
+            if kind[0] == "list")
+        new_faces = []
+        for old_face in keep_faces:
+            row = list(mesh.faces[old_face])
+            row[face_index_pos] = [remap[v] for v in row[face_index_pos]]
+            new_faces.append(row)
+        mesh.faces = new_faces
+        write_ply_mesh(path, mesh)
+    print(f"[mesh_cleanup] {path}: vertices "
+          f"{stats['vertices_before']} -> {stats['vertices_after']}, "
+          f"faces {stats['faces_before']} -> {stats['faces_after']} "
+          f"(outliers: {stats['outlier_vertices_removed']} vertices, "
+          f"{stats['outlier_faces_removed']} faces; small components: "
+          f"{stats['components_dropped_small']} dropped)", flush=True)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Stage execution
 # ---------------------------------------------------------------------------
@@ -378,7 +892,10 @@ def _write_metadata(cfg: Config, metadata: dict) -> dict:
     return metadata
 
 
-def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> dict:
+def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float],
+                   mesh_cleanup: dict | None = None) -> dict:
+    if mesh_cleanup is None:
+        mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup not run")
     return {
         "input": str(cfg.input_path),
         "dry_run": dry_run,
@@ -389,6 +906,7 @@ def _base_metadata(cfg: Config, dry_run: bool, durations: dict[str, float]) -> d
         "collision_mesh": cfg.collision_mesh,
         "matcher": cfg.matcher,
         "stage_durations_seconds": durations,
+        "mesh_cleanup": mesh_cleanup,
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
     }
@@ -414,7 +932,15 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         for stage, command, _cwd in planned:
             print(f"[{stage}] would run: {shlex.join(command)}", flush=True)
         durations = {stage: 0.0 for stage, _cmd, _cwd in planned}
-        return _write_metadata(cfg, _base_metadata(cfg, True, durations))
+        durations["mesh_cleanup"] = 0.0
+        return _write_metadata(
+            cfg,
+            _base_metadata(
+                cfg, True, durations,
+                mesh_cleanup=skipped_mesh_cleanup(
+                    cfg, "dry_run: cleanup not run"),
+            ),
+        )
 
     check_tools(cfg, input_kind)
 
@@ -451,6 +977,19 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         shutil.copy2(source, target)
         print(f"[export] {label}: {source} -> {target}", flush=True)
 
+    # Mesh cleanup (Phase 7, duty 6): in place on the exported mesh,
+    # after extraction and export, before the collision stage and
+    # before any downstream GLB conversion in a merged pipeline.
+    # The collision stage reads visuals/scene.ply, not this mesh, and
+    # cleanup does not touch scene.ply, so collision input is unchanged.
+    cleanup_start = time.perf_counter()
+    if cfg.cleanup_enabled:
+        mesh_cleanup = clean_mesh_file(mesh_out_path(cfg), cfg)
+    else:
+        mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup disabled")
+        print("[mesh_cleanup] disabled by configuration", flush=True)
+    durations["mesh_cleanup"] = time.perf_counter() - cleanup_start
+
     collision_stage, collision_command, collision_cwd = next(
         entry for entry in planned if entry[0] == "collision"
     )
@@ -467,7 +1006,8 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     produced.replace(collision_out_path(cfg))
     print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
 
-    metadata = _base_metadata(cfg, False, durations)
+    metadata = _base_metadata(cfg, False, durations,
+                              mesh_cleanup=mesh_cleanup)
     return _write_metadata(cfg, metadata)
 
 
@@ -499,6 +1039,10 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--voxel-size", type=float, default=0.05)
     parser.add_argument("--collision-mesh", default="smooth", choices=("smooth", "faces"))
     parser.add_argument("--matcher", default="sequential", choices=("sequential", "exhaustive"))
+    parser.add_argument("--cleanup-outlier-sigma", type=float, default=5.0)
+    parser.add_argument("--cleanup-min-component-vertices", type=int, default=10)
+    parser.add_argument("--cleanup-min-component-fraction", type=float, default=0.01)
+    parser.add_argument("--no-cleanup", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     work_dir = args.work_dir
@@ -523,6 +1067,10 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         voxel_size=args.voxel_size,
         collision_mesh=args.collision_mesh,
         matcher=args.matcher,
+        cleanup_enabled=not args.no_cleanup,
+        cleanup_outlier_sigma=args.cleanup_outlier_sigma,
+        cleanup_min_component_vertices=args.cleanup_min_component_vertices,
+        cleanup_min_component_fraction=args.cleanup_min_component_fraction,
     )
     return cfg, args.dry_run
 

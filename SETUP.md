@@ -127,6 +127,17 @@ A collision run produces three files together: a `.voxel.json` and
 collision mesh). The orchestrator renames and places these into the output
 folder described in USAGE.md.
 
+## Mesh cleanup (Phase 7)
+
+Nothing to install. The automated mesh cleanup stage (outlier
+removal and small component filtering, duty 6 of the plan's
+Automation Layer) is part of `orchestrator.py` itself and uses only
+the Python standard library, like the rest of the orchestrator. It
+reads and rewrites the extracted PLY mesh with its own PLY reader
+and writer, so there is no extra tool, package, or verify command
+for it. Its settings are the three `--cleanup-...` options and
+`--no-cleanup`, described in USAGE.md.
+
 ## Final check
 
 With all four tools in place, first run the orchestrator in dry-run mode.
@@ -151,4 +162,5 @@ its first stage.
 | Orchestrator stops because `train.py` or `extract_mesh.py` is missing | The path passed as `--gof-dir` is wrong, or the GOF clone is incomplete | Check the path points at the root of the GOF clone, and re-clone or complete the clone if a file is missing |
 | CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
+| The delivered mesh is missing pieces that were in the raw extraction, or stray fragments are still present | The mesh cleanup thresholds do not fit the scene | Check the `mesh_cleanup` key in `metadata.json` first: it records exactly what each rule removed and the thresholds used. Raise `--cleanup-outlier-sigma` or lower the component floors to keep more, tighten them to remove more, or use `--no-cleanup` to deliver the mesh exactly as extracted |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |

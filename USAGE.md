@@ -3,7 +3,7 @@
 The Phase 1 orchestrator takes an iPhone video, or a folder of images, and
 runs the whole pipeline in order: frame extraction (video only), COLMAP,
 Gaussian Opacity Fields training, Gaussian Opacity Fields mesh extraction,
-and splat-transform collision generation. One command, no manual steps
+mesh cleanup, and splat-transform collision generation. One command, no manual steps
 between stages. If any stage fails, or any tool is missing, the run stops
 and says so. It never substitutes another tool.
 
@@ -67,6 +67,71 @@ Every option, with its default and what it means in plain English:
 | `--matcher` | `sequential` | How COLMAP pairs images. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. |
 | `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model) and the Gaussian Opacity Fields model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. |
+| `--cleanup-outlier-sigma` | `5.0` | How far, in standard deviations, a vertex or a separate component must sit from the main body of the mesh before the cleanup stage removes it as an outlier. See the mesh cleanup section below for the exact rule. Higher is more conservative and removes less. |
+| `--cleanup-min-component-vertices` | `10` | The absolute floor for the small component filter: a component (a piece of mesh joined by shared vertices) with fewer vertices than this is dropped, unless it is the largest component. See below. |
+| `--cleanup-min-component-fraction` | `0.01` | The size of the largest component, as a fraction, that also sets the small component floor: a component below one percent of the largest component's vertex count is dropped. The floor used is the larger of this fraction and `--cleanup-min-component-vertices`. |
+| `--no-cleanup` | off | Turn the mesh cleanup stage off entirely. The exported mesh is delivered exactly as Gaussian Opacity Fields extracted it, and `metadata.json` records the cleanup as skipped. |
+
+## Mesh cleanup (Phase 7)
+
+After the mesh is extracted and copied to `geometry/high_quality_mesh.ply`,
+and before anything downstream reads it, the orchestrator cleans that
+mesh in place. This is duty 6 of the plan's Automation Layer: outlier
+removal and small component filtering. It is the orchestrator's own
+standard library code operating on the PLY file; no new tool is
+installed or run.
+
+Placement and what it does not touch, stated plainly:
+
+- It changes only `geometry/high_quality_mesh.ply`. In a merged
+  pipeline the order is: extraction, export, cleanup, then the
+  mesh-to-GLB conversion, then collision, so the GLB is built from
+  the cleaned mesh.
+- It does NOT touch `visuals/scene.ply`. That file is the appearance
+  layer (the trained splat), not geometry, and cleaning it would
+  change what the scene looks like, not what it collides with. It is
+  also the collision stage's input, so the collision stage's input
+  is unchanged by cleanup; the collision mesh itself is built from
+  the splat, exactly as in Phase 1.
+
+The two rules:
+
+1. **Outlier removal.** Pieces of the mesh are grouped into connected
+   components: vertices joined by faces that share a vertex, with a
+   vertex in no face counting as its own component. The largest
+   component, by vertex count, is the main body. The cleanup works
+   out the main body's centre point and how far its vertices sit
+   from that centre, on average and with what spread (the standard
+   deviation). A separate component is removed as an outlier when
+   its centre is farther from the main body's centre than both the
+   main body's radius (its farthest vertex) and the average distance
+   plus `--cleanup-outlier-sigma` (default 5.0) times the spread. A
+   single vertex of the main body itself is removed as a spike when
+   its distance passes that same average plus five times the spread
+   limit, and every face touching a removed vertex is removed with
+   it. Five standard deviations is deliberately conservative: the
+   corners of a real room sit well inside it, so they are kept,
+   while stray geometry far from the room is removed.
+2. **Small component filtering.** After outlier removal, the
+   components are worked out again. A component other than the
+   largest is dropped when its vertex count is below the larger of
+   `--cleanup-min-component-vertices` (default 10) and
+   `--cleanup-min-component-fraction` (default 0.01, one percent)
+   times the largest component's vertex count. Ten vertices is the
+   absolute floor because a fragment smaller than that carries no
+   usable surface; the one percent fraction makes the floor grow
+   with scene size instead of staying fixed. The largest component
+   is always kept, even when it is itself small, so a tiny but clean
+   mesh passes through with its counts unchanged.
+
+Every run records the cleanup in `metadata.json` under the top-level
+key `mesh_cleanup`, with: whether it was enabled, whether it was
+skipped and why, the vertex and face counts before and after, how
+many vertices and faces each rule removed, how many components
+there were before and after and how many each rule dropped, and the
+three thresholds under `thresholds`. A dry run records the cleanup
+as skipped, because no mesh exists yet. Turning cleanup off with
+`--no-cleanup` also records it as skipped.
 
 ## Output layout
 
@@ -114,6 +179,9 @@ than asking one format to do both jobs.
   mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
   Opacity Fields extracts it. Only the collision mesh is a `.glb` in
   Phase 1.
+- **No manual mesh cleanup.** Automated cleanup is in (see the mesh
+  cleanup section above); anything beyond those two rules, such as
+  retopology or hole filling, still happens in Blender.
 - **No Blender or Unreal automation.** The outputs are files ready to
   import. Importing them, and any manual cleanup, happens in Blender and
   Unreal as normal.
