@@ -175,33 +175,45 @@ def find_number(data: object, names: tuple[str, ...]) -> float | None:
     return None
 
 
-def find_vram_peak_mb(metadata: dict) -> float | None:
-    """Peak VRAM in MB from any recognised spelling, or None.
+def get_vram_info(metadata: dict) -> tuple[float | None, str | None]:
+    """Peak VRAM and an unavailable reason, from Phase 2's exact shape.
 
-    Recognised: an exact key in the preferred list, or any key that
-    mentions both vram (or gpu memory) and peak / max.
+    Phase 2 (branch phase2-vram, commit 3e61d42) writes ONE top level
+    key, "vram", whose value is an object with: stage, available,
+    peak_mib (integer or null, mebibytes, largest nvidia-smi
+    memory.used during gof_train), samples, nvidia_smi_bin,
+    poll_interval_seconds, unavailable_reason (string or null).
+
+    Semantics from Phase 2: available=false means monitoring did not
+    run (no nvidia-smi, or a dry run). The pipeline still succeeds, so
+    available=false by itself is NOT a failure: this function returns
+    (None, reason) and the check warns. Only a reported peak is judged
+    against the thresholds.
+
+    Returns (peak_mib, None) when a peak was reported, (None, reason)
+    when monitoring was unavailable, (None, None) when no VRAM data is
+    present at all. Older recognised spellings (vram_peak_mb and
+    friends) are still accepted as a fallback for pre Phase 2 files.
     """
+    vram = metadata.get("vram")
+    if isinstance(vram, dict):
+        if vram.get("available") is False:
+            reason = vram.get("unavailable_reason")
+            return None, str(reason) if reason else "monitoring unavailable"
+        peak = vram.get("peak_mib")
+        if isinstance(peak, (int, float)):
+            return float(peak), None
+        return None, "vram object present but peak_mib is null"
     exact = find_number(metadata, ("vram_peak_mb", "peak_vram_mb", "vram_max_mb"))
     if exact is not None:
-        return exact
+        return exact, None
+    return None, None
 
-    def walk(data: object) -> float | None:
-        if isinstance(data, dict):
-            for key, value in data.items():
-                lowered = key.lower()
-                if (
-                    isinstance(value, (int, float))
-                    and ("vram" in lowered or "gpu_memory" in lowered)
-                    and ("peak" in lowered or "max" in lowered)
-                ):
-                    return float(value)
-            for value in data.values():
-                found = walk(value)
-                if found is not None:
-                    return found
-        return None
 
-    return walk(metadata)
+def find_vram_peak_mb(metadata: dict) -> float | None:
+    """Peak VRAM in MB or MiB from get_vram_info (kept for callers)."""
+    peak, _reason = get_vram_info(metadata)
+    return peak
 
 
 # ---------------------------------------------------------------------------
@@ -423,15 +435,19 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             checks.append(Check("segmentation", WARN, "segmentation/ exists but is empty (expected before Phase 3)"))
 
     # 10. Peak VRAM (Phase 2 field, optional until Phase 2 lands).
-    vram = find_vram_peak_mb(metadata) if metadata else None
-    if vram is None:
+    vram, vram_reason = get_vram_info(metadata) if metadata else (None, None)
+    if vram is None and vram_reason is not None:
+        checks.append(
+            Check("vram_peak", WARN, f"VRAM monitoring unavailable, not a pipeline failure: {vram_reason}")
+        )
+    elif vram is None:
         checks.append(Check("vram_peak", WARN, "no peak VRAM in metadata yet (Phase 2 field)"))
     elif vram > VRAM_CARD_MB:
-        checks.append(Check("vram_peak", FAIL, f"peak VRAM {vram:.0f} MB over the 16 GB card ({VRAM_CARD_MB} MB)"))
+        checks.append(Check("vram_peak", FAIL, f"peak VRAM {vram:.0f} MiB over the 16 GB card ({VRAM_CARD_MB} MiB)"))
     elif vram > VRAM_PASS_MB:
-        checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MB (pass is {VRAM_PASS_MB} MB or less)"))
+        checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MiB (pass is {VRAM_PASS_MB} MiB or less)"))
     else:
-        checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MB"))
+        checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MiB (vram.peak_mib, gof_train)"))
 
     return report
 

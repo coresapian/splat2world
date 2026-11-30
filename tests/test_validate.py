@@ -179,6 +179,44 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertEqual(report.verdict, PASS)
             self.assertEqual(report.exit_code(), 0)
 
+    def test_full_pass_with_phase2_vram_object(self):
+        """Phase 2's exact shape: top level vram object, peak_mib."""
+        vram = {
+            "stage": "gof_train",
+            "available": True,
+            "peak_mib": 12000,
+            "samples": 3600,
+            "nvidia_smi_bin": "nvidia-smi",
+            "poll_interval_seconds": 1.0,
+            "unavailable_reason": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(vram=vram)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "vram_peak"), PASS)
+            self.assertEqual(report.verdict, PASS)
+
+    def test_phase2_vram_unavailable_warns_not_fails(self):
+        """available=false is monitoring unavailable, not a pipeline fail."""
+        vram = {
+            "stage": "gof_train",
+            "available": False,
+            "peak_mib": None,
+            "samples": 0,
+            "nvidia_smi_bin": "nvidia-smi",
+            "poll_interval_seconds": 1.0,
+            "unavailable_reason": "dry_run: monitoring not run",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(vram=vram)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "vram_peak"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
+
     def test_no_work_folder_warns_on_frames_and_registration(self):
         with tempfile.TemporaryDirectory() as tmp:
             output_dir, _work = build_run(Path(tmp), with_work=False)
@@ -244,6 +282,24 @@ class FailingFixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output_dir, work_dir = build_run(
                 Path(tmp), metadata=good_metadata(vram_peak_mb=20000)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "vram_peak"), FAIL)
+            self.assertEqual(report.verdict, FAIL)
+
+    def test_phase2_vram_peak_over_card_fails(self):
+        vram = {
+            "stage": "gof_train",
+            "available": True,
+            "peak_mib": 20000,
+            "samples": 10,
+            "nvidia_smi_bin": "nvidia-smi",
+            "poll_interval_seconds": 1.0,
+            "unavailable_reason": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(vram=vram)
             )
             report = validate_run(output_dir, work_dir=work_dir)
             self.assertEqual(check_status(report, "vram_peak"), FAIL)

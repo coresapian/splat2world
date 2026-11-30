@@ -86,10 +86,16 @@ To stay safe, `validate.py` does not require any Phase 4 field. It:
 2. If richer fields ARE present, uses them. Recognised names, searched
    at the top level of `metadata.json` and inside any nested object:
    `frames_extracted`, `registered_images`, `registration_rate`,
-   `gaussian_count`, `mesh_triangle_count`, `mesh_face_count`,
-   `vram_peak_mb`, `peak_vram_mb`. Phase 2 video memory fields are
-   recognised the same way.
+   `gaussian_count`, `mesh_triangle_count`, `mesh_face_count`.
 3. Warns, never fails, when an optional richer field is absent.
+
+Update, 2026-11-29: the Phase 2 half of this dependency IS settled.
+Phase 2 confirmed its exact shape directly (see check 10): one top
+level `vram` object with `peak_mib` and `available`. The harness was
+updated to read that exact shape as its primary VRAM source, because
+its first spelling list (`vram_peak_mb` and friends) would not have
+matched `vram.peak_mib`. That conflict was surfaced to the Phase 2
+chat, not picked silently. The Phase 4 half remains open above.
 
 When Phase 4 lands, re-check the recognised names against its actual
 metadata and add any new spelling to that list in `validate.py`. Do
@@ -237,22 +243,30 @@ folder without filling it, and a run can be accepted for geometry and
 collision before Phase 3 segmentation lands. Once Phase 3 is merged,
 this warn should be revisited.
 
-### 10. Peak video memory (VRAM), once Phase 2 lands
+### 10. Peak video memory (VRAM)
 
-Measured: peak video memory in megabytes from metadata, when Phase 2
-writes it (`vram_peak_mb`, `peak_vram_mb`, or a nested equivalent).
-The card is an RTX 4060 Ti with 16 GB, which is 16,384 MB.
+Measured: the exact Phase 2 shape, confirmed by the Phase 2 chat on
+2026-11-29 (branch phase2-vram, commit 3e61d42). Metadata carries ONE
+top level key, `vram`, whose value is an object: `stage` (always
+`gof_train`, the only stage monitored), `available` (true or false),
+`peak_mib` (integer or null, the largest nvidia-smi memory.used in
+mebibytes during training), `samples`, `nvidia_smi_bin`,
+`poll_interval_seconds`, and `unavailable_reason` (string or null).
+The card is an RTX 4060 Ti with 16 GB, which is 16,384 MiB.
 
 | Result | Condition |
 | --- | --- |
-| Pass | Reported, and 15,000 MB or less |
-| Warn | Not reported yet, or 15,001 to 16,384 MB |
-| Fail | Over 16,384 MB |
+| Pass | `available` is true, `peak_mib` reported, 15,000 MiB or less |
+| Warn | `available` is false (any reason, including a dry run), or no `vram` key at all, or 15,001 to 16,384 MiB |
+| Fail | `peak_mib` over 16,384 MiB |
 
-Not reported warns rather than fails until Phase 2 lands, because
-Phase 1 metadata has no video memory field at all. Over the physical
-card size fails because the number cannot be a true peak for this
-card, or the run needed memory the target machine does not have.
+`available` false by itself is never a failure. Phase 2 semantics:
+monitoring can be unavailable (no nvidia-smi, or a dry run) while the
+pipeline itself succeeds, so the harness warns and names the
+`unavailable_reason`. Over the physical card size fails because the
+number cannot be a true peak for this card, or the run needed memory
+the target machine does not have. Older spellings (`vram_peak_mb`,
+`peak_vram_mb`) are still accepted for pre Phase 2 metadata files.
 
 ## Known limits of the demo footage
 
