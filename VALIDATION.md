@@ -322,6 +322,16 @@ fails; the bands below are otherwise unchanged.
 These are sanity floors, not quality scores. A mesh can clear them
 and still look wrong. That is what the human visual check is for.
 
+Phase 7 cross-check (branch `phase7-cleanup`, commit 086bfb3,
+verified against its code): metadata's top level `mesh_cleanup`
+record states `vertices_after` and `faces_after` for the mesh file
+in the output folder on a run where cleanup ran. When the record is
+present, not skipped, and those counts are non-null, they must
+equal this check's PLY header counts; a disagreement warns, the
+same treatment as the Phase 4 summary cross-check. A skipped record
+(a dry run, counts null) grades nothing, and the key is never
+required.
+
 ### 8. Collision mesh presence
 
 Measured: `geometry/collision_mesh.glb` exists and starts with the
@@ -484,6 +494,17 @@ the GLB counts must equal the retained PLY's header counts exactly.
 | Pass | Valid GLB structure, counts at or above the check 7 pass bands, and counts equal to the PLY header |
 | Warn | GLB missing on a run whose metadata shows no Phase 6 indication (a pre Phase 6 run), or counts in the check 7 warn bands |
 | Fail | GLB missing on a Phase 6 indicated run (metadata carries `high_quality_mesh_glb` or a `mesh_to_glb` timing), invalid GLB structure, counts under the check 7 fail floors, or counts differing from the PLY header (conversion parity broken) |
+
+Ordering note for a merged run, recorded 2026-11-29 from both
+branches' code: Phase 7's cleanup rewrites the output PLY after
+export and before collision, and Phase 6's conversion reads the
+output PLY after export and before collision. Both stages sit in
+the same slot, so in a merged pipeline cleanup must run BEFORE
+`mesh_to_glb` for the parity rule above to hold; if conversion ran
+first, the GLB would hold the pre cleanup mesh and parity would
+break with neither file wrong. That ordering is a merge decision
+under David's gate; this is the order the grader assumes, stated
+here so the merge can be checked against it.
 
 ## Known limits of the demo footage
 

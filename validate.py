@@ -486,6 +486,25 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                     f" (Phase 4 summary says {summary_vertices} vertices, "
                     f"{summary_faces} faces: mismatch)"
                 )
+            # Cross-check against Phase 7's mesh_cleanup record
+            # (branch phase7-cleanup, commit 086bfb3): on a run where
+            # cleanup ran, vertices_after and faces_after are the
+            # counts of the mesh file in the output folder. A skipped
+            # record (dry run, counts null) grades nothing.
+            cleanup = metadata.get("mesh_cleanup") if metadata else None
+            if isinstance(cleanup, dict) and cleanup.get("skipped") is not True:
+                after_vertices = cleanup.get("vertices_after")
+                after_faces = cleanup.get("faces_after")
+                cleanup_mismatch = (
+                    (isinstance(after_vertices, (int, float)) and int(after_vertices) != vertices)
+                    or (isinstance(after_faces, (int, float)) and int(after_faces) != faces)
+                )
+                if cleanup_mismatch:
+                    mismatch = True
+                    detail += (
+                        f" (Phase 7 mesh_cleanup says {after_vertices} vertices, "
+                        f"{after_faces} faces after cleanup: mismatch)"
+                    )
             if vertices >= MESH_VERTICES_PASS and faces >= MESH_FACES_PASS:
                 checks.append(Check("mesh_sanity", WARN if mismatch else PASS, detail))
             elif vertices >= MESH_VERTICES_WARN and faces >= MESH_FACES_WARN:

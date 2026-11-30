@@ -115,6 +115,30 @@ def good_metadata(**overrides) -> dict:
             "high_quality_mesh_ply": "geometry/high_quality_mesh.ply",
         },
         "output_dir": "output",
+        # Phase 7's exact shape (phase7-cleanup, commit 086bfb3):
+        # cleanup ran, after counts equal the fixture mesh counts.
+        "mesh_cleanup": {
+            "enabled": True,
+            "skipped": False,
+            "reason": None,
+            "vertices_before": 52000,
+            "faces_before": 93000,
+            "vertices_after": 50000,
+            "faces_after": 90000,
+            "outlier_vertices_removed": 1500,
+            "outlier_faces_removed": 2500,
+            "small_component_vertices_removed": 500,
+            "small_component_faces_removed": 500,
+            "components_before": 12,
+            "components_after": 3,
+            "components_dropped_outlier": 4,
+            "components_dropped_small": 5,
+            "thresholds": {
+                "outlier_sigma": 5.0,
+                "min_component_vertices": 10,
+                "min_component_fraction": 0.01,
+            },
+        },
         # Phase 3's exact shape (phase3-vcar, commit 641f760): a
         # --segment run with one configured object.
         "segmentation": {
@@ -397,6 +421,31 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertEqual(check_status(report, "quality_checks_gate"), PASS)
             gate = [c for c in report.checks if c.name == "quality_checks_gate"][0]
             self.assertIn("1 skipped", gate.detail)
+
+    def test_mesh_cleanup_after_counts_mismatch_warns(self):
+        cleanup = dict(good_metadata()["mesh_cleanup"], vertices_after=49000)
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(mesh_cleanup=cleanup)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_sanity"), WARN)
+            self.assertNotEqual(report.verdict, FAIL)
+
+    def test_mesh_cleanup_skipped_record_grades_nothing(self):
+        cleanup = dict(
+            good_metadata()["mesh_cleanup"],
+            skipped=True,
+            reason="dry_run: cleanup not run",
+            vertices_after=None,
+            faces_after=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(mesh_cleanup=cleanup)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_sanity"), PASS)
 
     def test_mesh_glb_passes_with_parity(self):
         with tempfile.TemporaryDirectory() as tmp:
