@@ -206,6 +206,36 @@ rules):
    nobody has designed. The chunked profile must not carry a
    segmentation criterion until that variant is designed and built.
 
+## Phase 8 metadata schema (settled 2026-11-29)
+
+Phase 8 (branch `phase8-metadata`, commits f9583d8, b688065, and
+4fbfe67) published METADATA.md as the authoritative metadata
+schema and fixed the Phase 1 base gaps. Verified against its code:
+top level `gaussian_count`, `mesh_vertex_count`, `mesh_face_count`,
+and `mesh_triangle_count` are integers on real runs and null on dry
+runs, all read from the same exported PLY headers this harness
+reads, so they match the file checks by construction.
+`mesh_triangle_count` is an alias of the same value as
+`mesh_face_count` (one variable, two names, recorded in their code
+because the plan and Phase 4 use different names); this harness
+reads `mesh_face_count` and never searches for the triangle name.
+On a merged run with Phase 7 cleanup, the top level mesh counts are
+post cleanup values. Because this harness's numeric search checks a
+dictionary's own keys before nested ones, these top level counts
+are read before Phase 4's summary counts once Phase 8 is merged;
+that is safe only because the values and definitions are identical,
+which is now part of the recorded contract. Also new and always
+present on their branch: `fps` and `total_duration_seconds`
+(neither is graded here; the runtime check still sums the per stage
+durations). Absence rules that matter to this harness, all already
+its behaviour: `vram`, `segmentation`, `quality_checks`, and
+`mesh_cleanup` are branch keys, absent until merged, and absence
+warns or falls back, never silently passes. A stage failure on any
+branch writes no metadata.json at all (the one exception is a Phase
+4 quality failure, which writes metadata before raising), so a
+failed run presents to check 1 as a missing metadata file and
+fails, which is the correct grade.
+
 ## Acceptance table
 
 Overall verdict: FAIL if any single check fails, WARN if no check
