@@ -318,18 +318,38 @@ the demo footage it is not a fair test. See the next section.
 
 ### 9. Segmentation
 
-Measured: files matching `*.ply` inside `segmentation/`.
+Rewritten 2026-11-29 for Phase 3's shipped shape (branch
+`phase3-vcar`, commits aa9f015 and 641f760, verified against its
+`orchestrator.py`). The Phase 1 era version of this check counted
+any PLY in the folder and warned when empty; that is superseded.
+
+What VCAR is, from the Phase 3 chat's source confirmed report: VCAR
+has NO automatic all object segmentation. Every object needs a
+prompt (text, points, or box, on a training view), its interactive
+programs are human driven, and its only non-interactive entry point
+is its LERF-OVS batch runner, which also needs its SAM3 service
+already running, started by hand. So this check grades ONLY the
+objects the run was configured to segment. It never grades whether
+all objects in the scene were found; no such claim exists to grade.
+
+Measured: metadata's top level `segmentation` object (`enabled`,
+`config`, `data_root`, `api_url`, `outputs`, `summary`), plus the
+folder itself. On a run with segmentation requested, the folder
+must hold `object_<object_name>.ply` for each configured object and
+`lerf_ovs_summary.csv`, and every path in the metadata `outputs`
+list must exist.
 
 | Result | Condition |
 | --- | --- |
-| Pass | At least one per object PLY file |
-| Warn | Folder exists but is empty |
-| Fail | Folder missing |
+| Pass | `enabled` is false (not requested; the empty folder is by design and this check is not applicable), or `enabled` is true with at least one `object_*.ply`, every listed output present, and `lerf_ovs_summary.csv` present |
+| Warn | No `segmentation` key in metadata at all (a pre Phase 3 run) and the folder exists but is empty |
+| Fail | Folder missing, or `enabled` is true with no `object_*.ply`, a listed output missing, or the summary CSV missing |
 
-An empty folder warns rather than fails because Phase 1 reserves the
-folder without filling it, and a run can be accepted for geometry and
-collision before Phase 3 segmentation lands. Once Phase 3 is merged,
-this warn should be revisited.
+Untested, stated by Phase 3 and repeated here: VCAR has never been
+run for real (no 4060 Ti machine is set up), and whether a GOF
+trained model loads in VCAR's runner unchanged is unproven. A real
+run acceptance pass for segmentation is therefore not achievable on
+any current machine; this check grades the output contract only.
 
 ### 10. Peak video memory (VRAM)
 
@@ -417,8 +437,11 @@ Fair expectations for a demo footage run:
    that keeps an unexpected connected component, does not by itself
    fail the demo run. Walkability acceptance waits for a real
    interior iPhone capture.
-3. Segmentation is not part of the demo expectation. The folder is
-   expected to be empty (warn, check 9) until Phase 3 lands.
+3. Segmentation is not part of the demo expectation. A demo run
+   without segmentation requested records `enabled` false and the
+   empty folder passes as not applicable (check 9). A demo run with
+   segmentation requested would need hand written prompts and a
+   hand started SAM3 service, and VCAR has never run for real yet.
 4. Scale is uncalibrated. A drone flight carries no reliable metre
    scale for this pipeline, so voxel size (0.05) and seed height
    (1.6) are nominal numbers for the demo, not physical claims.
@@ -464,7 +487,9 @@ and the rest of the verdict still stands.
    No 4060 Ti machine is set up yet. The real end to end validation,
    and any parameter tuning that follows from it, is still pending
    that machine.
-3. Dependencies settled: Phase 2's `vram` object (check 10) and
-   Phase 4's `quality_checks` object (check 11) are both integrated
-   at their exact shipped layouts. Still open: Phase 3's VCAR output
-   shape, and everything about the H3DGS path (see its section).
+3. Dependencies settled: Phase 2's `vram` object (check 10),
+   Phase 4's `quality_checks` object (check 11), and Phase 3's
+   segmentation contract (check 9) are all integrated at their
+   exact shipped layouts. Still open: everything about the H3DGS
+   path (see its section), which waits on David's ruling and the
+   mesh experiment.

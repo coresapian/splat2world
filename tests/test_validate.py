@@ -80,6 +80,16 @@ def good_metadata(**overrides) -> dict:
         },
         "outputs": {},
         "output_dir": "output",
+        # Phase 3's exact shape (phase3-vcar, commit 641f760): a
+        # --segment run with one configured object.
+        "segmentation": {
+            "enabled": True,
+            "config": "prompts.csv",
+            "data_root": "data",
+            "api_url": "http://localhost:8000",
+            "outputs": [],
+            "summary": "segmentation/lerf_ovs_summary.csv",
+        },
         # Phase 4's exact layout (phase4-quality, commit 30a6ad2),
         # matching the fixture files built by build_run below.
         "quality_checks": {
@@ -128,6 +138,9 @@ def build_run(root: Path, metadata=None, with_work: bool = True) -> tuple[Path, 
     (output_dir / "visuals").mkdir(parents=True)
     (output_dir / "segmentation").mkdir(parents=True)
     (output_dir / "segmentation" / "object_1.ply").write_bytes(b"ply\nend_header\n")
+    (output_dir / "segmentation" / "lerf_ovs_summary.csv").write_text(
+        "scene,object,mIoU,mAcc\nscene,1,0.5,0.6\n"
+    )
     write_ply(output_dir / "visuals" / "scene.ply", vertices=120000)
     write_ply(output_dir / "geometry" / "high_quality_mesh.ply", vertices=50000, faces=90000)
     write_glb(output_dir / "geometry" / "collision_mesh.glb")
@@ -214,6 +227,37 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertEqual(report.verdict, PASS)
             self.assertEqual(report.exit_code(), 0)
 
+    def test_segmentation_disabled_passes_as_not_applicable(self):
+        """No --segment: enabled=false, empty folder is by design."""
+        seg = {
+            "enabled": False,
+            "config": None,
+            "data_root": None,
+            "api_url": "http://localhost:8000",
+            "outputs": [],
+            "summary": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(segmentation=seg)
+            )
+            for entry in (output_dir / "segmentation").iterdir():
+                entry.unlink()
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), PASS)
+            self.assertNotEqual(report.verdict, FAIL)
+
+    def test_segmentation_legacy_metadata_empty_folder_warns(self):
+        """Pre Phase 3 metadata (no segmentation key): empty warns."""
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(segmentation=None)
+            )
+            for entry in (output_dir / "segmentation").iterdir():
+                entry.unlink()
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), WARN)
+
     def test_full_pass_with_phase2_vram_object(self):
         """Phase 2's exact shape: top level vram object, peak_mib."""
         vram = {
@@ -292,6 +336,25 @@ class PassingFixtureTests(unittest.TestCase):
             self.assertIn("splat_gaussian_count", report.checks[-1].detail)
             self.assertEqual(report.verdict, FAIL)
             self.assertEqual(report.exit_code(), 1)
+
+    def test_segmentation_enabled_but_summary_missing_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            (output_dir / "segmentation" / "lerf_ovs_summary.csv").unlink()
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), FAIL)
+
+    def test_segmentation_enabled_but_listed_output_missing_fails(self):
+        seg = dict(
+            good_metadata()["segmentation"],
+            outputs=["segmentation/object_ghost.ply"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(segmentation=seg)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), FAIL)
 
     def test_phase4_mesh_summary_mismatch_warns(self):
         """Summary mesh counts that disagree with the PLY header warn."""

@@ -458,9 +458,54 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         else:
             checks.append(Check("collision_mesh", PASS, f"collision_mesh.glb valid glTF v2, {size} bytes, voxel JSON valid"))
 
-    # 9. Segmentation.
+    # 9. Segmentation (Phase 3 exact shape, branch phase3-vcar,
+    # commits aa9f015 + 641f760, verified against its orchestrator.py).
+    # VCAR has no automatic all object segmentation: every graded
+    # object was configured by a prompt, so this check grades ONLY
+    # the configured outputs, never whether all objects in the scene
+    # were found. With --segment, metadata "segmentation" has
+    # enabled=true, an outputs list, and a summary path; the folder
+    # must hold object_<object_name>.ply per configured object plus
+    # lerf_ovs_summary.csv. Without --segment, enabled=false and the
+    # empty folder is by design, which passes as not applicable.
     segmentation_dir = output_dir / "segmentation"
-    if not segmentation_dir.is_dir():
+    seg_meta = metadata.get("segmentation") if metadata else None
+    if isinstance(seg_meta, dict) and "enabled" in seg_meta:
+        if seg_meta.get("enabled") is False:
+            checks.append(
+                Check(
+                    "segmentation",
+                    PASS,
+                    "segmentation not enabled for this run (enabled=false), empty folder is by design",
+                )
+            )
+        else:
+            objects = sorted(segmentation_dir.glob("object_*.ply"))
+            summary_file = segmentation_dir / "lerf_ovs_summary.csv"
+            missing_listed = []
+            listed = seg_meta.get("outputs")
+            if isinstance(listed, list):
+                for entry in listed:
+                    candidate = Path(str(entry))
+                    if not candidate.is_absolute():
+                        candidate = output_dir / candidate
+                    if not candidate.is_file():
+                        missing_listed.append(str(entry))
+            if not segmentation_dir.is_dir():
+                checks.append(Check("segmentation", FAIL, "segmentation/ folder missing on a --segment run"))
+            elif not objects:
+                checks.append(Check("segmentation", FAIL, "segmentation enabled but no object_*.ply in segmentation/"))
+            elif missing_listed:
+                checks.append(
+                    Check("segmentation", FAIL, f"configured segmentation outputs missing: {', '.join(missing_listed)}")
+                )
+            elif not summary_file.is_file():
+                checks.append(Check("segmentation", FAIL, "segmentation enabled but lerf_ovs_summary.csv missing"))
+            else:
+                checks.append(
+                    Check("segmentation", PASS, f"{len(objects)} configured object PLY file(s), lerf_ovs_summary.csv present")
+                )
+    elif not segmentation_dir.is_dir():
         checks.append(Check("segmentation", FAIL, "segmentation/ folder missing"))
     else:
         objects = list(segmentation_dir.glob("*.ply"))
