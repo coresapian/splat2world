@@ -1,6 +1,7 @@
 # splat2world: Setup
 
-How to prepare a machine to run the orchestrator (Phase 1 pipeline plus Phase 2 part 1 VRAM monitoring). The orchestrator is a
+How to prepare a machine to run the orchestrator
+(Phase 1 pipeline plus Phase 2 part 1 VRAM monitoring). The orchestrator is a
 single Python file, standard library only. Everything else in this pipeline is
 an external tool, and the orchestrator checks for each one before it starts.
 If a tool is missing, the run stops with an error naming the tool. It never
