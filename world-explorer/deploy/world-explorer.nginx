@@ -1,0 +1,73 @@
+# World Explorer (splat2world viewer) — CT 103 coresapian-web
+# Private first: reachable on the LAN by IP:port, plus a named block on port 80
+# that goes live publicly only when a Cloudflare Tunnel route is added for
+# explorer.coresapian.com (gated, not done here).
+
+server {
+    listen 8090;
+    listen [::]:8090;
+    server_name _;
+
+    root /var/www/world-explorer;
+    index index.html;
+
+
+    access_log /var/log/nginx/world-explorer.access.log;
+    error_log  /var/log/nginx/world-explorer.error.log;
+
+    # Deny hidden files/dirs (.git, .env, ...)
+    location ~ /\. {
+        deny all;
+    }
+
+    location = /index.html {
+        try_files $uri =404;
+        add_header Cache-Control "no-cache, must-revalidate";
+    }
+
+    # Real splat2world run outputs land here, one folder per run:
+    # /scenes/<run>/visuals/scene.ply etc. Large, already-compressed data.
+    location /scenes/ {
+        try_files $uri =404;
+        gzip off;
+        add_header Cache-Control "public, max-age=2592000";
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+        gzip off;
+    }
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name explorer.coresapian.com;
+
+    root /var/www/world-explorer;
+    index index.html;
+
+
+    access_log /var/log/nginx/world-explorer.access.log;
+    error_log  /var/log/nginx/world-explorer.error.log;
+
+    location ~ /\. {
+        deny all;
+    }
+
+    location = /index.html {
+        try_files $uri =404;
+        add_header Cache-Control "no-cache, must-revalidate";
+    }
+
+    location /scenes/ {
+        try_files $uri =404;
+        gzip off;
+        add_header Cache-Control "public, max-age=2592000";
+    }
+
+    location / {
+        try_files $uri $uri/ =404;
+        gzip off;
+    }
+}
