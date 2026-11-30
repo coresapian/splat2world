@@ -21,11 +21,12 @@ Sources, per section:
 - Phase 5: read from `validate.py` and `VALIDATION.md` at
   `phase5-validation` 5874467. Phase 5 writes no metadata; it is the
   reader whose expectations this contract must satisfy.
-- Phase 6: no code exists yet (worktree still at d76f5ed). The planned
-  keys below are the ones Phase 5's grader already encodes, pending
-  direct confirmation from the Phase 6 chat.
-- Phase 7: no code exists yet (worktree still at d76f5ed). No keys are
-  recorded for Phase 7 until the Phase 7 chat states them.
+- Phase 6: read from `orchestrator.py` at `phase6-glb` 527db39,
+  which landed while this audit was in progress.
+- Phase 7: read from `orchestrator.py` in the
+  `splat2world-phase7` worktree (branch `phase7-cleanup`) while that
+  work was still uncommitted; the shapes below are as read from that
+  code and must be re-verified against the final Phase 7 commit.
 - Phase 2b: design only, no pipeline code, no metadata keys.
 
 ## Output directory layout
@@ -110,7 +111,8 @@ Stage names inside `stage_durations_seconds`:
 | `gof_extract_mesh` | always |
 | `vcar_segmentation` | Phase 3 branch, only when segmentation is enabled |
 | `collision` | always |
-| `mesh_to_glb` | Phase 6 branch, planned (see below) |
+| `mesh_to_glb` | Phase 6 branch, real and dry runs (0.0 on dry runs) |
+| `mesh_cleanup` | Phase 7 branch, real and dry runs (0.0 on dry runs) |
 | `quality_checks` | Phase 4 branch, real runs only |
 
 The export copies (splat and mesh into the output layout) are not a
@@ -229,35 +231,70 @@ a mismatch.
 Absence rule: the whole `quality_checks` key is absent from any run
 whose branch does not include Phase 4.
 
-### Phase 6 planned keys (branch phase6-glb, reported, not yet code)
+### Phase 6 keys (branch phase6-glb, as built at 527db39)
 
-Pending direct confirmation from the Phase 6 chat; the following is
-what Phase 5's grader already encodes as the Phase 6 contract, read
-from `validate.py` check 12 at 5874467:
+Phase 6 changes no `_base_metadata` field and adds no top-level key.
+Its whole metadata footprint is:
 
 - `outputs.high_quality_mesh_glb`: string path of
   `geometry/high_quality_mesh.glb`.
 - `outputs.high_quality_mesh_ply`: string path of the retained PLY.
-- `outputs.high_quality_mesh`: repointed to the GLB path (this is a
-  change to a Phase 1-owned key's value, agreed with Phase 5; the key
-  name does not change).
+- `outputs.high_quality_mesh`: repointed to the GLB path (a change to
+  a Phase 1-owned key's value, agreed with Phase 5; the key name does
+  not change). Readers of `outputs.high_quality_mesh` must therefore
+  not assume a PLY.
 - `stage_durations_seconds.mesh_to_glb`: number, seconds for the
-  conversion stage.
-- A run counts as Phase 6 indicated, for grading, when either the
-  `high_quality_mesh_glb` output key or the `mesh_to_glb` timing is
-  present.
+  conversion stage; 0.0 on dry runs.
 
-This section must be replaced with the as-built keys, read from
-Phase 6's code, once that branch lands.
+The converter computes vertex, face, and triangle counts but records
+none of them in metadata; they are printed to the run log only. The
+GLB counts are recoverable from the GLB itself (Phase 5's grader
+reads them from the accessors) and, for a triangulated GOF mesh,
+equal the PLY counts. Note the converter triangulates: a PLY face
+with more than three vertices becomes more than one GLB triangle,
+so GLB triangle count can exceed PLY face count for polygon faces.
+A run counts as Phase 6 indicated, for grading, when either the
+`high_quality_mesh_glb` output key or the `mesh_to_glb` timing is
+present. The layout gains `geometry/high_quality_mesh.glb`, which
+becomes the primary faithful mesh; the PLY is retained beside it.
 
-### Phase 7 planned keys (branch phase7-cleanup, not yet stated)
+### Phase 7 key (branch phase7-cleanup, as read from its worktree code)
 
-No keys recorded. The Phase 7 chat has been asked directly for its
-planned keys, including whether cleanup rewrites
-`geometry/high_quality_mesh.ply` in place (which would make counts
-recorded before cleanup stale) or writes a new file. This section
-must be filled from their answer and then verified against their
-code when it lands.
+`mesh_cleanup`: object, always written on that branch. Cleanup runs
+in place on the exported `geometry/high_quality_mesh.ply`, after the
+export copy and before the Phase 6 conversion in the agreed merged
+order, and never touches `visuals/scene.ply`. The file is rewritten
+only when something was actually removed.
+
+On a real run with cleanup enabled:
+`{enabled: true, skipped: false, reason: null, vertices_before,
+faces_before, vertices_after, faces_after, outlier_vertices_removed,
+outlier_faces_removed, small_component_vertices_removed,
+small_component_faces_removed, components_before, components_after,
+components_dropped_outlier, components_dropped_small, thresholds:
+{outlier_sigma, min_component_vertices, min_component_fraction}}`.
+All counts are integers. Defaults: outlier sigma 5.0, minimum
+component vertices 10, minimum component fraction 0.01, from the
+configuration settings `cleanup_outlier_sigma`,
+`cleanup_min_component_vertices`, `cleanup_min_component_fraction`,
+gated by `cleanup_enabled`.
+
+Skipped form (dry run, or cleanup disabled on a real run): the same
+keys with `skipped: true`, a `reason` string, `vertices_before`,
+`faces_before`, `vertices_after`, `faces_after`, `components_before`,
+and `components_after` null, and the removed and dropped counts 0.
+`stage_durations_seconds.mesh_cleanup` is also always written on
+that branch (0.0 on dry runs).
+
+Ordering consequence for the Phase 8 counts: because cleanup rewrites
+the PLY in place and the Phase 8 counts are read from the exported
+files at the end of the run, the top-level `gaussian_count`,
+`mesh_vertex_count`, and `mesh_triangle_count` describe the cleaned
+mesh in a merged pipeline, and must equal `mesh_cleanup.vertices_after`
+and `mesh_cleanup.faces_after` when cleanup was enabled. The
+pre-cleanup numbers survive only in `mesh_cleanup` itself: Phase 4's
+checks also run after cleanup, so their measured counts are
+post-cleanup too.
 
 ## What Phase 5's grader reads (reader contract)
 
