@@ -31,6 +31,7 @@ from orchestrator import (  # noqa: E402
     build_frame_extract_command,
     build_gof_commands,
     collision_out_path,
+    configured_segmentation_objects,
     count_colmap_registered_images,
     ensure_quality_passed,
     gof_mesh_path,
@@ -41,6 +42,8 @@ from orchestrator import (  # noqa: E402
     run_pipeline,
     run_quality_checks,
     scene_dir,
+    segmentation_out_dir,
+    segmentation_summary_out_path,
     sparse_model_dir,
     splat_out_path,
     splat_path,
@@ -345,6 +348,9 @@ class QualityConfigTests(unittest.TestCase):
             self.assertEqual(cfg.quality_min_mesh_faces, 1000)
             self.assertEqual(cfg.quality_min_gaussians, 10000)
             self.assertEqual(cfg.quality_min_collision_mesh_bytes, 1024)
+            self.assertEqual(cfg.quality_min_segment_gaussians, 1)
+            self.assertIs(cfg.segment, False)
+            self.assertIsNone(cfg.vcar_config)
 
     def test_quality_threshold_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -437,10 +443,16 @@ class QualityCheckTests(unittest.TestCase):
                     "high_quality_mesh_ply",
                     "splat_gaussian_count",
                     "collision_mesh_glb",
+                    "segmentation_outputs",
                 ],
             )
             for entry in quality["checks"]:
-                self.assertIs(entry["passed"], True, entry)
+                if entry["name"] == "segmentation_outputs":
+                    # No segmentation in this run: skipped, not passed.
+                    self.assertIsNone(entry["passed"], entry)
+                    self.assertIs(entry["skipped"], True, entry)
+                else:
+                    self.assertIs(entry["passed"], True, entry)
                 self.assertIn("measured", entry)
                 self.assertIn("thresholds", entry)
             self.assertEqual(quality["summary"]["gaussian_count"], 20000)
@@ -609,6 +621,144 @@ class QualityCheckTests(unittest.TestCase):
             self.assertIn("quality_min_gaussians", quality["thresholds"])
             on_disk = json.loads((cfg.output_dir / "metadata.json").read_text())
             self.assertEqual(on_disk["quality_checks"], quality)
+
+
+def write_vcar_config_fixture(path: Path, objects) -> None:
+    """Write a VCAR prompt configuration fixture in VCAR's own format."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["scene_name,object_name,prompt"]
+    for obj in objects:
+        lines.append(f"room,{obj},a {obj}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def make_segmented_outputs(cfg: Config, objects=("chair", "table"),
+                           summary: bool = True) -> None:
+    """Add a passing segmentation output set for cfg on top of good outputs."""
+    for obj in objects:
+        write_ply_fixture(
+            segmentation_out_dir(cfg) / f"object_{obj}.ply", 250,
+            ply_format="binary_little_endian",
+        )
+    if summary:
+        segmentation_summary_out_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+        segmentation_summary_out_path(cfg).write_text(
+            "scene,object,score\nroom,chair,0.9\n", encoding="utf-8"
+        )
+
+
+class SegmentationCheckTests(unittest.TestCase):
+    def _segmented_cfg(self, root: Path, objects=("chair", "table")) -> Config:
+        config_path = root / "vcar_config.csv"
+        write_vcar_config_fixture(config_path, objects)
+        return make_cfg(root, segment=True, vcar_config=config_path)
+
+    def test_configured_objects_read_in_config_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._segmented_cfg(Path(tmp), objects=("lamp", "chair"))
+            self.assertEqual(configured_segmentation_objects(cfg), ["lamp", "chair"])
+
+    def test_configured_objects_missing_config_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), segment=True, vcar_config=Path(tmp) / "no.csv")
+            with self.assertRaises(ValueError):
+                configured_segmentation_objects(cfg)
+
+    def test_segmentation_skipped_when_not_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "segmentation_outputs")
+            self.assertIsNone(entry["passed"])
+            self.assertIs(entry["skipped"], True)
+            self.assertIs(quality["passed"], True)  # a skip is not a failure
+            self.assertEqual(quality["summary"]["segmentation_enabled"], False)
+            ensure_quality_passed(quality)  # must not raise
+
+    def test_segmentation_passes_on_complete_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._segmented_cfg(root)
+            make_good_outputs(cfg)
+            make_segmented_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "segmentation_outputs")
+            self.assertIs(entry["passed"], True, entry)
+            self.assertIs(quality["passed"], True)
+            self.assertEqual(quality["summary"]["segmentation_expected_objects"], 2)
+            self.assertEqual(quality["summary"]["segmentation_present_objects"], 2)
+
+    def test_segmentation_missing_object_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._segmented_cfg(root)
+            make_good_outputs(cfg)
+            make_segmented_outputs(cfg, objects=("chair",))  # table missing
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "segmentation_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertIs(quality["passed"], False)
+            with self.assertRaises(RuntimeError) as caught:
+                ensure_quality_passed(quality)
+            self.assertIn("segmentation_outputs", str(caught.exception))
+
+    def test_segmentation_empty_object_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._segmented_cfg(root)
+            make_good_outputs(cfg)
+            make_segmented_outputs(cfg)
+            (segmentation_out_dir(cfg) / "object_table.ply").write_bytes(b"")
+            quality = run_quality_checks(cfg)
+            self.assertIs(
+                check_by_name(quality, "segmentation_outputs")["passed"], False
+            )
+
+    def test_segmentation_zero_gaussian_object_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._segmented_cfg(root)
+            make_good_outputs(cfg)
+            make_segmented_outputs(cfg)
+            write_ply_fixture(segmentation_out_dir(cfg) / "object_table.ply", 0)
+            quality = run_quality_checks(cfg)
+            self.assertIs(
+                check_by_name(quality, "segmentation_outputs")["passed"], False
+            )
+
+    def test_segmentation_malformed_object_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._segmented_cfg(root)
+            make_good_outputs(cfg)
+            make_segmented_outputs(cfg)
+            (segmentation_out_dir(cfg) / "object_chair.ply").write_bytes(b"junk\n")
+            quality = run_quality_checks(cfg)
+            self.assertIs(
+                check_by_name(quality, "segmentation_outputs")["passed"], False
+            )
+
+    def test_segmentation_missing_summary_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._segmented_cfg(root)
+            make_good_outputs(cfg)
+            make_segmented_outputs(cfg, summary=False)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "segmentation_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertIsNotNone(entry["measured"]["summary_file"]["error"])
+
+    def test_segmentation_missing_config_file_fails_check_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root, segment=True, vcar_config=root / "gone.csv")
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "segmentation_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertIsNotNone(entry["measured"]["error"])
 
 
 if __name__ == "__main__":

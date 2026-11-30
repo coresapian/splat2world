@@ -73,6 +73,7 @@ Every option, with its default and what it means in plain English:
 | `--quality-min-mesh-faces` | `1000` | Phase 4: the smallest face count the high-quality mesh may have, for the same reason as the vertex floor. |
 | `--quality-min-gaussians` | `10000` | Phase 4: the smallest Gaussian count the trained splat may have. A full training run produces hundreds of thousands; under 10000 means training was truncated or the scene collapsed. |
 | `--quality-min-collision-mesh-bytes` | `1024` | Phase 4: the smallest size, in bytes, the collision mesh GLB may have. A GLB holding real geometry is at least several kilobytes; under 1024 bytes it holds no real geometry. |
+| `--quality-min-segment-gaussians` | `1` | Phase 4: the smallest Gaussian count a per-object segmentation PLY may have. A segment can legitimately be far smaller than the whole scene, so the whole-scene floor does not apply; the only floor is at least one Gaussian, because a segment with zero is an empty shell. Only used when segmentation was enabled for the run. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. Quality checks are recorded as skipped in a dry run, because no outputs were produced. |
 
 ## Output layout
@@ -116,7 +117,7 @@ everything in `metadata.json` under the single top-level key
 `quality_checks`. That key is the only top-level key Phase 4 adds; the
 Phase 2 video memory work uses its own separate key.
 
-The four checks are:
+The four always-on checks are:
 
 | Check | What is measured | Pass rule (default) |
 | --- | --- | --- |
@@ -125,16 +126,33 @@ The four checks are:
 | `splat_gaussian_count` | `visuals/scene.ply` exists, parses as a PLY file, and its header vertex count (each vertex is one Gaussian) | At least `10000` Gaussians |
 | `collision_mesh_glb` | `geometry/collision_mesh.glb` exists, its size in bytes, and its binary glTF header (magic bytes, version 2, declared length matching the file size) | At least `1024` bytes and a valid header |
 
+Plus one conditional check:
+
+| Check | When it runs | What is measured | Pass rule (default) |
+| --- | --- | --- | --- |
+| `segmentation_outputs` | Only when segmentation was enabled for the run (the Phase 3 stage's `--segment`) | For every object named in the VCAR prompt configuration, `segmentation/object_<object_name>.ply` exists, is non-empty, and parses as a PLY; plus `segmentation/lerf_ovs_summary.csv` exists and is non-empty | Every configured object present, each with at least `1` Gaussian, and the summary present |
+
+When segmentation was not enabled, `segmentation_outputs` records itself
+with `passed: null` and `skipped: true`. An empty `segmentation/` folder
+on a run without segmentation is not a failure, and a skipped check counts
+toward neither the passes nor the failures in the overall result. The
+segmentation stage itself is Phase 3, on its own branch; this branch
+carries only the check, reading the same configuration rows and the same
+output names the stage uses, so in a Phase 4 only run the check is always
+skipped.
+
 Every threshold is a named setting (see the options table above), with its
 reasoning written in `orchestrator.py` next to the setting. No threshold is
 a bare number inside a check.
 
 Inside `quality_checks` you get: `passed` (true, false, or null when
 skipped), `skipped` and `reason`, `thresholds` (every threshold in force),
-`checks` (one entry per check with `name`, `passed`, `measured`,
+`checks` (one entry per check with `name`, `passed`, `skipped`, `measured`,
 `thresholds`, and a plain `detail` sentence), and `summary` (the headline
 counts: registered and extracted images and their fraction, mesh vertex
-and face counts, Gaussian count, and file sizes). A run's quality is
+and face counts, Gaussian count, file sizes, and, for segmentation,
+whether it was enabled and how many of the configured objects are
+present). A run's quality is
 readable from this alone, without opening any 3D file.
 
 If any check fails, the run fails. The orchestrator writes `metadata.json`
@@ -148,18 +166,22 @@ no outputs to check.
 
 ## What is NOT in this build
 
-- **No VCAR segmentation in the Phase 1 code this branch is built on.**
-  Nothing is split into per-object splats.
-  The `segmentation/` output folder is reserved for this and stays empty.
-  Segmentation is Phase 3, on its own branch.
+- **No VCAR segmentation stage in this branch.**
+  Nothing is split into per-object splats by this branch.
+  The `segmentation/` output folder stays empty here.
+  The segmentation stage is Phase 3, on its own branch; this branch
+  carries only the Phase 4 check of its outputs, which is skipped on
+  any run where segmentation was not enabled.
 - **No VRAM monitoring and no hierarchical chunking in this branch.** The orchestrator
   does not watch video memory and does not split a large scene into chunks
   for training. If a scene runs out of memory on the 16 GB card, raise
   `--resolution` and run again. Automatic chunked training is Phase 2, on
   its own branch; its metadata lives under a separate key.
-- **No visual or geometric quality judgement beyond the four checks.**
+- **No visual or geometric quality judgement beyond the checks.**
   The Phase 4 checks count and parse; they do not look at the scene, do
-  not compare the mesh against the real space, and do not prove the
+  not compare the mesh against the real space, do not judge whether a
+  segmentation is correct (only that the configured files exist and
+  parse), and do not prove the
   collision mesh is walkable. That validation is Phase 5.
 - **No real pipeline run has been done with the Phase 4 checks yet.**
   The checks are proven by unit tests with fixture files. They have not

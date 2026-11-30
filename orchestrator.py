@@ -50,6 +50,7 @@ platform-independent).
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import shlex
 import shutil
@@ -116,12 +117,28 @@ class Config:
     # Under 1024 bytes it can hold no real geometry, so this floor is a
     # stricter form of the "exists and is non-empty" requirement.
     quality_min_collision_mesh_bytes: int = 1024
+    # quality_min_segment_gaussians = 1: a per-object Gaussian subset can
+    # legitimately be far smaller than the whole-scene splat, so the
+    # whole-scene floor must not be reused for segments. The only floor
+    # that is always right is at least one Gaussian: a segment PLY with
+    # zero vertices is an empty shell, not a segmented object.
+    quality_min_segment_gaussians: int = 1
+    # Segmentation state, with the same names and defaults the Phase 3
+    # branch uses for its VCAR stage (segment, vcar_config). Phase 4
+    # defines only the two fields its segmentation check needs; the
+    # stage itself, and its remaining fields (vcar_dir, vcar_data_root,
+    # vcar_api_url), live on the Phase 3 branch. On this branch alone
+    # nothing sets segment, so the check records itself as skipped.
+    segment: bool = False
+    vcar_config: Path | None = None
 
     def __post_init__(self) -> None:
         self.input_path = Path(self.input_path)
         self.output_dir = Path(self.output_dir)
         self.work_dir = Path(self.work_dir)
         self.gof_dir = Path(self.gof_dir)
+        if self.vcar_config is not None:
+            self.vcar_config = Path(self.vcar_config)
         if not 0.0 < self.quality_min_registered_fraction <= 1.0:
             raise ValueError(
                 "quality_min_registered_fraction must be in (0, 1], "
@@ -132,6 +149,7 @@ class Config:
             "quality_min_mesh_faces",
             "quality_min_gaussians",
             "quality_min_collision_mesh_bytes",
+            "quality_min_segment_gaussians",
         ):
             value = getattr(self, name)
             if value <= 0:
@@ -210,6 +228,15 @@ def collision_glb_path(cfg: Config) -> Path:
 
 def collision_out_path(cfg: Config) -> Path:
     return cfg.output_dir / "geometry" / "collision_mesh.glb"
+
+
+def segmentation_out_dir(cfg: Config) -> Path:
+    """Per-object VCAR outputs live here (same path as the Phase 3 branch)."""
+    return cfg.output_dir / "segmentation"
+
+
+def segmentation_summary_out_path(cfg: Config) -> Path:
+    return segmentation_out_dir(cfg) / "lerf_ovs_summary.csv"
 
 
 def metadata_path(cfg: Config) -> Path:
@@ -492,7 +519,40 @@ def quality_thresholds(cfg: Config) -> dict:
         "quality_min_mesh_faces": cfg.quality_min_mesh_faces,
         "quality_min_gaussians": cfg.quality_min_gaussians,
         "quality_min_collision_mesh_bytes": cfg.quality_min_collision_mesh_bytes,
+        "quality_min_segment_gaussians": cfg.quality_min_segment_gaussians,
     }
+
+
+def configured_segmentation_objects(cfg: Config) -> list[str]:
+    """Object names a segmentation run was configured to produce.
+
+    The names come from the VCAR prompt configuration file, in
+    configuration order: the format is VCAR's own comma-separated
+    format with at least scene_name and object_name columns, the same
+    rows the Phase 3 stage reads to name its outputs
+    (output/segmentation/object_<object_name>.ply). Raises ValueError
+    when no configuration is set, the file is missing, a row lacks
+    either name, or the file has no object rows. The quality check
+    turns that into a failed check, not a crash.
+    """
+    if cfg.vcar_config is None:
+        raise ValueError("segmentation is enabled but no VCAR configuration is set")
+    if not cfg.vcar_config.is_file():
+        raise ValueError(f"VCAR configuration file does not exist: {cfg.vcar_config}")
+    objects: list[str] = []
+    with open(cfg.vcar_config, newline="", encoding="utf-8-sig") as handle:
+        for row_index, row in enumerate(csv.DictReader(handle)):
+            scene = (row.get("scene_name") or "").strip()
+            obj = (row.get("object_name") or "").strip()
+            if not scene or not obj:
+                raise ValueError(
+                    f"VCAR configuration row {row_index + 2} is missing "
+                    f"scene_name or object_name: {cfg.vcar_config}"
+                )
+            objects.append(obj)
+    if not objects:
+        raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
+    return objects
 
 
 def skipped_quality_checks(cfg: Config, reason: str) -> dict:
@@ -512,6 +572,20 @@ def _check(name: str, passed: bool, measured: dict, thresholds: dict, detail: st
     return {
         "name": name,
         "passed": passed,
+        "skipped": False,
+        "measured": measured,
+        "thresholds": thresholds,
+        "detail": detail,
+    }
+
+
+def _skipped_check(name: str, measured: dict, thresholds: dict, detail: str) -> dict:
+    """A check that does not apply to this run: neither a pass nor a fail."""
+    print(f"[quality] {name}: SKIP: {detail}", flush=True)
+    return {
+        "name": name,
+        "passed": None,
+        "skipped": True,
         "measured": measured,
         "thresholds": thresholds,
         "detail": detail,
@@ -527,7 +601,10 @@ def run_quality_checks(cfg: Config) -> dict:
     flat "summary" of the headline counts. This function never raises for
     a bad output; a missing, empty, or malformed file is a failed check,
     recorded as such. ensure_quality_passed turns a failed result into
-    the loud run failure.
+    the loud run failure. A check that does not apply to a run (the
+    segmentation check on a run without segmentation) records itself
+    with passed=None and skipped=True, and counts toward neither the
+    passes nor the failures.
     """
     checks: list[dict] = []
     summary: dict = {}
@@ -714,10 +791,116 @@ def run_quality_checks(cfg: Config) -> dict:
         )
     )
 
-    passed = all(entry["passed"] for entry in checks)
+    # Check 5: segmentation outputs, only on a segmentation run. The
+    # Phase 3 stage is opt-in (--segment): without it the segmentation
+    # folder is created empty and that is NOT a failure, so this check
+    # records itself as skipped. With it, every configured object must
+    # have its object_<object_name>.ply in output/segmentation/, each
+    # parsing as a PLY with at least the segment Gaussian floor, and
+    # the VCAR runner summary must be present and non-empty. The
+    # configured names come from the same configuration rows the
+    # Phase 3 stage reads; on this branch alone nothing sets segment,
+    # so in a Phase 4 only run this check is always skipped.
+    seg_thresholds = {"quality_min_segment_gaussians": cfg.quality_min_segment_gaussians}
+    summary["segmentation_enabled"] = bool(cfg.segment)
+    if not cfg.segment:
+        summary["segmentation_expected_objects"] = 0
+        summary["segmentation_present_objects"] = 0
+        checks.append(
+            _skipped_check(
+                "segmentation_outputs",
+                {"enabled": False, "expected_objects": [], "files": [],
+                 "summary_file": None},
+                seg_thresholds,
+                "segmentation was not enabled for this run, so there are "
+                "no segmentation outputs to check; an empty segmentation "
+                "folder is not a failure",
+            )
+        )
+    else:
+        seg_measured: dict = {"enabled": True, "expected_objects": [],
+                              "files": [], "summary_file": None, "error": None}
+        seg_passed = True
+        seg_details: list[str] = []
+        try:
+            objects = configured_segmentation_objects(cfg)
+        except ValueError as error:
+            objects = []
+            seg_passed = False
+            seg_measured["error"] = str(error)
+            seg_details.append(str(error))
+        seg_measured["expected_objects"] = objects
+        present = 0
+        for obj in objects:
+            target = segmentation_out_dir(cfg) / f"object_{obj}.ply"
+            entry: dict = {"object": obj, "path": str(target),
+                           "size_bytes": None, "gaussian_count": None,
+                           "error": None}
+            if not target.is_file():
+                entry["error"] = "file does not exist"
+                seg_passed = False
+                seg_details.append(f"object {obj!r}: missing {target}")
+            elif target.stat().st_size == 0:
+                entry["size_bytes"] = 0
+                entry["error"] = "file is empty"
+                seg_passed = False
+                seg_details.append(f"object {obj!r}: file is empty")
+            else:
+                entry["size_bytes"] = target.stat().st_size
+                try:
+                    header = parse_ply_header(target)
+                    entry["gaussian_count"] = header["vertex_count"]
+                    if header["vertex_count"] >= cfg.quality_min_segment_gaussians:
+                        present += 1
+                    else:
+                        seg_passed = False
+                        seg_details.append(
+                            f"object {obj!r}: {header['vertex_count']} Gaussians, "
+                            f"under the floor of {cfg.quality_min_segment_gaussians}"
+                        )
+                except ValueError as error:
+                    entry["error"] = str(error)
+                    seg_passed = False
+                    seg_details.append(f"object {obj!r}: does not parse as a PLY: {error}")
+            seg_measured["files"].append(entry)
+        summary_file = segmentation_summary_out_path(cfg)
+        summary_entry: dict = {"path": str(summary_file), "size_bytes": None,
+                               "error": None}
+        if not summary_file.is_file():
+            summary_entry["error"] = "file does not exist"
+            seg_passed = False
+            seg_details.append(f"VCAR summary does not exist: {summary_file}")
+        elif summary_file.stat().st_size == 0:
+            summary_entry["size_bytes"] = 0
+            summary_entry["error"] = "file is empty"
+            seg_passed = False
+            seg_details.append(f"VCAR summary is empty: {summary_file}")
+        else:
+            summary_entry["size_bytes"] = summary_file.stat().st_size
+        seg_measured["summary_file"] = summary_entry
+        summary["segmentation_expected_objects"] = len(objects)
+        summary["segmentation_present_objects"] = present
+        checks.append(
+            _check(
+                "segmentation_outputs",
+                seg_passed,
+                seg_measured,
+                seg_thresholds,
+                (
+                    f"segmentation produced {present} of {len(objects)} configured "
+                    f"objects plus the VCAR summary in {segmentation_out_dir(cfg)}"
+                    if seg_passed
+                    else "segmentation outputs incomplete: " + "; ".join(seg_details)
+                ),
+            )
+        )
+
+    graded = [entry for entry in checks if entry["passed"] is not None]
+    passed = all(entry["passed"] for entry in graded)
     print(
         f"[quality] overall: {'PASS' if passed else 'FAIL'} "
-        f"({sum(1 for entry in checks if entry['passed'])}/{len(checks)} checks passed)",
+        f"({sum(1 for entry in graded if entry['passed'])}/{len(graded)} checks passed, "
+        f"{len(checks) - len(graded)} skipped)",
         flush=True,
     )
     return {
@@ -734,7 +917,7 @@ def ensure_quality_passed(quality: dict) -> None:
     """Raise RuntimeError naming every failed check. No-op when all pass."""
     if quality.get("skipped") or quality.get("passed"):
         return
-    failed = [entry for entry in quality["checks"] if not entry["passed"]]
+    failed = [entry for entry in quality["checks"] if entry["passed"] is False]
     names = ", ".join(entry["name"] for entry in failed)
     details = "; ".join(
         f"{entry['name']}: {entry['detail']}" for entry in failed
@@ -953,6 +1136,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--quality-min-mesh-faces", type=int, default=1000)
     parser.add_argument("--quality-min-gaussians", type=int, default=10000)
     parser.add_argument("--quality-min-collision-mesh-bytes", type=int, default=1024)
+    parser.add_argument("--quality-min-segment-gaussians", type=int, default=1)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     work_dir = args.work_dir
@@ -982,6 +1166,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         quality_min_mesh_faces=args.quality_min_mesh_faces,
         quality_min_gaussians=args.quality_min_gaussians,
         quality_min_collision_mesh_bytes=args.quality_min_collision_mesh_bytes,
+        quality_min_segment_gaussians=args.quality_min_segment_gaussians,
     )
     return cfg, args.dry_run
 

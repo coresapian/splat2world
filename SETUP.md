@@ -157,6 +157,13 @@ if any check fails. No extra setup, tool, or threshold file is needed for
 this; the thresholds are named settings in `orchestrator.py` and can be
 changed with the `--quality-...` command line options listed in USAGE.md.
 
+The segmentation quality check needs nothing installed either. It runs
+only on a run where segmentation was enabled (the Phase 3 stage, on its
+own branch); it reads the VCAR prompt configuration file the run used
+and the files in the output `segmentation/` folder. On a run without
+segmentation it records itself as skipped, and an empty `segmentation/`
+folder is not a failure.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |
