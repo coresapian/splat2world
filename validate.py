@@ -145,6 +145,43 @@ def parse_glb_header(path: Path) -> dict | None:
     return {"version": version, "length": length}
 
 
+def ply_expected_triangle_count(path: Path, header: dict) -> int | None:
+    """Expected triangle count after fan triangulation, ASCII PLYs only.
+
+    Phase 6's converter fan-triangulates non-triangle faces in place:
+    a face with n vertices becomes n - 2 triangles, while vertices
+    are never welded or reordered. For an ASCII PLY whose face lines
+    can be read, return the expected triangle count; for any other
+    file (binary body, unreadable, face lines not matching the
+    header's face count) return None, meaning parity must be judged
+    by direct equality. GOF extract_mesh produces triangle meshes,
+    so this path exists for completeness, not for real pipeline runs.
+    """
+    if header.get("format") != "ascii":
+        return None
+    try:
+        text = path.read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    marker = text.find("end_header")
+    if marker == -1:
+        return None
+    body = text[marker + len("end_header") :]
+    expected = 0
+    seen = 0
+    for line in body.splitlines():
+        parts = line.split()
+        if not parts or not parts[0].isdigit():
+            continue
+        count = int(parts[0])
+        if count >= 3 and len(parts) == count + 1 and all(p.lstrip("-").isdigit() for p in parts):
+            expected += count - 2
+            seen += 1
+    if seen != header.get("face"):
+        return None
+    return expected
+
+
 def parse_glb_mesh_counts(path: Path) -> dict | None:
     """Validate a GLB's structure and return its mesh counts.
 
@@ -723,9 +760,21 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             g_vertices, g_faces = glb_counts["vertices"], glb_counts["faces"]
             detail = f"{g_vertices} vertices, {g_faces} faces (GLB accessors)"
             ply_header = parse_ply_header(mesh_file) if mesh_file.is_file() else None
-            parity_bad = ply_header is not None and (
-                ply_header["vertex"] != g_vertices or ply_header["face"] != g_faces
-            )
+            parity_bad = False
+            if ply_header is not None:
+                if ply_header["vertex"] != g_vertices:
+                    # Vertices are never welded or reordered by the
+                    # converter, so a vertex mismatch is always broken.
+                    parity_bad = True
+                elif ply_header["face"] != g_faces:
+                    # Face counts may legitimately differ when the PLY
+                    # holds non-triangle faces, fan-triangulated by
+                    # the converter (Phase 6 decision, point 3).
+                    expected = ply_expected_triangle_count(mesh_file, ply_header)
+                    if expected is not None and expected == g_faces:
+                        detail += " (PLY faces fan-triangulated, expected triangle count matches)"
+                    else:
+                        parity_bad = True
             if parity_bad:
                 detail += (
                     f" (PLY says {ply_header['vertex']} vertices, "

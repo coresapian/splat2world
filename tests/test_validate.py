@@ -453,6 +453,26 @@ class PassingFixtureTests(unittest.TestCase):
             report = validate_run(output_dir, work_dir=work_dir)
             self.assertEqual(check_status(report, "mesh_glb"), PASS)
 
+    def test_mesh_glb_fan_triangulated_faces_pass_parity(self):
+        """Non-triangle PLY faces: GLB triangles = sum(face size - 2)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            header = (
+                "ply\nformat ascii 1.0\n"
+                "element vertex 50000\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 30000\n"
+                "property list uchar int vertex_indices\n"
+                "end_header\n"
+            )
+            body = "4 0 1 2 3\n" * 30000
+            (output_dir / "geometry" / "high_quality_mesh.ply").write_text(header + body)
+            write_mesh_glb(output_dir / "geometry" / "high_quality_mesh.glb", 50000, 60000)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_glb"), PASS)
+            glb_check = [c for c in report.checks if c.name == "mesh_glb"][0]
+            self.assertIn("fan-triangulated", glb_check.detail)
+
     def test_mesh_glb_parity_mismatch_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             output_dir, work_dir = build_run(Path(tmp))

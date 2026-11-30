@@ -491,9 +491,25 @@ the GLB counts must equal the retained PLY's header counts exactly.
 
 | Result | Condition |
 | --- | --- |
-| Pass | Valid GLB structure, counts at or above the check 7 pass bands, and counts equal to the PLY header |
+| Pass | Valid GLB structure, counts at or above the check 7 pass bands, and counts matching the PLY (see the parity rule below) |
 | Warn | GLB missing on a run whose metadata shows no Phase 6 indication (a pre Phase 6 run), or counts in the check 7 warn bands |
-| Fail | GLB missing on a Phase 6 indicated run (metadata carries `high_quality_mesh_glb` or a `mesh_to_glb` timing), invalid GLB structure, counts under the check 7 fail floors, or counts differing from the PLY header (conversion parity broken) |
+| Fail | GLB missing on a Phase 6 indicated run (metadata carries `high_quality_mesh_glb` or a `mesh_to_glb` timing), invalid GLB structure, counts under the check 7 fail floors, or counts differing from the PLY under the parity rule (conversion parity broken) |
+
+Parity rule, with Phase 6's one qualification (their decision,
+point 3, as shipped at 527db39): vertex counts must always be equal
+exactly, since the converter never welds or reorders vertices. Face
+counts must be equal for a triangle mesh, which is what GOF
+`extract_mesh.py` produces and therefore what every real pipeline
+run holds. The only exception is a PLY containing non-triangle
+faces: the converter fan-triangulates those in place, so the
+expected GLB triangle count is the sum over faces of (face size
+minus 2). This harness computes that expectation when the PLY is
+ASCII and its face lines can be read; a binary PLY with
+non-triangle faces cannot be distinguished from a broken conversion
+by header counts alone and would fail parity for human review,
+which is the safe direction. Phase 6 verified the triangle case on
+real public meshes (Lucy100k and Wuson, counts exact, the first
+also read back independently through Assimp).
 
 Ordering note for a merged run, recorded 2026-11-29 from both
 branches' code: Phase 7's cleanup rewrites the output PLY after
