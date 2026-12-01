@@ -3,17 +3,18 @@
 Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training), Phase 3 (VCAR segmentation), and Phase 4 (quality checks on the outputs).
 
 The orchestrator takes an iPhone video, or a folder of images, and runs
-the whole pipeline in order: frame extraction (video only), COLMAP,
-Gaussian Opacity Fields training, Gaussian Opacity Fields mesh
-extraction, mesh cleanup of the exported mesh, PLY to GLB conversion
+the whole pipeline in order: frame extraction (video only), COLMAP
+(including image undistortion), FasterGS training in the NeRFICG
+framework, TSDF depth fusion for the mesh, mesh cleanup of the
+exported mesh, PLY to GLB conversion
 of that mesh, VCAR segmentation
 (only when `--segment` is passed),
 splat-transform collision generation, and a final set of quality checks
 on everything the run produced. One command, no manual steps between
 stages, except starting VCAR's SAM3 service before a segmentation run
-(see SETUP.md section 6). If any stage fails, or any required tool is
+(see SETUP.md section 7). If any stage fails, or any required tool is
 missing, the run stops and says so. It never substitutes another tool.
-While the Gaussian Opacity Fields training stage runs, the orchestrator
+While the FasterGS training stage runs, the orchestrator
 also polls the graphics card memory in use with `nvidia-smi` (once per
 second by default) and records the peak in `metadata.json` under `vram`.
 That monitoring is instrumentation only: if `nvidia-smi` is absent or
@@ -32,7 +33,7 @@ stops immediately and names any tool that is missing. Always do a dry run
 first on a new machine or a new scene, to check the paths and settings.
 
 ```
-python orchestrator.py --input capture.mov --output-dir output --gof-dir /path/to/gaussian-opacity-fields --dry-run
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG --dry-run
 ```
 
 Read the printed commands. They show the paths, iteration count, and
@@ -41,12 +42,12 @@ settings the real run will use.
 ### 2. Real run on a video
 
 ```
-python orchestrator.py --input capture.mov --output-dir output --gof-dir /path/to/gaussian-opacity-fields
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG
 ```
 
 This extracts frames from the video at 2 frames per second (the default
 `--fps`), runs COLMAP on them, trains for 30,000 iterations (the default
-`--iterations`), extracts the mesh, converts it to GLB, and builds the
+`--iterations`), fuses the mesh by TSDF depth fusion, converts it to GLB, and builds the
 collision mesh. Training
 is the long stage. Expect it to take a while on a 4060 Ti; the orchestrator
 prints each stage as it starts so progress is visible.
@@ -56,14 +57,14 @@ prints each stage as it starts so progress is visible.
 Segmentation is off unless `--segment` is passed. Before this run, start
 VCAR's SAM3 service and leave it running, and prepare the prompt
 configuration file and the data root in VCAR's own formats (SETUP.md
-section 5 explains both, including the ground-truth masks the runner
+section 7 explains both, including the ground-truth masks the runner
 requires).
 
 ```
-python orchestrator.py --input capture.mov --output-dir output --gof-dir /path/to/gaussian-opacity-fields --segment --vcar-dir /path/to/VCAR --vcar-config /path/to/prompts.csv --vcar-data-root /path/to/vcar-data
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG --segment --vcar-dir /path/to/VCAR --vcar-config /path/to/prompts.csv --vcar-data-root /path/to/vcar-data
 ```
 
-What happens: after mesh extraction and the export copy, the
+What happens: after the TSDF mesh stage and the export copy, the
 orchestrator runs VCAR's own batch runner,
 `eval_utils/run_lerf_ovs.py`, from the VCAR clone. For each row of the
 configuration file, the runner segments one prompted object and writes
@@ -86,7 +87,7 @@ machine; a dry run and the unit tests are the proof that exists so far.
 ### 4. Real run on an image folder
 
 ```
-python orchestrator.py --input ./photos --output-dir output --gof-dir /path/to/gaussian-opacity-fields --matcher exhaustive
+python orchestrator.py --input ./photos --output-dir output --nerficg-dir /path/to/NeRFICG --matcher exhaustive
 ```
 
 When the input is a folder, there is no frame extraction step; COLMAP works
@@ -103,22 +104,24 @@ Every option, with its default and what it means in plain English:
 | --- | --- | --- |
 | `--input` | (required) | The video file to process, or the folder of images to process. A file is treated as video; a folder is treated as images. |
 | `--output-dir` | (required) | The folder the results are written to, in the layout shown below. Created if it does not exist. |
-| `--gof-dir` | (required) | The path to your clone of the Gaussian Opacity Fields repository. The orchestrator runs its `train.py` and `extract_mesh.py` from there. |
-| `--iterations` | `30000` | How many training steps Gaussian Opacity Fields runs. More steps generally mean a cleaner splat and mesh, and a longer run. The mesh is extracted at this same iteration count. |
-| `--resolution` | `2` | Image downscale factor for training. `2` trains on images at half size in each dimension. A higher number means smaller images, less video memory, faster training, and less fine detail. Raise this if the 16 GB card runs out of memory. |
+| `--nerficg-dir` | (required) | The path to your clone of the NeRFICG framework, with FasterGS placed at `src/Methods/FasterGS` inside it. The orchestrator runs the framework's `train.py` from there, with a config it generates. |
+| `--iterations` | `30000` | How many training steps FasterGS runs. More steps generally mean a cleaner splat and mesh, and a longer run. |
+| `--image-scale-factor` | `0.5` | Training image scale for the framework's Colmap dataset: `0.5` trains on images at half size in each dimension. A smaller number means smaller images, less video memory, faster training, and less fine detail. Lower this if the 16 GB card runs out of memory. The TSDF stage renders depths at the same scale. |
+| `--depth-opacity-threshold` | `0.5` | TSDF stage: rendered pixels whose accumulated opacity is below this are masked out of the fusion as unreliable. |
+| `--tsdf-voxel-length` | `0.0` | TSDF stage voxel length in scene units. `0.0` derives it from the measured scene extent (extent / 512, truncation 4x) and records the values used; a positive value pins it. |
 | `--fps` | `2.0` | Frames per second pulled from a video input. More frames give COLMAP more overlap to work with and make training slower. Ignored when the input is an image folder. |
 | `--seed-pos` | `0,1.6,0` | A point inside the walkable space, as `x,y,z`, used twice: to keep the part of the scene connected to that point, and as the starting point for carving out walkable space for the collision mesh. `1.6` is eye height, in metres, at the origin. Move it if your scene's walkable area is not near the origin. |
 | `--voxel-size` | `0.05` | Edge length of the collision voxels, in world units (metres at normal scene scale). Smaller voxels follow the geometry more closely and produce larger files and slower collision generation. |
 | `--collision-mesh` | `smooth` | The style of collision mesh. `smooth` builds a smoothed marching-cubes mesh. `faces` builds a watertight mesh whose faces match the voxel grid exactly. |
 | `--matcher` | `sequential` | How COLMAP pairs images. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. |
-| `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model) and the Gaussian Opacity Fields model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
+| `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model), the undistorted scene, and the trained model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. A dry run does not monitor VRAM; its metadata records VRAM monitoring as unavailable because it was a dry run. |
-| `--nvidia-smi-bin` | `nvidia-smi` | The `nvidia-smi` program to poll for video memory during Gaussian Opacity Fields training. Only used for monitoring. If it is not found, training still runs and the metadata records monitoring as unavailable. |
+| `--nvidia-smi-bin` | `nvidia-smi` | The `nvidia-smi` program to poll for video memory during FasterGS training. Only used for monitoring. If it is not found, training still runs and the metadata records monitoring as unavailable. |
 | `--vram-poll-interval` | `1.0` | Seconds between video memory polls during training. Must be greater than zero. Smaller values sample more often and add a little more overhead; larger values can miss a short peak. |
 | `--segment` | off | Turn on the VCAR segmentation stage, which runs after mesh extraction and before collision generation. Off by default: without it, no VCAR tool is checked or run and `segmentation/` is created empty. |
 | `--vcar-dir` | (required with `--segment`) | The path to your clone of the VCAR repository. The orchestrator runs its `eval_utils/run_lerf_ovs.py` from there and checks its SAM3 service program exists there. |
-| `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 6. |
-| `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 6. |
+| `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 7. |
+| `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 7. |
 | `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 6); the orchestrator does not start it. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. With `--segment` and a readable configuration file, the dry-run metadata lists the per-object files a real run would produce. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
@@ -132,10 +135,10 @@ Every option, with its default and what it means in plain English:
 | `--cleanup-outlier-sigma` | `5.0` | How far, in standard deviations, a vertex or a separate component must sit from the main body of the mesh before the cleanup stage removes it as an outlier. See the mesh cleanup section below for the exact rule. Higher is more conservative and removes less. |
 | `--cleanup-min-component-vertices` | `10` | The absolute floor for the small component filter: a component (a piece of mesh joined by shared vertices) with fewer vertices than this is dropped, unless it is the largest component. See below. |
 | `--cleanup-min-component-fraction` | `0.01` | The size of the largest component, as a fraction, that also sets the small component floor: a component below one percent of the largest component's vertex count is dropped. The floor used is the larger of this fraction and `--cleanup-min-component-vertices`. |
-| `--no-cleanup` | off | Turn the mesh cleanup stage off entirely. The exported mesh is delivered exactly as Gaussian Opacity Fields extracted it, and `metadata.json` records the cleanup as skipped. |
+| `--no-cleanup` | off | Turn the mesh cleanup stage off entirely. The exported mesh is delivered exactly as the TSDF stage fused it, and `metadata.json` records the cleanup as skipped. |
 
 ## Mesh cleanup (Phase 7)
-After the mesh is extracted and copied to `geometry/high_quality_mesh.ply`,
+After the mesh is fused and copied to `geometry/high_quality_mesh.ply`,
 and before anything downstream reads it, the orchestrator cleans that
 mesh in place. This is duty 6 of the plan's Automation Layer: outlier
 removal and small component filtering. It is the orchestrator's own
@@ -143,7 +146,7 @@ standard library code operating on the PLY file; no new tool is
 installed or run.
 Placement and what it does not touch, stated plainly:
 - It changes only `geometry/high_quality_mesh.ply`. In a merged
-  pipeline the order is: extraction, export, cleanup, then the
+  pipeline the order is: fusion, export, cleanup, then the
   mesh-to-GLB conversion, then collision, so the GLB is built from
   the cleaned mesh.
 - It does NOT touch `visuals/scene.ply`. That file is the appearance
@@ -212,8 +215,8 @@ output/
 This matches the engineering plan's output layout: the primary faithful
 mesh is `geometry/high_quality_mesh.glb`. The `high_quality_mesh.ply`
 file beside it is the one deliberate addition to that layout, kept for
-two stated reasons: it is the mesh exactly as Gaussian Opacity Fields
-extracted it, so it is the lossless source the GLB was converted from
+two stated reasons: it is the mesh exactly as the TSDF stage fused
+it, so it is the lossless source the GLB was converted from
 and the file to go back to if a GLB ever needs regenerating; and Blender
 edits PLY natively, so the editing workflow Phase 1 already documented
 keeps working unchanged. The GLB is converted from that PLY with vertex
@@ -224,8 +227,8 @@ What each output is for:
 
 | File | What it is | What it is for |
 | --- | --- | --- |
-| `geometry/high_quality_mesh.glb` | The mesh extracted from the trained Gaussian Opacity Fields model, converted from PLY to the GLB form of glTF 2.0 by the orchestrator's own `mesh_to_glb` stage | The primary faithful mesh in the plan's layout, and the geometry source of truth. Import it into Blender or Unreal Engine. It is the reference the collision and gameplay geometry should match. |
-| `geometry/high_quality_mesh.ply` | The same mesh exactly as Gaussian Opacity Fields extracted it, retained beside the GLB (see the note under the layout above) | The lossless conversion source, and the form to edit in Blender if you prefer its native PLY import. Same vertices and faces as the GLB. |
+| `geometry/high_quality_mesh.glb` | The mesh fused from the trained FasterGS model by TSDF depth fusion, converted from PLY to the GLB form of glTF 2.0 by the orchestrator's own `mesh_to_glb` stage | The primary faithful mesh in the plan's layout, and the geometry source of truth. Import it into Blender or Unreal Engine. It is the reference the collision and gameplay geometry should match. |
+| `geometry/high_quality_mesh.ply` | The same mesh exactly as the TSDF stage fused it, retained beside the GLB (see the note under the layout above) | The lossless conversion source, and the form to edit in Blender if you prefer its native PLY import. Same vertices and faces as the GLB. |
 | `geometry/collision_mesh.glb` | The collision mesh built by splat-transform (its `.collision.glb` output, renamed) | Unreal Engine collision. Import it as the static collision for the scene so a player can walk through the space and collide with walls and objects. |
 | `geometry/scene.voxel.json` and `geometry/scene.voxel.bin` | The voxel data the collision mesh was built from, kept as a pair | Raycast and broad-phase collision queries, and rebuilding the collision mesh at a different setting without re-running the whole pipeline. The two files belong together; keep both. |
 | `visuals/scene.ply` | The trained Gaussian splat, the point cloud file from the trained model | Photoreal visual appearance in Unreal Engine, rendered through NanoGS or StarLightGS. This is what the scene looks like; it is not used for collision or gameplay geometry. |
@@ -249,20 +252,20 @@ than asking one format to do both jobs.
   not a fallback and is not used.
 - **The SAM3 service is not started for you.** It is a long-running
   service VCAR expects to find already running; start it by hand as
-  SETUP.md section 6 describes.
+  SETUP.md section 7 describes.
 - **Not yet run for real.** No machine with the target graphics card has
-  run this stage against VCAR yet, and whether a Gaussian Opacity Fields
+  run this stage against VCAR yet, and whether a FasterGS
   model loads in VCAR's runner unchanged is untested. A dry run and the
   unit tests are the current proof.
 
 ## What is NOT in Phase 1
 
 - **VRAM monitoring is in; hierarchical chunking is not.** Since Phase 2
-  part 1, the orchestrator watches video memory during Gaussian Opacity
-  Fields training and records the peak in `metadata.json`. It does not
+  part 1, the orchestrator watches video memory during FasterGS
+  training and records the peak in `metadata.json`. It does not
   act on that peak and does not split a large scene into chunks for
-  training. If a scene runs out of memory on the 16 GB card, raise
-  `--resolution` and run again. Automatic chunked training is the other
+  training. If a scene runs out of memory on the 16 GB card, lower
+  `--image-scale-factor` and run again. Automatic chunked training is the other
   half of Phase 2 and is not built yet: it needs a design decision first,
   because switching trainers mid-run would conflict with this project's
   no-fallbacks rule for pipeline stages.
@@ -285,7 +288,7 @@ The five always-on checks are:
 | `collision_mesh_glb` | `geometry/collision_mesh.glb` exists, its size in bytes, and its binary glTF header (magic bytes, version 2, declared length matching the file size) | At least `1024` bytes and a valid header |
 
 The GLB cross-check is exact because the Phase 6 converter never adds,
-removes, or reorders vertices, and the extracted mesh is a triangle mesh:
+removes, or reorders vertices, and the fused mesh is a triangle mesh:
 a GLB whose counts differ from the retained PLY was not converted from
 this run's PLY. The conversion stage itself is Phase 6, on its own branch;
 this branch carries only the check, reading the GLB layout the converter
@@ -355,8 +358,8 @@ no outputs to check.
   any run where segmentation was not enabled.
 - **No VRAM monitoring and no hierarchical chunking in this branch.** The orchestrator
   does not watch video memory and does not split a large scene into chunks
-  for training. If a scene runs out of memory on the 16 GB card, raise
-  `--resolution` and run again. Automatic chunked training is Phase 2, on
+  for training. If a scene runs out of memory on the 16 GB card, lower
+  `--image-scale-factor` and run again. Automatic chunked training is Phase 2, on
   its own branch; its metadata lives under a separate key.
 - **No visual or geometric quality judgement beyond the checks.**
   The Phase 4 checks count and parse; they do not look at the scene, do
@@ -369,14 +372,14 @@ no outputs to check.
   yet run against a real capture on the 4060 Ti machine, because that
   machine is not set up yet.
   high-quality mesh is delivered as `high_quality_mesh.glb`, the primary
-  form in the plan's layout, converted from the Gaussian Opacity Fields
+  form in the plan's layout, converted from the TSDF
   PLY by the orchestrator itself with no extra tool to install. The PLY
   is retained beside it, for the reasons given in the output layout
   section above.
-  `--resolution` and run again. Automatic chunked training is Phase 2.
+  `--image-scale-factor` and run again. Automatic chunked training is Phase 2.
 - **No .glb conversion of the high-quality mesh yet.** The high-quality
-  mesh is delivered as `high_quality_mesh.ply`, exactly as Gaussian
-  Opacity Fields extracts it. Only the collision mesh is a `.glb` in
+  mesh is delivered as `high_quality_mesh.ply`, exactly as the TSDF
+  stage fuses it. Only the collision mesh is a `.glb` in
   Phase 1.
 - **No manual mesh cleanup.** Automated cleanup is in (see the mesh
   cleanup section above); anything beyond those two rules, such as

@@ -19,7 +19,7 @@
 This plan defines a fully local, open-source, highly automated pipeline that converts iPhone video into game-ready assets for Blender and Unreal Engine.
 
 **Primary output philosophy (Hybrid)**:
-- **High-quality mesh** (from GOF or SuGaR) = source of truth for geometry, collisions, navigation, and gameplay.
+- **High-quality mesh** (from TSDF depth fusion of the trained splat) = source of truth for geometry, collisions, navigation, and gameplay.
 - **Gaussian splat** = photoreal visual appearance rendered via NanoGS or StarLightGS in Unreal.
 - **Segmentation** (VCAR) enables object-level isolation and editing.
 
@@ -60,7 +60,8 @@ The pipeline is designed to run end-to-end with a Python orchestrator, falling b
 | Stage                  | Primary Tool                          | Role                              | Notes |
 |------------------------|---------------------------------------|-----------------------------------|-------|
 | SfM                    | COLMAP (scripted)                     | Camera poses + sparse cloud       | Postshot/RealityScan as alternative |
-| Training + Mesh        | **Gaussian Opacity Fields (GOF)**     | Faithful geometry + mesh extraction | Top priority for geometry |
+| Training                 | **FasterGS (NeRFICG framework)**      | Fast Gaussian splat training        | 30,000 iterations in minutes on the 16 GB card |
+| Mesh                     | **TSDF depth fusion (gsplat + Open3D)** | Faithful geometry from rendered depths | Depths rendered from the trained splat |
 | Alternative Mesh       | SuGaR or 2DGS / 2D-SuGaR              | Surface-aligned mesh              | Strong fallback |
 | Large Scenes           | Hierarchical 3D Gaussians             | Chunked training                  | VRAM fallback |
 | Segmentation           | VCAR                                  | Training-free view-based SAM      | Post-training |
@@ -68,7 +69,7 @@ The pipeline is designed to run end-to-end with a Python orchestrator, falling b
 | UE Visuals             | NanoGS or StarLightGS                 | Photoreal splat rendering         | Hybrid with mesh |
 | Editing (optional)     | Blender 5.3 native + KIRI 3DGS Render | Cleanup & export                  | Manual only if needed |
 
-**Primary Path**: COLMAP → **GOF** (train + extract mesh) → VCAR → splat-transform → Hybrid export.
+**Primary Path**: COLMAP → **FasterGS** (train) → **TSDF depth fusion** (mesh) → VCAR → splat-transform → Hybrid export.
 
 ---
 
@@ -79,9 +80,9 @@ iPhone Video
 ↓
 [1] SfM (COLMAP)
 ↓
-[2] GOF Training                          ← Faithful geometry regularization
+[2] FasterGS Training                     ← Fast splat training (NeRFICG framework)
 ↓
-[3] GOF Mesh Extraction (Marching Tetrahedra)
+[3] TSDF Depth Fusion (gsplat depths + Open3D)
 ↓
 [4] Optional Hierarchical chunking (if VRAM exceeded)
 ↓
@@ -111,17 +112,24 @@ Outputs:
 - Automation: Bash/Python wrapper around COLMAP feature extraction, matching, and mapper
 
 ### Stage 2–3: Faithful Geometry (Core)
-**Gaussian Opacity Fields (GOF)**
-Repo: https://github.com/autonomousvision/gaussian-opacity-fields
+**FasterGS training + TSDF depth fusion**
+Repos: NeRFICG framework https://github.com/nerficg-project/NeRFICG with the
+FasterGS method plugin inside it; gsplat and Open3D for the mesh stage.
 
-- Training includes geometry regularization.
-- Mesh is extracted directly from the opacity field level set using adaptive Marching Tetrahedra.
-- Fully scriptable via `train.py` and `extract_mesh.py`.
+- FasterGS trains the splat on the undistorted COLMAP scene (Colmap
+  dataset, image scale factor 0.5, checkpoints on). On the target card
+  the full 30,000-iteration run took about 21 minutes, against hours
+  for the previous trainer.
+- The mesh is fused from depths rendered from the trained splat itself
+  (gsplat expected depth, accumulated opacity mask at 0.5) with
+  Open3D's scalable TSDF volume.
+- Fully scriptable via the framework's `train.py` with a generated
+  config, and the repository's `tsdf_mesh.py`.
 
 **Example commands**:
 ```bash
-python train.py -s <colmap_path> -m <model_path> --iterations 30000
-python extract_mesh.py -m <model_path> --iteration 30000
+python train.py --config <work_dir>/fastergs_config.yaml
+python tsdf_mesh.py --splat <model_path>/final.ply --scene <undistorted_scene> --output <model_path>/tsdf/mesh.ply
 ```
 
 **Strong alternatives**:
@@ -176,7 +184,7 @@ splat-transform scene.ply \
 A Python orchestrator script is the recommended control plane. It should:
 
 1. Accept a video or image folder as input.
-2. Run SfM → GOF training → mesh extraction.
+2. Run SfM → FasterGS training → TSDF depth fusion.
 3. Monitor VRAM usage and automatically fall back to Hierarchical chunking if needed.
 4. Run VCAR segmentation (optional flag).
 5. Generate collision mesh with splat-transform.
@@ -195,7 +203,7 @@ A Python orchestrator script is the recommended control plane. It should:
 ```
 output/
 ├── geometry/
-│   ├── high_quality_mesh.glb          # Primary faithful mesh (GOF/SuGaR)
+│   ├── high_quality_mesh.glb          # Primary faithful mesh (TSDF fusion)
 │   └── collision_mesh.glb             # Optimized for Unreal collision
 ├── visuals/
 │   └── scene.ply                      # For NanoGS / StarLightGS
@@ -208,7 +216,7 @@ output/
 
 ## 9. VRAM Budget Strategy (4060 Ti 16 GB)
 
-- Prefer GOF with moderate image resolution and densification controls.
+- Prefer FasterGS with a moderate image scale factor and densification controls.
 - Orchestrator monitors GPU memory.
 - Automatic fallback to Hierarchical 3D Gaussians chunk training.
 - Runtime in Unreal: Use NanoGS `gs.MaxRenderBudget` and the included tile slicer for very large scenes.
@@ -220,7 +228,7 @@ output/
 |Risk                   |Mitigation                                     |
 |-----------------------|-----------------------------------------------|
 |OOM during training    |Hierarchical chunking + resolution controls    |
-|Poor mesh quality      |Use GOF or SuGaR (geometry-aware training)     |
+|Poor mesh quality      |Use TSDF fusion settings (voxel length, opacity mask) or SuGaR     |
 |Holes in collision     |splat-transform carving + optional Blender pass|
 |Segmentation leakage   |VCAR refinement + light manual cleanup         |
 |Lighting mismatch in UE|Prefer StarLightGS for relighting              |
@@ -229,7 +237,7 @@ output/
 
 ## 11. Implementation Roadmap
 
-1. **Phase 1**: Build minimal orchestrator (COLMAP → GOF train → GOF extract_mesh → splat-transform).
+1. **Phase 1**: Build minimal orchestrator (COLMAP → FasterGS train → TSDF mesh → splat-transform).
 2. **Phase 2**: Add VRAM monitoring and Hierarchical fallback.
 3. **Phase 3**: Integrate VCAR for automated segmentation.
 4. **Phase 4**: Add quality checks and metadata generation.
@@ -239,7 +247,9 @@ output/
 
 ## 12. Key Repositories
 
-- GOF: https://github.com/autonomousvision/gaussian-opacity-fields
+- NeRFICG framework: https://github.com/nerficg-project/NeRFICG (FasterGS method plugin)
+- gsplat: https://github.com/nerfstudio-project/gsplat
+- Open3D: https://github.com/isl-org/Open3D
 - SuGaR: https://github.com/Anttwo/SuGaR
 - Hierarchical 3D Gaussians: https://github.com/graphdeco-inria/hierarchical-3d-gaussians
 - VCAR: https://github.com/DDKK0526/VCAR
