@@ -123,6 +123,18 @@ record's per-object watertight flags say which ones actually came
 out closed. Mask errors propagate exactly as the paper warns: a
 missed or merged mask produces a missed or merged object.
 
+### 3c. Object completion with TRELLIS.2 (second step, generated geometry)
+
+Completion is off unless `--complete-objects` is passed, and it requires `--instance-recon` (it consumes that stage's record and measured meshes). It also needs a TRELLIS.2 checkout (`--trellis2-repo`, SETUP.md section 10) and runs in the TRELLIS.2 environment, whose interpreter is named with `--completion-python-bin`.
+
+```
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG --instance-recon --sam-checkpoint /path/to/sam_vit_h_4b8939.pth --complete-objects --trellis2-repo /path/to/TRELLIS.2 --completion-python-bin /path/to/trellis2-env/bin/python
+```
+
+What happens: after the InstanceRecon stage, the orchestrator runs `trellis2_completion.py`. For each instance whose largest measured mesh part has at least `--completion-min-measured-vertices` vertices (largest first; `--completion-max-objects` caps the count), it takes the observed view that saw the object largest, crops that image around the object, and has TRELLIS.2-4B generate a complete object from the crop at the `--completion-pipeline-tier` resolution (512 is the tier expected to fit a 16 GB graphics card). The generated mesh leaves TRELLIS.2 in a normalized unit frame, so the stage aligns it into the scene against the measured mesh with a similarity transform (rotation, uniform scale, translation) estimated by iterative closest point alignment, then verifies it: from every camera pose that observed the object, both meshes are depth-rendered and compared on the pixels the cameras actually saw.
+
+Read this part carefully. The generated mesh is invented by the model as a whole. It is not the measured mesh with its holes filled, and no generated surface is a measurement. The measured `object_*.ply` files are never modified: generated meshes are written to `output/segmentation/completed/object_<instance>_completed.ply`, and the record `output/segmentation/instance_recon_completion.json` names, per object, the measured file, the generated file, the conditioning view, the alignment transform and residual, the depth-agreement numbers, a `contradicts_measured` flag for objects whose completed mesh disagrees with the measured geometry beyond the tolerance (twice the TSDF voxel length), and the watertight verdicts of both meshes. Objects that fail generation or alignment are recorded as failed with their error; the batch continues. `metadata.json` records the step under `object_completion`, and the Phase 4 check `completion_outputs` verifies the generated files and that their measured meshes still exist.
+
 ### 4. Real run on an image folder
 
 ```
@@ -168,6 +180,14 @@ Every option, with its default and what it means in plain English:
 | `--instance-recon-num-volumes` | `4` | How many volumes the proximity graph coloring distributes instances across. The paper uses 4. More volumes separate more touching objects and cost more TSDF fusion time. |
 | `--instance-recon-proximity-distance` | `0.0` | Two instances get a proximity edge when their lifted point sets come within this distance, in scene units. `0.0` derives it in the stage script as 10x the TSDF voxel length. |
 | `--instance-recon-min-object-vertices` | `100` | Connected components under this vertex count are dropped by the stage (and recorded in its record file), and the Phase 4 check fails any named object file under this floor. |
+| `--complete-objects` | off | Turn on the TRELLIS.2 completion step (requires `--instance-recon`). Generates one complete object per eligible instance into `segmentation/completed/`; never modifies the measured meshes. See section 3c. |
+| `--trellis2-repo` | (required with `--complete-objects`) | The TRELLIS.2 checkout (github.com/microsoft/TRELLIS.2). See SETUP.md section 10. |
+| `--trellis2-model` | `microsoft/TRELLIS.2-4B` | The Hugging Face model id or local snapshot path the completion pipeline loads. |
+| `--completion-python-bin` | the pipeline Python | The interpreter of the TRELLIS.2 environment, which is separate from the pipeline environment. |
+| `--completion-pipeline-tier` | `512` | TRELLIS.2 resolution tier: 512, 1024, or 1536. Microsoft requires a 24 GB graphics card; 512 is the tier expected to fit 16 GB. |
+| `--completion-seed` | `0` | The generation seed recorded in the completion record. |
+| `--completion-min-measured-vertices` | `1000` | Instances whose largest measured part is under this floor are skipped by completion (and recorded as skipped). |
+| `--completion-max-objects` | `0` | Complete at most this many instances, largest measured first. `0` means all eligible. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. With `--segment` and a readable configuration file, the dry-run metadata lists the per-object files a real run would produce. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |

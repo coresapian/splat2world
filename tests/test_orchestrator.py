@@ -41,6 +41,10 @@ from orchestrator import (  # noqa: E402
     build_instance_recon_command,
     instance_recon_record_path,
     read_instance_recon_record,
+    build_completion_command,
+    completed_out_dir,
+    completion_record_path,
+    read_completion_record,
     check_tools,
     copy_segmentation_outputs,
     expected_segmentation_outputs,
@@ -1007,6 +1011,307 @@ class InstanceReconColoringTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# TRELLIS.2 completion tests
+# ---------------------------------------------------------------------------
+
+
+def make_completion_cfg(root: Path, **overrides) -> Config:
+    """An instance-recon Config with completion on and fixtures."""
+    repo = root / "TRELLIS.2"
+    (repo / "trellis2").mkdir(parents=True, exist_ok=True)
+    script = root / "trellis2_completion.py"
+    script.write_text("# fixture completion script\n")
+    values = dict(
+        complete_objects=True,
+        trellis2_repo=repo,
+        completion_script=script,
+    )
+    values.update(overrides)
+    return make_instance_recon_cfg(root, **values)
+
+
+class CompletionConfigTests(unittest.TestCase):
+    def test_completion_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertIs(cfg.complete_objects, False)
+            self.assertIsNone(cfg.trellis2_repo)
+            self.assertEqual(cfg.trellis2_model, "microsoft/TRELLIS.2-4B")
+            self.assertEqual(cfg.completion_pipeline_tier, "512")
+            self.assertEqual(cfg.completion_min_measured_vertices, 1000)
+            self.assertEqual(cfg.completion_max_objects, 0)
+            self.assertEqual(
+                cfg.completion_script.name, "trellis2_completion.py"
+            )
+
+    def test_completion_requires_instance_recon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError) as caught:
+                make_cfg(Path(tmp), complete_objects=True)
+            self.assertIn("requires", str(caught.exception))
+
+    def test_completion_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                make_completion_cfg(root, completion_pipeline_tier="256")
+            with self.assertRaises(ValueError):
+                make_completion_cfg(
+                    root, completion_min_measured_vertices=0)
+            with self.assertRaises(ValueError):
+                make_completion_cfg(root, completion_max_objects=-1)
+
+
+class CompletionCommandTests(unittest.TestCase):
+    def test_completion_command_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_completion_cfg(
+                root, completion_python_bin="/envs/trellis2/bin/python")
+            command = build_completion_command(cfg)
+            self.assertEqual(command[0], "/envs/trellis2/bin/python")
+            self.assertEqual(command[1], str(cfg.completion_script))
+            self.assertEqual(
+                arg_value(command, "--segmentation-dir"),
+                str(segmentation_out_dir(cfg)),
+            )
+            self.assertEqual(
+                arg_value(command, "--output-dir"),
+                str(completed_out_dir(cfg)),
+            )
+            self.assertEqual(
+                arg_value(command, "--trellis2-repo"),
+                str(cfg.trellis2_repo),
+            )
+            self.assertEqual(arg_value(command, "--pipeline-tier"), "512")
+            self.assertEqual(
+                arg_value(command, "--min-measured-vertices"), "1000")
+
+    def test_completion_command_missing_repo_setting_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_instance_recon_cfg(
+                Path(tmp), complete_objects=True)
+            with self.assertRaises(ValueError) as caught:
+                build_completion_command(cfg)
+            self.assertIn("--trellis2-repo", str(caught.exception))
+
+    def test_check_tools_missing_trellis2_checkout_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_completion_cfg(root)
+            (cfg.trellis2_repo / "trellis2").rmdir()
+            cfg.nerficg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.nerficg_dir / "train.py").write_text("")
+            method = cfg.nerficg_dir / "src" / "Methods" / "FasterGS"
+            method.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("TRELLIS.2 checkout", str(caught.exception))
+
+
+class CompletionDryRunTests(unittest.TestCase):
+    def test_dry_run_plans_stage_after_instance_recon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_completion_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["object_completion"]["enabled"], True)
+            self.assertIs(result["object_completion"]["ran"], False)
+            self.assertIn(
+                "dry_run", result["object_completion"]["reason"])
+            stages = list(result["stage_durations_seconds"])
+            self.assertLess(
+                stages.index("instance_recon"),
+                stages.index("trellis2_completion"),
+            )
+            self.assertLess(
+                stages.index("trellis2_completion"),
+                stages.index("collision"),
+            )
+
+
+class CompletionRecordTests(unittest.TestCase):
+    def test_read_completion_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_completion_cfg(root)
+            record = {
+                "method": "fixture method",
+                "generation_honesty": "fixture honesty",
+                "completed_count": 1,
+                "failed_count": 0,
+                "objects": [
+                    {"instance": 7, "status": "completed",
+                     "completed_file": "object_007_completed.ply"},
+                ],
+            }
+            path = completion_record_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record))
+
+            result = read_completion_record(cfg)
+
+            self.assertIs(result["ran"], True)
+            self.assertEqual(result["completed_count"], 1)
+            self.assertEqual(result["record"], str(path))
+
+    def test_read_completion_record_missing_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_completion_cfg(Path(tmp))
+            with self.assertRaises(RuntimeError):
+                read_completion_record(cfg)
+
+
+class CompletionQualityCheckTests(unittest.TestCase):
+    def _write_records(self, cfg, *, measured_exists=True):
+        make_good_outputs(cfg)
+        write_ply_fixture(
+            segmentation_out_dir(cfg) / "object_000.ply", 500, 400,
+            ply_format="binary_little_endian",
+        )
+        completed_dir = completed_out_dir(cfg)
+        completed_dir.mkdir(parents=True, exist_ok=True)
+        write_ply_fixture(
+            completed_dir / "object_000_completed.ply", 600, 500,
+            ply_format="binary_little_endian",
+        )
+        record = {
+            "objects": [
+                {"instance": 0, "status": "completed",
+                 "measured_file": "object_000.ply",
+                 "completed_file": "object_000_completed.ply"},
+                {"instance": 1, "status": "failed",
+                 "measured_file": "object_001.ply",
+                 "completed_file": None},
+            ]
+        }
+        path = completion_record_path(cfg)
+        path.write_text(json.dumps(record))
+        if not measured_exists:
+            (segmentation_out_dir(cfg) / "object_000.ply").unlink()
+
+    def test_check_skipped_when_not_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "completion_outputs")
+            self.assertIsNone(entry["passed"])
+            self.assertTrue(entry["skipped"])
+            self.assertTrue(quality["passed"])
+
+    def test_check_passes_with_record_and_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_completion_cfg(Path(tmp))
+            self._write_records(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "completion_outputs")
+            self.assertIs(entry["passed"], True)
+            self.assertEqual(quality["summary"]["completion_objects"], 1)
+
+    def test_check_fails_when_measured_mesh_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_completion_cfg(Path(tmp))
+            self._write_records(cfg, measured_exists=False)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "completion_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertFalse(quality["passed"])
+
+
+class CompletionHelperTests(unittest.TestCase):
+    """The completion stage script's pure helpers, no GPU needed."""
+
+    def test_axis_rotation_matrices_are_the_24_proper_rotations(self):
+        import trellis2_completion
+
+        rotations = trellis2_completion.axis_rotation_matrices()
+        self.assertEqual(len(rotations), 24)
+        for matrix in rotations:
+            flat = [abs(v) for row in matrix for v in row]
+            self.assertEqual(sorted(flat), [0] * 6 + [1] * 3)
+
+    def test_bbox_similarity_maps_centre_and_scale(self):
+        import trellis2_completion
+
+        identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        scale, _rotation, translation = \
+            trellis2_completion.bbox_similarity(
+                [-0.5, -0.5, -0.5], [0.5, 0.5, 0.5],
+                [10.0, 20.0, 30.0], [14.0, 24.0, 34.0],
+                identity,
+            )
+        self.assertAlmostEqual(scale, 4.0)
+        self.assertEqual(translation, [12.0, 22.0, 32.0])
+
+    def test_eligible_instances_group_floor_and_order(self):
+        import trellis2_completion
+
+        record = {
+            "objects": [
+                {"instance": 3, "file": "object_003.ply",
+                 "vertex_count": 500, "face_count": 600,
+                 "watertight": False, "views_seen": ["a.jpg"]},
+                {"instance": 3, "file": "object_003_part2.ply",
+                 "vertex_count": 1500, "face_count": 1600,
+                 "watertight": False, "views_seen": ["a.jpg"]},
+                {"instance": 5, "file": "object_005.ply",
+                 "vertex_count": 300, "face_count": 300,
+                 "watertight": False, "views_seen": []},
+                {"instance": 9, "file": "object_009.ply",
+                 "vertex_count": 4000, "face_count": 4000,
+                 "watertight": False, "views_seen": ["b.jpg"]},
+            ]
+        }
+        eligible, skipped = trellis2_completion.eligible_instances(
+            record, 1000)
+        self.assertEqual(
+            [entry["instance"] for entry in eligible], [9, 3])
+        self.assertEqual(
+            eligible[1]["measured_file"], "object_003_part2.ply")
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["instance"], 5)
+        self.assertIn("under the completion floor", skipped[0]["reason"])
+
+    def test_completed_file_name(self):
+        import trellis2_completion
+
+        self.assertEqual(
+            trellis2_completion.completed_file_name("object_027.ply"),
+            "object_027_completed.ply")
+        self.assertEqual(
+            trellis2_completion.completed_file_name(
+                "object_027_part2.ply"),
+            "object_027_completed.ply")
+
+    def test_depth_agreement(self):
+        import numpy
+
+        import trellis2_completion
+
+        if getattr(numpy, "array", None) is None:
+            self.skipTest("numpy is broken in this environment")
+        measured = numpy.array([[10.0, 0.0], [10.0, 12.0]])
+        completed = numpy.array([[10.5, 9.0], [0.0, 12.25]])
+        result = trellis2_completion.depth_agreement(
+            measured, completed, tolerance=0.3)
+        self.assertEqual(result["pixels"], 2)
+        self.assertAlmostEqual(result["median_abs_diff"], 0.375)
+        self.assertAlmostEqual(
+            result["within_tolerance_fraction"], 0.5)
+        self.assertIsNone(trellis2_completion.depth_agreement(
+            numpy.zeros((2, 2)), numpy.zeros((2, 2)), 0.3))
+
+
+# ---------------------------------------------------------------------------
 # Phase 4 tests (added by the union merge with the phase4-quality branch)
 # ---------------------------------------------------------------------------
 
@@ -1213,14 +1518,16 @@ class QualityCheckTests(unittest.TestCase):
                     "collision_mesh_glb",
                     "segmentation_outputs",
                     "instance_recon_outputs",
+                    "completion_outputs",
                 ],
             )
             for entry in quality["checks"]:
                 if entry["name"] in (
                     "segmentation_outputs",
                     "instance_recon_outputs",
+                    "completion_outputs",
                 ):
-                    # Neither opt-in stage ran: skipped, not passed.
+                    # No opt-in stage ran: skipped, not passed.
                     self.assertIsNone(entry["passed"], entry)
                     self.assertIs(entry["skipped"], True, entry)
                 else:

@@ -29,6 +29,14 @@ Pipeline (one input, end to end):
                                     below; mutually exclusive with
                                     --segment, because both write
                                     output/segmentation/object_*.ply)
+      -> object completion         (TRELLIS.2, only with
+                                    --complete-objects: GENERATED
+                                    complete object per instance,
+                                    aligned to the measured mesh,
+                                    written to
+                                    segmentation/completed/; the
+                                    measured meshes are never
+                                    modified)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
       -> quality checks            (Phase 4: verify the real outputs, see
@@ -81,6 +89,18 @@ connected-component extraction into output/segmentation/object_*.ply.
 Completeness is TSDF closure only, recorded per object with Open3D's
 watertight verdict; no surface is hallucinated by a learned prior.
 
+Object completion (only with --complete-objects, which requires
+--instance-recon) is the separate second step David ordered: for
+each instance, TRELLIS.2 (Microsoft, MIT, arXiv:2512.14692)
+GENERATES a complete object from a single observed view and the
+stage aligns it to the measured mesh by a similarity transform.
+Generated geometry is invented, not measured: it is written to
+segmentation/completed/ with _completed in every file name, the
+measured meshes are never modified, and the completion record
+names per object which file is measured and which is generated,
+with the alignment residual and depth-agreement verification
+against the measured mesh from the object's observed poses.
+
 Output layout (under --output-dir):
 
     geometry/high_quality_mesh.ply   faithful mesh from TSDF depth fusion
@@ -101,6 +121,20 @@ Output layout (under --output-dir):
                                      coloring and its conflicts, and
                                      per-object counts and watertight
                                      verdicts
+    segmentation/completed/          GENERATED per-object meshes from
+                                     TRELLIS.2 completion (only when
+                                     --complete-objects is given):
+                                     object_<instance>_completed.ply,
+                                     aligned into the scene frame;
+                                     never a replacement for the
+                                     measured object_*.ply files
+    segmentation/instance_recon_completion.json
+                                     Completion stage record: per
+                                     object the measured file, the
+                                     generated file, the conditioning
+                                     view, the alignment transform
+                                     and residual, and the
+                                     depth-agreement verification
     metadata.json                    inputs, parameters, stage timings,
                                      output file paths, and (Phase 4) the
                                      quality check results under the single
@@ -211,6 +245,22 @@ class Config:
     instance_recon_num_volumes: int = 4
     instance_recon_proximity_distance: float = 0.0
     instance_recon_min_object_vertices: int = 100
+    # TRELLIS.2 completion settings (only with --complete-objects,
+    # which requires --instance-recon: it consumes that stage's
+    # record and measured meshes). Completion GENERATES a complete
+    # object per instance with TRELLIS.2 from one observed view and
+    # aligns it to the measured mesh; the measured mesh is never
+    # modified. The stage runs in the TRELLIS.2 environment, not the
+    # pipeline environment, so it has its own Python binary setting.
+    complete_objects: bool = False
+    completion_script: Path | None = None
+    completion_python_bin: str | None = None
+    trellis2_repo: Path | None = None
+    trellis2_model: str = "microsoft/TRELLIS.2-4B"
+    completion_pipeline_tier: str = "512"
+    completion_seed: int = 0
+    completion_min_measured_vertices: int = 1000
+    completion_max_objects: int = 0
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -285,6 +335,35 @@ class Config:
             raise ValueError(
                 "instance_recon_min_object_vertices must be at least 1, "
                 f"got {self.instance_recon_min_object_vertices!r}"
+            )
+        if self.completion_script is None:
+            self.completion_script = Path(__file__).with_name(
+                "trellis2_completion.py"
+            )
+        else:
+            self.completion_script = Path(self.completion_script)
+        if self.trellis2_repo is not None:
+            self.trellis2_repo = Path(self.trellis2_repo)
+        if self.complete_objects and not self.instance_recon:
+            raise ValueError(
+                "object completion (--complete-objects) requires "
+                "instance reconstruction (--instance-recon): it "
+                "consumes that stage's record and measured meshes"
+            )
+        if self.completion_pipeline_tier not in ("512", "1024", "1536"):
+            raise ValueError(
+                "completion_pipeline_tier must be one of 512, 1024, "
+                f"1536, got {self.completion_pipeline_tier!r}"
+            )
+        if self.completion_min_measured_vertices < 1:
+            raise ValueError(
+                "completion_min_measured_vertices must be at least "
+                f"1, got {self.completion_min_measured_vertices!r}"
+            )
+        if self.completion_max_objects < 0:
+            raise ValueError(
+                "completion_max_objects must be zero (all eligible) "
+                f"or positive, got {self.completion_max_objects!r}"
             )
         if not 0.0 < self.image_scale_factor <= 1.0:
             raise ValueError(
@@ -802,6 +881,31 @@ def instance_recon_record_path(cfg: Config) -> Path:
     return segmentation_out_dir(cfg) / "instance_recon.json"
 
 
+def completed_out_dir(cfg: Config) -> Path:
+    """Generated (completed) object meshes: their own directory.
+
+    Generated geometry never sits beside the measured meshes
+    without distinction: it lives in segmentation/completed/ and
+    every file name carries _completed.
+    """
+    return segmentation_out_dir(cfg) / "completed"
+
+
+def completion_record_path(cfg: Config) -> Path:
+    """The TRELLIS.2 completion stage's JSON record."""
+    return segmentation_out_dir(cfg) / "instance_recon_completion.json"
+
+
+def completion_python(cfg: Config) -> str:
+    """The Python that runs the completion stage.
+
+    The TRELLIS.2 environment is separate from the pipeline
+    environment; --completion-python-bin names its interpreter and
+    falls back to the pipeline Python when unset.
+    """
+    return cfg.completion_python_bin or cfg.python_bin
+
+
 def metadata_path(cfg: Config) -> Path:
     return cfg.output_dir / "metadata.json"
 
@@ -1087,6 +1191,52 @@ def build_instance_recon_command(cfg: Config) -> list[str]:
     ]
 
 
+def _require_completion_settings(cfg: Config) -> None:
+    """Completion needs a TRELLIS.2 checkout to import and run."""
+    if cfg.trellis2_repo is None:
+        raise ValueError(
+            "object completion (--complete-objects) requires "
+            "--trellis2-repo"
+        )
+
+
+def build_completion_command(cfg: Config) -> list[str]:
+    """TRELLIS.2 completion stage: trellis2_completion.py.
+
+    Runs in the TRELLIS.2 environment (completion_python), reads
+    the InstanceRecon record and measured meshes from the
+    segmentation directory, and writes generated meshes to
+    segmentation/completed/ plus its record beside them. The
+    measured meshes are inputs only; the stage never writes to
+    their paths.
+    """
+    _require_completion_settings(cfg)
+    return [
+        completion_python(cfg),
+        str(cfg.completion_script),
+        "--segmentation-dir",
+        str(segmentation_out_dir(cfg)),
+        "--scene",
+        str(undistorted_dir(cfg)),
+        "--output-dir",
+        str(completed_out_dir(cfg)),
+        "--trellis2-repo",
+        str(cfg.trellis2_repo),
+        "--trellis2-model",
+        cfg.trellis2_model,
+        "--pipeline-tier",
+        cfg.completion_pipeline_tier,
+        "--seed",
+        str(cfg.completion_seed),
+        "--image-scale-factor",
+        str(cfg.image_scale_factor),
+        "--min-measured-vertices",
+        str(cfg.completion_min_measured_vertices),
+        "--max-objects",
+        str(cfg.completion_max_objects),
+    ]
+
+
 def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
     """(scene_name, object_name) for every row of the VCAR configuration.
 
@@ -1260,6 +1410,18 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             raise FileNotFoundError(
                 f"required tool not found: Segment Anything checkpoint "
                 f"(looked for {cfg.sam_checkpoint})"
+            )
+    if cfg.complete_objects:
+        _require_completion_settings(cfg)
+        if not cfg.completion_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: TRELLIS.2 completion stage "
+                f"script (looked for {cfg.completion_script})"
+            )
+        if not (cfg.trellis2_repo / "trellis2").is_dir():
+            raise FileNotFoundError(
+                f"required tool not found: TRELLIS.2 checkout "
+                f"(looked for {cfg.trellis2_repo})"
             )
     # The mesh_to_glb stage has no external tool; its up-front check
     # verifies the standard library pieces it is built from.
@@ -2201,6 +2363,129 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
             )
         )
 
+    # Check 8: TRELLIS.2 completion outputs, only on a completion
+    # run. The completion record must exist; every object it marks
+    # completed must have its generated file present in
+    # segmentation/completed/, parsing as a PLY and meeting the
+    # same vertex floor as measured objects; and the measured file
+    # it names must still exist (completion never overwrites the
+    # measured mesh). Failed or skipped objects in the record do
+    # not fail this check: they are recorded outcomes, reported in
+    # the metadata. Watertight verdicts are reported, not gated.
+    co_thresholds = {
+        "instance_recon_min_object_vertices": (
+            cfg.instance_recon_min_object_vertices
+        )
+    }
+    summary["completion_enabled"] = bool(cfg.complete_objects)
+    if not cfg.complete_objects:
+        summary["completion_objects"] = 0
+        checks.append(
+            _skipped_check(
+                "completion_outputs",
+                {"enabled": False, "record": None, "files": []},
+                co_thresholds,
+                "object completion was not enabled for this run, so "
+                "there are no generated meshes to check",
+            )
+        )
+    else:
+        co_measured: dict = {
+            "enabled": True,
+            "record": str(completion_record_path(cfg)),
+            "files": [],
+            "error": None,
+        }
+        co_passed = True
+        co_details: list[str] = []
+        record_objects = []
+        record_file = completion_record_path(cfg)
+        if not record_file.is_file():
+            co_passed = False
+            co_measured["error"] = "record file does not exist"
+            co_details.append(
+                f"completion record does not exist: {record_file}")
+        else:
+            try:
+                record_data = json.loads(
+                    record_file.read_text(encoding="utf-8"))
+                record_objects = record_data.get("objects") or []
+            except (OSError, json.JSONDecodeError) as error:
+                co_passed = False
+                co_measured["error"] = str(error)
+                co_details.append(
+                    f"completion record is not readable: {error}")
+        present_co = 0
+        for obj in record_objects:
+            if not isinstance(obj, dict) or obj.get("status") != "completed":
+                continue
+            filename = obj.get("completed_file")
+            target = completed_out_dir(cfg) / filename if filename else None
+            entry: dict = {
+                "file": filename,
+                "path": str(target) if target else None,
+                "vertex_count": None,
+                "error": None,
+            }
+            measured_name = obj.get("measured_file")
+            measured_target = (
+                segmentation_out_dir(cfg) / measured_name
+                if measured_name else None
+            )
+            if target is None:
+                entry["error"] = "record entry has no completed file name"
+                co_passed = False
+                co_details.append(
+                    "completion record entry has no completed file name")
+            elif not target.is_file():
+                entry["error"] = "file does not exist"
+                co_passed = False
+                co_details.append(
+                    f"completed object {filename!r}: missing {target}")
+            elif measured_target is None or not measured_target.is_file():
+                entry["error"] = "measured file does not exist"
+                co_passed = False
+                co_details.append(
+                    f"completed object {filename!r}: its measured "
+                    f"mesh {measured_name!r} is missing")
+            else:
+                try:
+                    vertex_count, _face_count = read_ply_counts(target)
+                    entry["vertex_count"] = vertex_count
+                    if vertex_count >= cfg.instance_recon_min_object_vertices:
+                        present_co += 1
+                    else:
+                        co_passed = False
+                        co_details.append(
+                            f"completed object {filename!r}: "
+                            f"{vertex_count} vertices, under the floor "
+                            f"of {cfg.instance_recon_min_object_vertices}"
+                        )
+                except ValueError as error:
+                    entry["error"] = str(error)
+                    co_passed = False
+                    co_details.append(
+                        f"completed object {filename!r}: does not "
+                        f"parse as a PLY: {error}"
+                    )
+            co_measured["files"].append(entry)
+        summary["completion_objects"] = present_co
+        checks.append(
+            _check(
+                "completion_outputs",
+                co_passed,
+                co_measured,
+                co_thresholds,
+                (
+                    f"object completion produced {present_co} "
+                    f"generated meshes in {completed_out_dir(cfg)}"
+                    if co_passed
+                    else "completion outputs incomplete: "
+                    + "; ".join(co_details)
+                ),
+            )
+        )
+
     graded = [entry for entry in checks if entry["passed"] is not None]
     passed = all(entry["passed"] for entry in graded)
     print(
@@ -2288,6 +2573,10 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
     if cfg.instance_recon:
         stages.append(
             ("instance_recon", build_instance_recon_command(cfg), None)
+        )
+    if cfg.complete_objects:
+        stages.append(
+            ("trellis2_completion", build_completion_command(cfg), None)
         )
     if cfg.segment:
         stages.append(("vcar_segmentation", build_vcar_command(cfg), cfg.vcar_dir))
@@ -2387,6 +2676,66 @@ def read_instance_recon_record(cfg: Config) -> dict:
     }
 
 
+def skipped_object_completion(cfg: Config, reason: str) -> dict:
+    """The metadata ``object_completion`` entry when it did not run."""
+    return {
+        "enabled": cfg.complete_objects,
+        "ran": False,
+        "skipped": True,
+        "reason": reason,
+        "script": str(cfg.completion_script),
+        "trellis2_repo": str(cfg.trellis2_repo) if cfg.trellis2_repo else None,
+        "trellis2_model": cfg.trellis2_model,
+        "pipeline_tier": cfg.completion_pipeline_tier,
+        "record": None,
+        "completed_count": None,
+        "objects": [],
+    }
+
+
+def read_completion_record(cfg: Config) -> dict:
+    """The metadata ``object_completion`` entry from its record.
+
+    Same contract as read_instance_recon_record: a missing or
+    malformed record after a successful stage is a loud
+    RuntimeError.
+    """
+    record_file = completion_record_path(cfg)
+    if not record_file.is_file():
+        raise RuntimeError(
+            f"expected output missing after trellis2_completion "
+            f"stage: {record_file}"
+        )
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"completion record is not readable JSON: "
+            f"{record_file}: {error}"
+        ) from error
+    objects = record.get("objects")
+    if not isinstance(objects, list):
+        raise RuntimeError(
+            f"completion record has no objects list: {record_file}"
+        )
+    return {
+        "enabled": True,
+        "ran": True,
+        "skipped": False,
+        "reason": None,
+        "script": str(cfg.completion_script),
+        "trellis2_repo": str(cfg.trellis2_repo) if cfg.trellis2_repo else None,
+        "trellis2_model": cfg.trellis2_model,
+        "pipeline_tier": cfg.completion_pipeline_tier,
+        "record": str(record_file),
+        "method": record.get("method"),
+        "generation_honesty": record.get("generation_honesty"),
+        "completed_count": record.get("completed_count"),
+        "failed_count": record.get("failed_count"),
+        "objects": objects,
+    }
+
+
 def read_ply_counts(path: Path) -> tuple[int, int]:
     """(vertex count, face count) from a PLY file header.
 
@@ -2450,6 +2799,7 @@ def _base_metadata(
     mesh_cleanup: dict | None = None,
     counts: dict | None = None,
     instance_recon: dict | None = None,
+    object_completion: dict | None = None,
 ) -> dict:
     if vram is None:
         vram = _unavailable_vram(cfg, "monitoring not run")
@@ -2459,6 +2809,9 @@ def _base_metadata(
         mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup not run")
     if instance_recon is None:
         instance_recon = skipped_instance_recon(cfg, "instance_recon not run")
+    if object_completion is None:
+        object_completion = skipped_object_completion(
+            cfg, "object completion not run")
     if counts is None:
         # No exported files to count (a dry run): the keys are still
         # written, as null, so a reader can tell "not counted" apart
@@ -2496,6 +2849,7 @@ def _base_metadata(
         "vram": vram,
         "segmentation": _segmentation_metadata(cfg, segmentation_outputs),
         "instance_recon": instance_recon,
+        "object_completion": object_completion,
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
         # Phase 4: the only top-level key this branch adds. Phase 2 adds
@@ -3539,6 +3893,8 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
                     cfg, "dry_run: cleanup not run"),
                 instance_recon=skipped_instance_recon(
                     cfg, "dry_run: instance reconstruction not run"),
+                object_completion=skipped_object_completion(
+                    cfg, "dry_run: object completion not run"),
             )
         )
 
@@ -3677,7 +4033,13 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         instance_recon_meta = skipped_instance_recon(
             cfg, "instance reconstruction not enabled for this run"
         )
-    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), instance_recon=instance_recon_meta)
+    if cfg.complete_objects:
+        completion_meta = read_completion_record(cfg)
+    else:
+        completion_meta = skipped_object_completion(
+            cfg, "object completion not enabled for this run"
+        )
+    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), instance_recon=instance_recon_meta, object_completion=completion_meta)
     _write_metadata(cfg, metadata)
     ensure_quality_passed(quality)
     return metadata
@@ -3735,6 +4097,15 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--instance-recon-num-volumes", type=int, default=4)
     parser.add_argument("--instance-recon-proximity-distance", type=float, default=0.0)
     parser.add_argument("--instance-recon-min-object-vertices", type=int, default=100)
+    parser.add_argument("--complete-objects", action="store_true")
+    parser.add_argument("--completion-script", type=Path, default=None)
+    parser.add_argument("--completion-python-bin", default=None)
+    parser.add_argument("--trellis2-repo", type=Path, default=None)
+    parser.add_argument("--trellis2-model", default="microsoft/TRELLIS.2-4B")
+    parser.add_argument("--completion-pipeline-tier", default="512")
+    parser.add_argument("--completion-seed", type=int, default=0)
+    parser.add_argument("--completion-min-measured-vertices", type=int, default=1000)
+    parser.add_argument("--completion-max-objects", type=int, default=0)
     parser.add_argument("--quality-min-registered-fraction", type=float, default=0.5)
     parser.add_argument("--quality-min-mesh-vertices", type=int, default=1000)
     parser.add_argument("--quality-min-mesh-faces", type=int, default=1000)
@@ -3785,6 +4156,15 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         instance_recon_num_volumes=args.instance_recon_num_volumes,
         instance_recon_proximity_distance=args.instance_recon_proximity_distance,
         instance_recon_min_object_vertices=args.instance_recon_min_object_vertices,
+        complete_objects=args.complete_objects,
+        completion_script=args.completion_script,
+        completion_python_bin=args.completion_python_bin,
+        trellis2_repo=args.trellis2_repo,
+        trellis2_model=args.trellis2_model,
+        completion_pipeline_tier=args.completion_pipeline_tier,
+        completion_seed=args.completion_seed,
+        completion_min_measured_vertices=args.completion_min_measured_vertices,
+        completion_max_objects=args.completion_max_objects,
         quality_min_registered_fraction=args.quality_min_registered_fraction,
         quality_min_mesh_vertices=args.quality_min_mesh_vertices,
         quality_min_mesh_faces=args.quality_min_mesh_faces,

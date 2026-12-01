@@ -434,6 +434,20 @@ There is no InstanceRecon authors' code to install: the paper
 (checked 2026-11-30), so the stage implements the paper's
 decomposition method itself, as its own module docstring records.
 
+## 10. TRELLIS.2 (only for completion runs, with `--complete-objects`)
+
+What it does here: per-object completion, step two of InstanceRecon. For each eligible instance, TRELLIS.2 generates a complete object from one observed view's image crop; the stage script (`trellis2_completion.py`, beside the orchestrator) aligns the generated mesh to the measured mesh and verifies the agreement. TRELLIS.2 is Microsoft's model: code at github.com/microsoft/TRELLIS.2, weights at huggingface.co/microsoft/TRELLIS.2-4B, both MIT (the pipeline also loads Meta's DINOv3 image encoder under its own licence). Paper: arXiv:2512.14692.
+
+TRELLIS.2 runs in its OWN environment, not the pipeline environment: its setup compiles custom CUDA packages (flash-attention, nvdiffrast, nvdiffrec, cumesh, o-voxel, flexgemm) against a CUDA toolkit (12.4 recommended) with PyTorch 2.6.0. Follow the repository's own installation section: clone the repository with `--recursive`, then run its `setup.sh` with the flags its README names, inside a fresh conda environment. Add Open3D and pycolmap to that environment afterwards (the completion script uses them for alignment, verification, and camera loading):
+
+```
+pip install open3d pycolmap
+```
+
+Point the orchestrator at the checkout with `--trellis2-repo` and at the environment's interpreter with `--completion-python-bin`. The weights download from Hugging Face on first pipeline load (or pre-download the `microsoft/TRELLIS.2-4B` snapshot and pass its path with `--trellis2-model`).
+
+Hardware, plainly: Microsoft states a graphics card with at least 24 GB of memory is necessary and has verified only A100 and H100 cards. On a 16 GB card the 512 resolution tier (`--completion-pipeline-tier 512`, the default) is the only tier expected to fit; prove it on one object (`--completion-max-objects 1`) before a full batch.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |
