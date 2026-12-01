@@ -7,14 +7,15 @@ measured error with a cleaned-raw-mesh fallback?
 
 Test object: the circular concrete tower at the centre of the DJI Mini 4 Pro orbit
 scene, cropped from the smoke run mesh (3,804,371 verts). Blender 5.2.2 LTS on the
-Mac, headless. Five iterations are recorded; iteration 6 (cage trim outside the
-slab rim) was in flight when this record was committed.
+Mac, headless. Six iterations are recorded; iteration 6 (cage trim outside the slab rim)
+completed the set and its record is included.
 
-Read in order: RESULTS.md, RESULTS2.md, RESULTS3.md, RESULTS4.md, RESULTS5.md.
+Read in order: RESULTS.md, RESULTS2.md, RESULTS3.md, RESULTS4.md, RESULTS5.md,
+RESULTS6.md (which also consolidates the final spec, superseding all drafts).
 Each contains its run's methods, measured numbers, gate verdicts, and the draft
-spec revised by that run. Headline after iteration 5: 10 of 12 gates pass
-(crease-ring placement half a cell inside the rim is a confirmed rule; the slab
-shoulder still does not break; no prop has shipped yet, fallback stands).
+spec revised by that run. Headline after iteration 6: the trim fixed the slab (overshoot mass 0.0%,
+shoulder breaks); prop 6 passes every measured gate and is held only by the
+human render gate on the core top, an open decision recorded in RESULTS6.
 
 ## What is NOT in this commit (too large for GitHub, all regenerable)
 

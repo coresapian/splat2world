@@ -1,0 +1,90 @@
+{
+  "iter6": {
+    "variant": "iter6_iter5_plus_rim_trim",
+    "voxel_size": 0.025,
+    "half_cell_offset": 0.0125,
+    "cage_voxel": {
+      "verts": 183122,
+      "faces": 185326,
+      "quad_fraction": 1.0,
+      "voxel_size": 0.025,
+      "remesh_seconds": 1.9456849098205566
+    },
+    "bias_before_mean_signed": 0.0012608504535454054,
+    "bias_before_mean_abs": 0.006266648157170812,
+    "subd_verts_before_comp": 2963012,
+    "compensation_offset_applied": -0.0012608504535454054,
+    "snap_tolerance": 0.025,
+    "snapped_vertices": 3805,
+    "snapped_per_circle": {
+      "0": 353,
+      "1": 236,
+      "2": 539,
+      "3": 164,
+      "4": 371,
+      "5": 242,
+      "6": 0,
+      "7": 884,
+      "8": 406,
+      "9": 205,
+      "10": 149,
+      "11": 122,
+      "12": 134
+    },
+    "snapped_slab_profile_rim_idx11": 122,
+    "snapped_core_profile_rim_idx12": 134,
+    "ring_offsets": {
+      "0": 0.0,
+      "1": 0.0125,
+      "2": 0.0,
+      "3": 0.0125,
+      "4": -0.0125,
+      "5": -0.0125,
+      "6": 0.0,
+      "7": 0.0,
+      "8": -0.0125,
+      "9": 0.0,
+      "10": 0.0,
+      "11": -0.0125,
+      "12": -0.0125
+    },
+    "cage_edges": 370652,
+    "creased_edges": 4343,
+    "creased_fraction": 0.011717190248535014,
+    "trim": {
+      "band_definition": "verts with r > 2.800 AND z > -0.0207 (rim mid-height line idx4)",
+      "operation": "pull-in radially onto r = 2.7875 (idx11 snap radius), angle and z preserved",
+      "verts_pulled_in": 542,
+      "faces_with_any_pulled_vert": 821,
+      "faces_deletion_would_have_removed": 309,
+      "max_r_in_band_before": 3.0535972118377686,
+      "verts_beyond_rim_in_band_after": 0,
+      "order": "after shrinkwrap + snap + crease, immediately before subdivision"
+    },
+    "editable_cage_verts": 183122,
+    "editable_cage_faces": 185326,
+    "eval_seconds": 6.745934009552002,
+    "subd_verts": 2963012,
+    "subd_faces_tri": 5930432,
+    "bias_after_mean_signed": 0.0013000974722630644,
+    "bias_after_mean_abs": 0.0064218195047502,
+    "obj_coverage_target_to_subd": {
+      "mean": 0.005389442094311598,
+      "median": 0.0039646378718316555,
+      "p95": 0.013761554239317771,
+      "max": 0.26131144165992737,
+      "n": 150000
+    },
+    "obj_overshoot_subd_to_target": {
+      "mean": 0.016177036800673426,
+      "median": 0.009050637017935514,
+      "p95": 0.055538271181285355,
+      "max": 0.31758758425712585,
+      "n": 150000
+    },
+    "variant_seconds": 36.76333808898926,
+    "total_script_seconds": 38.5767617225647,
+    "maxrss_bytes_macos": 12760399872,
+    "maxrss_gb": 12.760399872
+  }
+}
