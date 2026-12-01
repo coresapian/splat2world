@@ -1,0 +1,80 @@
+{
+  "iter5": {
+    "variant": "iter5_0.025_half_cell_inside",
+    "voxel_size": 0.025,
+    "half_cell_offset": 0.0125,
+    "cage_voxel": {
+      "verts": 183122,
+      "faces": 185326,
+      "quad_fraction": 1.0,
+      "voxel_size": 0.025,
+      "remesh_seconds": 1.9522759914398193
+    },
+    "bias_before_mean_signed": 0.0012608504535454054,
+    "bias_before_mean_abs": 0.006266648157170812,
+    "subd_verts_before_comp": 2963012,
+    "compensation_offset_applied": -0.0012608504535454054,
+    "snap_tolerance": 0.025,
+    "snapped_vertices": 3805,
+    "snapped_per_circle": {
+      "0": 353,
+      "1": 236,
+      "2": 539,
+      "3": 164,
+      "4": 371,
+      "5": 242,
+      "6": 0,
+      "7": 884,
+      "8": 406,
+      "9": 205,
+      "10": 149,
+      "11": 122,
+      "12": 134
+    },
+    "snapped_slab_profile_rim_idx11": 122,
+    "snapped_core_profile_rim_idx12": 134,
+    "ring_offsets": {
+      "0": 0.0,
+      "1": 0.0125,
+      "2": 0.0,
+      "3": 0.0125,
+      "4": -0.0125,
+      "5": -0.0125,
+      "6": 0.0,
+      "7": 0.0,
+      "8": -0.0125,
+      "9": 0.0,
+      "10": 0.0,
+      "11": -0.0125,
+      "12": -0.0125
+    },
+    "cage_edges": 370652,
+    "creased_edges": 4343,
+    "creased_fraction": 0.011717190248535014,
+    "editable_cage_verts": 183122,
+    "editable_cage_faces": 185326,
+    "eval_seconds": 6.769457101821899,
+    "subd_verts": 2963012,
+    "subd_faces_tri": 5930432,
+    "bias_after_mean_signed": 0.0012839610522138402,
+    "bias_after_mean_abs": 0.006411202292227449,
+    "obj_coverage_target_to_subd": {
+      "mean": 0.005303838297021745,
+      "median": 0.003961727488785982,
+      "p95": 0.013677223259583114,
+      "max": 0.06918160617351532,
+      "n": 150000
+    },
+    "obj_overshoot_subd_to_target": {
+      "mean": 0.016172221568715565,
+      "median": 0.009041392710059881,
+      "p95": 0.055538271181285355,
+      "max": 0.31758758425712585,
+      "n": 150000
+    },
+    "variant_seconds": 37.582600116729736,
+    "total_script_seconds": 39.358383893966675,
+    "maxrss_bytes_macos": 10256728064,
+    "maxrss_gb": 10.256728064
+  }
+}

@@ -1,0 +1,165 @@
+{
+  "circles_used": [
+    {
+      "radius": 1.0460938089958574,
+      "height_z": 0.04454025253653526,
+      "n_points": 3123,
+      "residual_median": 0.027677122793519304,
+      "residual_p90": 0.05809332868786484,
+      "residual_max": 0.08545511463285323,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 0.4974995114740294,
+      "height_z": 0.8685235381126404,
+      "n_points": 2747,
+      "residual_median": 0.03557568344978947,
+      "residual_p90": 0.05669657608809533,
+      "residual_max": 0.07014953011962355,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 1.796060935639958,
+      "height_z": -0.058434899896383286,
+      "n_points": 2585,
+      "residual_median": 0.038887140855729786,
+      "residual_p90": 0.05738361300685975,
+      "residual_max": 0.08129007350399613,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.1406318739448498,
+      "height_z": -0.3455601930618286,
+      "n_points": 1298,
+      "residual_median": 0.03979293107980157,
+      "residual_p90": 0.05449506592860629,
+      "residual_max": 0.07455227329099737,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.742352931127255,
+      "height_z": -0.02072738530114293,
+      "n_points": 1036,
+      "residual_median": 0.02388186792144023,
+      "residual_p90": 0.04541229130788005,
+      "residual_max": 0.06631657215993457,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.2914372745844624,
+      "height_z": -0.3269747942686081,
+      "n_points": 933,
+      "residual_median": 0.03340335657531062,
+      "residual_p90": 0.05161484973927607,
+      "residual_max": 0.06833631925836264,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.9724400360317085,
+      "height_z": -0.03952816314995289,
+      "n_points": 911,
+      "residual_median": 0.03288663716440296,
+      "residual_p90": 0.05835472532724904,
+      "residual_max": 0.07532025938903547,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.278283706836138,
+      "height_z": -0.023909517098218203,
+      "n_points": 862,
+      "residual_median": 0.026143669573249526,
+      "residual_p90": 0.04088490587913092,
+      "residual_max": 0.06312583430246564,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.607825331691589,
+      "height_z": -0.045312768779695034,
+      "n_points": 814,
+      "residual_median": 0.02987796285007377,
+      "residual_p90": 0.05237521994188594,
+      "residual_max": 0.06476907690497334,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 0.6618058004180586,
+      "height_z": 0.8416086733341217,
+      "n_points": 641,
+      "residual_median": 0.01234505602238733,
+      "residual_p90": 0.02419162475572556,
+      "residual_max": 0.04190879935998597,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 1.4488120107418552,
+      "height_z": -0.1335822194814682,
+      "n_points": 604,
+      "residual_median": 0.029115044057677134,
+      "residual_p90": 0.04833606345239305,
+      "residual_max": 0.061345562708589256,
+      "source": "smoothed_normals"
+    },
+    {
+      "radius": 2.8,
+      "height_z": 0.134,
+      "n_points": 6991,
+      "residual_median": null,
+      "source": "profile",
+      "identity": "slab top rim (profile)",
+      "uncertainty_radius": 0.03,
+      "uncertainty_z": 0.013,
+      "derivation_rule": "radius: outer edge of last radial bin whose total vertex count >= 50% of interior median count (r 2.40-2.60); z: median of z_p99 over r 2.40-2.75 (top-surface height; z_max plateau ~0.15)"
+    },
+    {
+      "radius": 0.95,
+      "height_z": 0.773,
+      "n_points": 20602,
+      "residual_median": null,
+      "source": "profile",
+      "identity": "core top outer rim (profile)",
+      "uncertainty_radius": 0.025,
+      "uncertainty_z": 0.02,
+      "derivation_rule": "radius: midpoint between last radial bin with z_p99 >= 0.5 (core surface dominates the bin) and first bin below 0.5; z: z_p99 of the last inside bin (the core top surface slopes, 0.90 at r 0.46 to 0.77 at r 0.94, so the rim height is the height at the rim, not a plateau)"
+    }
+  ],
+  "n_from_smoothed_normals": 11,
+  "n_from_profile": 2,
+  "completeness_gate": {
+    "expected_vs_found": [
+      {
+        "feature": "slab top rim",
+        "found": true,
+        "by": "profile (2.800, +0.134); smoothed normals missed it",
+        "note": "iter2's (2.742, -0.021) is the rim mid-height line, a different line on the same edge"
+      },
+      {
+        "feature": "slab bottom / underside rim",
+        "found": true,
+        "by": "smoothed normals (2.608, -0.045) slab underside ring; (2.742, -0.021) rim line"
+      },
+      {
+        "feature": "formwork ring",
+        "found": true,
+        "by": "smoothed normals: candidates (1.046, +0.045) and (1.796, -0.058) are in the used set",
+        "note": "present but not positively identified - both were 'unidentified concentric features' in iter2; the snap/crease set contains them either way"
+      },
+      {
+        "feature": "core top inner rim",
+        "found": true,
+        "by": "smoothed normals (0.497, +0.869)"
+      },
+      {
+        "feature": "core top outer rim",
+        "found": true,
+        "by": "profile (0.950, +0.773) - the outer wall top edge where z_p99 cliffs from 0.773 to 0.095; smoothed normals also gave (0.662, +0.842), a line on the sloping core top, not the outer edge",
+        "note": "iter1's expected (r~0.85, z~+1.05) is NOT supported: points above z 0.95 exist only at r <= 0.331 (28,323 verts, z_max 1.060) - a central boss on the core top, not the outer wall"
+      },
+      {
+        "feature": "base ring top edge",
+        "found": true,
+        "by": "smoothed normals (2.141, -0.346) and (2.291, -0.327)"
+      }
+    ],
+    "verdict": "PASS - every expected hard edge has at least one fitted line in the set before cage work (formwork ring present-but-unidentified, noted)"
+  }
+}

@@ -1,0 +1,757 @@
+{
+  "frame": "prop-local (iter1/2 constants)",
+  "n_verts": 3516258,
+  "slab_plateau_z_mode": -0.009999999999999988,
+  "slab_plateau_hist_peak_count": 309984,
+  "slab_radial_table_r2.30_3.05": [
+    {
+      "r_mid": 2.312,
+      "n": 35749,
+      "z_max": 0.153,
+      "z_p99": 0.13,
+      "z_p999": 0.146,
+      "n_topband": 16668
+    },
+    {
+      "r_mid": 2.337,
+      "n": 35124,
+      "z_max": 0.156,
+      "z_p99": 0.133,
+      "z_p999": 0.147,
+      "n_topband": 16792
+    },
+    {
+      "r_mid": 2.362,
+      "n": 34313,
+      "z_max": 0.146,
+      "z_p99": 0.135,
+      "z_p999": 0.143,
+      "n_topband": 17068
+    },
+    {
+      "r_mid": 2.387,
+      "n": 33315,
+      "z_max": 0.159,
+      "z_p99": 0.135,
+      "z_p999": 0.147,
+      "n_topband": 16649
+    },
+    {
+      "r_mid": 2.412,
+      "n": 30291,
+      "z_max": 0.159,
+      "z_p99": 0.135,
+      "z_p999": 0.154,
+      "n_topband": 14210
+    },
+    {
+      "r_mid": 2.437,
+      "n": 29736,
+      "z_max": 0.158,
+      "z_p99": 0.134,
+      "z_p999": 0.151,
+      "n_topband": 12759
+    },
+    {
+      "r_mid": 2.462,
+      "n": 31209,
+      "z_max": 0.153,
+      "z_p99": 0.135,
+      "z_p999": 0.148,
+      "n_topband": 12680
+    },
+    {
+      "r_mid": 2.487,
+      "n": 31294,
+      "z_max": 0.156,
+      "z_p99": 0.136,
+      "z_p999": 0.15,
+      "n_topband": 12342
+    },
+    {
+      "r_mid": 2.512,
+      "n": 32082,
+      "z_max": 0.162,
+      "z_p99": 0.136,
+      "z_p999": 0.152,
+      "n_topband": 11741
+    },
+    {
+      "r_mid": 2.537,
+      "n": 31009,
+      "z_max": 0.162,
+      "z_p99": 0.135,
+      "z_p999": 0.154,
+      "n_topband": 11183
+    },
+    {
+      "r_mid": 2.562,
+      "n": 31973,
+      "z_max": 0.156,
+      "z_p99": 0.136,
+      "z_p999": 0.149,
+      "n_topband": 11653
+    },
+    {
+      "r_mid": 2.587,
+      "n": 30919,
+      "z_max": 0.151,
+      "z_p99": 0.133,
+      "z_p999": 0.145,
+      "n_topband": 10994
+    },
+    {
+      "r_mid": 2.612,
+      "n": 31190,
+      "z_max": 0.154,
+      "z_p99": 0.132,
+      "z_p999": 0.145,
+      "n_topband": 10768
+    },
+    {
+      "r_mid": 2.637,
+      "n": 30520,
+      "z_max": 0.152,
+      "z_p99": 0.128,
+      "z_p999": 0.146,
+      "n_topband": 10226
+    },
+    {
+      "r_mid": 2.662,
+      "n": 29287,
+      "z_max": 0.151,
+      "z_p99": 0.129,
+      "z_p999": 0.148,
+      "n_topband": 9083
+    },
+    {
+      "r_mid": 2.687,
+      "n": 29698,
+      "z_max": 0.148,
+      "z_p99": 0.13,
+      "z_p999": 0.144,
+      "n_topband": 9862
+    },
+    {
+      "r_mid": 2.712,
+      "n": 30408,
+      "z_max": 0.15,
+      "z_p99": 0.129,
+      "z_p999": 0.141,
+      "n_topband": 10699
+    },
+    {
+      "r_mid": 2.737,
+      "n": 29855,
+      "z_max": 0.146,
+      "z_p99": 0.127,
+      "z_p999": 0.137,
+      "n_topband": 10900
+    },
+    {
+      "r_mid": 2.762,
+      "n": 28552,
+      "z_max": 0.145,
+      "z_p99": 0.127,
+      "z_p999": 0.139,
+      "n_topband": 10780
+    },
+    {
+      "r_mid": 2.787,
+      "n": 27175,
+      "z_max": 0.15,
+      "z_p99": 0.128,
+      "z_p999": 0.142,
+      "n_topband": 10384
+    },
+    {
+      "r_mid": 2.812,
+      "n": 6365,
+      "z_max": 0.147,
+      "z_p99": 0.137,
+      "z_p999": 0.144,
+      "n_topband": 2323
+    },
+    {
+      "r_mid": 2.837,
+      "n": 698,
+      "z_max": 0.145,
+      "z_p99": 0.142,
+      "z_p999": 0.145,
+      "n_topband": 2
+    },
+    {
+      "r_mid": 2.862,
+      "n": 376,
+      "z_max": 0.14,
+      "z_p99": 0.14,
+      "z_p999": 0.14,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 2.887,
+      "n": 307,
+      "z_max": 0.134,
+      "z_p99": 0.134,
+      "z_p999": 0.134,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 2.912,
+      "n": 294,
+      "z_max": 0.132,
+      "z_p99": 0.131,
+      "z_p999": 0.132,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 2.937,
+      "n": 371,
+      "z_max": 0.143,
+      "z_p99": 0.142,
+      "z_p999": 0.143,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 2.962,
+      "n": 250,
+      "z_max": 0.143,
+      "z_p99": 0.141,
+      "z_p999": 0.143,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 2.987,
+      "n": 109,
+      "z_max": 0.13,
+      "z_p99": 0.13,
+      "z_p999": 0.13,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 3.012,
+      "n": 90,
+      "z_max": 0.129,
+      "z_p99": 0.129,
+      "z_p999": 0.129,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 3.037,
+      "n": 90,
+      "z_max": 0.123,
+      "z_p99": 0.123,
+      "z_p999": 0.123,
+      "n_topband": 0
+    }
+  ],
+  "slab_topband_interior_ref_median": 12041.5,
+  "slab_rim": {
+    "radius": 2.787,
+    "z": -0.009999999999999988,
+    "rule": "last radial bin (0.025 wide) with top-band (plateau +/-0.06) count >= 25% of interior median (r 2.40-2.60)",
+    "uncertainty_radial_span_75_to_25pct": 0.0
+  },
+  "core_top_z_mode_r045_090": 0.7900000000000003,
+  "core_top_hist_nonzero": [
+    {
+      "z_mid": 0.51,
+      "n": 831
+    },
+    {
+      "z_mid": 0.53,
+      "n": 913
+    },
+    {
+      "z_mid": 0.55,
+      "n": 982
+    },
+    {
+      "z_mid": 0.57,
+      "n": 1039
+    },
+    {
+      "z_mid": 0.59,
+      "n": 941
+    },
+    {
+      "z_mid": 0.61,
+      "n": 1238
+    },
+    {
+      "z_mid": 0.63,
+      "n": 1707
+    },
+    {
+      "z_mid": 0.65,
+      "n": 1974
+    },
+    {
+      "z_mid": 0.67,
+      "n": 2530
+    },
+    {
+      "z_mid": 0.69,
+      "n": 3626
+    },
+    {
+      "z_mid": 0.71,
+      "n": 6634
+    },
+    {
+      "z_mid": 0.73,
+      "n": 14121
+    },
+    {
+      "z_mid": 0.75,
+      "n": 27366
+    },
+    {
+      "z_mid": 0.77,
+      "n": 43989
+    },
+    {
+      "z_mid": 0.79,
+      "n": 45683
+    },
+    {
+      "z_mid": 0.81,
+      "n": 37194
+    },
+    {
+      "z_mid": 0.83,
+      "n": 36298
+    },
+    {
+      "z_mid": 0.85,
+      "n": 32359
+    },
+    {
+      "z_mid": 0.87,
+      "n": 18161
+    },
+    {
+      "z_mid": 0.89,
+      "n": 5797
+    },
+    {
+      "z_mid": 0.91,
+      "n": 1122
+    },
+    {
+      "z_mid": 0.93,
+      "n": 36
+    }
+  ],
+  "core_radial_table_r0.45_1.30": [
+    {
+      "r_mid": 0.462,
+      "n": 16332,
+      "z_max": 0.925,
+      "z_p99": 0.903,
+      "z_p999": 0.92,
+      "n_topband": 6634
+    },
+    {
+      "r_mid": 0.488,
+      "n": 24681,
+      "z_max": 0.922,
+      "z_p99": 0.903,
+      "z_p999": 0.914,
+      "n_topband": 9437
+    },
+    {
+      "r_mid": 0.513,
+      "n": 30924,
+      "z_max": 0.916,
+      "z_p99": 0.895,
+      "z_p999": 0.909,
+      "n_topband": 12763
+    },
+    {
+      "r_mid": 0.538,
+      "n": 26260,
+      "z_max": 0.921,
+      "z_p99": 0.899,
+      "z_p999": 0.916,
+      "n_topband": 9236
+    },
+    {
+      "r_mid": 0.563,
+      "n": 24392,
+      "z_max": 0.917,
+      "z_p99": 0.889,
+      "z_p999": 0.905,
+      "n_topband": 8351
+    },
+    {
+      "r_mid": 0.588,
+      "n": 24235,
+      "z_max": 0.913,
+      "z_p99": 0.89,
+      "z_p999": 0.906,
+      "n_topband": 10476
+    },
+    {
+      "r_mid": 0.613,
+      "n": 26573,
+      "z_max": 0.915,
+      "z_p99": 0.878,
+      "z_p999": 0.898,
+      "n_topband": 11803
+    },
+    {
+      "r_mid": 0.638,
+      "n": 30900,
+      "z_max": 0.912,
+      "z_p99": 0.868,
+      "z_p999": 0.886,
+      "n_topband": 12122
+    },
+    {
+      "r_mid": 0.663,
+      "n": 39960,
+      "z_max": 0.91,
+      "z_p99": 0.867,
+      "z_p999": 0.892,
+      "n_topband": 17410
+    },
+    {
+      "r_mid": 0.688,
+      "n": 40968,
+      "z_max": 0.91,
+      "z_p99": 0.865,
+      "z_p999": 0.897,
+      "n_topband": 20517
+    },
+    {
+      "r_mid": 0.713,
+      "n": 42313,
+      "z_max": 0.906,
+      "z_p99": 0.859,
+      "z_p999": 0.893,
+      "n_topband": 25081
+    },
+    {
+      "r_mid": 0.738,
+      "n": 32541,
+      "z_max": 0.875,
+      "z_p99": 0.846,
+      "z_p999": 0.865,
+      "n_topband": 18234
+    },
+    {
+      "r_mid": 0.763,
+      "n": 23249,
+      "z_max": 0.821,
+      "z_p99": 0.818,
+      "z_p999": 0.82,
+      "n_topband": 8812
+    },
+    {
+      "r_mid": 0.788,
+      "n": 24128,
+      "z_max": 0.821,
+      "z_p99": 0.813,
+      "z_p999": 0.815,
+      "n_topband": 9569
+    },
+    {
+      "r_mid": 0.813,
+      "n": 25239,
+      "z_max": 0.823,
+      "z_p99": 0.806,
+      "z_p999": 0.815,
+      "n_topband": 9411
+    },
+    {
+      "r_mid": 0.838,
+      "n": 27950,
+      "z_max": 0.805,
+      "z_p99": 0.799,
+      "z_p999": 0.801,
+      "n_topband": 8133
+    },
+    {
+      "r_mid": 0.863,
+      "n": 33166,
+      "z_max": 0.81,
+      "z_p99": 0.795,
+      "z_p999": 0.798,
+      "n_topband": 8882
+    },
+    {
+      "r_mid": 0.888,
+      "n": 36716,
+      "z_max": 0.793,
+      "z_p99": 0.79,
+      "z_p999": 0.792,
+      "n_topband": 8995
+    },
+    {
+      "r_mid": 0.913,
+      "n": 43520,
+      "z_max": 0.786,
+      "z_p99": 0.781,
+      "z_p999": 0.784,
+      "n_topband": 10338
+    },
+    {
+      "r_mid": 0.938,
+      "n": 42526,
+      "z_max": 0.778,
+      "z_p99": 0.773,
+      "z_p999": 0.776,
+      "n_topband": 6562
+    },
+    {
+      "r_mid": 0.963,
+      "n": 32304,
+      "z_max": 0.753,
+      "z_p99": 0.095,
+      "z_p999": 0.751,
+      "n_topband": 48
+    },
+    {
+      "r_mid": 0.988,
+      "n": 31443,
+      "z_max": 0.114,
+      "z_p99": 0.097,
+      "z_p999": 0.111,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.013,
+      "n": 31982,
+      "z_max": 0.113,
+      "z_p99": 0.097,
+      "z_p999": 0.109,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.038,
+      "n": 35095,
+      "z_max": 0.156,
+      "z_p99": 0.099,
+      "z_p999": 0.142,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.063,
+      "n": 36217,
+      "z_max": 0.182,
+      "z_p99": 0.141,
+      "z_p999": 0.173,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.088,
+      "n": 38104,
+      "z_max": 0.192,
+      "z_p99": 0.164,
+      "z_p999": 0.188,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.113,
+      "n": 41515,
+      "z_max": 0.208,
+      "z_p99": 0.189,
+      "z_p999": 0.205,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.138,
+      "n": 43574,
+      "z_max": 0.209,
+      "z_p99": 0.195,
+      "z_p999": 0.207,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.163,
+      "n": 44647,
+      "z_max": 0.194,
+      "z_p99": 0.168,
+      "z_p999": 0.189,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.188,
+      "n": 43473,
+      "z_max": 0.174,
+      "z_p99": 0.144,
+      "z_p999": 0.171,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.213,
+      "n": 40716,
+      "z_max": 0.172,
+      "z_p99": 0.107,
+      "z_p999": 0.169,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.238,
+      "n": 43446,
+      "z_max": 0.113,
+      "z_p99": 0.104,
+      "z_p999": 0.108,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.263,
+      "n": 42450,
+      "z_max": 0.116,
+      "z_p99": 0.108,
+      "z_p999": 0.114,
+      "n_topband": 0
+    },
+    {
+      "r_mid": 1.288,
+      "n": 43265,
+      "z_max": 0.122,
+      "z_p99": 0.111,
+      "z_p999": 0.118,
+      "n_topband": 0
+    }
+  ],
+  "core_topband_interior_ref_median": 14766.0,
+  "core_rim": {
+    "radius": 0.938,
+    "z": 0.7900000000000003,
+    "rule": "last radial bin with top-band (core plateau +/-0.06) count >= 25% of interior median (r 0.55-0.75)",
+    "uncertainty_radial_span_75_to_25pct": 0.19999999999999996
+  },
+  "other_rim_candidates_cell>=3000": [
+    {
+      "radius": 1.545,
+      "z": -0.025,
+      "cell_count": 15549,
+      "block3x3_count": 77093,
+      "dist_to_nearest_known_line": 0.145
+    },
+    {
+      "radius": 2.115,
+      "z": -0.025,
+      "cell_count": 13119,
+      "block3x3_count": 68734,
+      "dist_to_nearest_known_line": 0.163
+    },
+    {
+      "radius": 1.275,
+      "z": -0.055,
+      "cell_count": 8559,
+      "block3x3_count": 52470,
+      "dist_to_nearest_known_line": 0.145
+    },
+    {
+      "radius": 1.485,
+      "z": 0.095,
+      "cell_count": 7642,
+      "block3x3_count": 38017,
+      "dist_to_nearest_known_line": 0.172
+    },
+    {
+      "radius": 1.545,
+      "z": 0.095,
+      "cell_count": 7825,
+      "block3x3_count": 36887,
+      "dist_to_nearest_known_line": 0.232
+    },
+    {
+      "radius": 1.875,
+      "z": 0.035,
+      "cell_count": 4004,
+      "block3x3_count": 30214,
+      "dist_to_nearest_known_line": 0.122
+    },
+    {
+      "radius": 1.725,
+      "z": 0.095,
+      "cell_count": 4693,
+      "block3x3_count": 25766,
+      "dist_to_nearest_known_line": 0.169
+    },
+    {
+      "radius": 2.685,
+      "z": -0.145,
+      "cell_count": 4240,
+      "block3x3_count": 25441,
+      "dist_to_nearest_known_line": 0.126
+    },
+    {
+      "radius": 1.905,
+      "z": 0.095,
+      "cell_count": 3426,
+      "block3x3_count": 21246,
+      "dist_to_nearest_known_line": 0.188
+    },
+    {
+      "radius": 0.675,
+      "z": -0.025,
+      "cell_count": 4399,
+      "block3x3_count": 20163,
+      "dist_to_nearest_known_line": 0.378
+    },
+    {
+      "radius": 2.115,
+      "z": -0.145,
+      "cell_count": 3272,
+      "block3x3_count": 20070,
+      "dist_to_nearest_known_line": 0.202
+    },
+    {
+      "radius": 1.965,
+      "z": 0.095,
+      "cell_count": 3462,
+      "block3x3_count": 17741,
+      "dist_to_nearest_known_line": 0.228
+    },
+    {
+      "radius": 0.525,
+      "z": 0.005,
+      "cell_count": 3084,
+      "block3x3_count": 14378,
+      "dist_to_nearest_known_line": 0.523
+    }
+  ],
+  "slab_rim_refined": {
+    "radius": 2.8,
+    "z": 0.134,
+    "rule": "radius: outer edge of last radial bin whose total vertex count >= 50% of interior median count (r 2.40-2.60); z: median of z_p99 over r 2.40-2.75 (top-surface height; z_max plateau ~0.15)",
+    "uncertainty_radius": 0.03,
+    "uncertainty_z": 0.013,
+    "interior_median_n": 31109.0
+  },
+  "core_rim_refined": {
+    "radius": 0.95,
+    "z": 0.773,
+    "rule": "radius: midpoint between last radial bin with z_p99 >= 0.5 (core surface dominates the bin) and first bin below 0.5; z: z_p99 of the last inside bin (the core top surface slopes, 0.90 at r 0.46 to 0.77 at r 0.94, so the rim height is the height at the rim, not a plateau)",
+    "uncertainty_radius": 0.025,
+    "uncertainty_z": 0.02,
+    "last_inside_bin": {
+      "r_mid": 0.938,
+      "n": 42526,
+      "z_max": 0.778,
+      "z_p99": 0.773,
+      "z_p999": 0.776,
+      "n_topband": 6562
+    },
+    "first_outside_bin": {
+      "r_mid": 0.963,
+      "n": 32304,
+      "z_max": 0.753,
+      "z_p99": 0.095,
+      "z_p999": 0.751,
+      "n_topband": 48
+    }
+  },
+  "points_above_z0.95": {
+    "n": 28323,
+    "r_min": 0.004,
+    "r_max": 0.331,
+    "z_max": 1.06
+  }
+}
