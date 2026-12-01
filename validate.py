@@ -8,7 +8,9 @@ work folder) and prints a one page verdict against VALIDATION.md.
 Exit code: 0 for PASS or WARN, 1 for FAIL, 2 when the output folder
 itself cannot be read at all.
 
-Standard library only. No fallbacks in the house sense: a missing
+Standard library only, plus shared_parsers.py beside this file
+(the GLB container and COLMAP model readers, shared with
+orchestrator.py). No fallbacks in the house sense: a missing
 required output is a FAIL naming the file, never a substituted check.
 
 What is read, and where it comes from:
@@ -44,6 +46,8 @@ import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import shared_parsers
 
 PASS = "PASS"
 WARN = "WARN"
@@ -193,45 +197,28 @@ def parse_glb_mesh_counts(path: Path) -> dict | None:
     invalid or no mesh primitive counts can be read. Counts come from
     the accessors named by the first mesh's first primitive: the
     POSITION accessor count is the vertex count, and the indices
-    accessor count divided by 3 is the face count.
+    accessor count divided by 3 is the face count. The container
+    parsing lives in shared_parsers.py, shared with
+    orchestrator.py; only the header and JSON chunk are read.
     """
     try:
-        file_size = path.stat().st_size
-        with open(path, "rb") as handle:
-            header = handle.read(20)
-            if len(header) < 20 or header[:4] != b"glTF":
-                return None
-            version, declared_length = struct.unpack("<II", header[4:12])
-            if version != 2 or declared_length != file_size:
-                return None
-            json_length, json_type = struct.unpack("<I4s", header[12:20])
-            if json_type != b"JSON":
-                return None
-            document_raw = handle.read(json_length)
-            bin_offset = 20 + json_length
-            if bin_offset + 8 > file_size:
-                return None
-            handle.seek(bin_offset)
-            bin_header = handle.read(8)
-    except OSError:
+        file_size, declared_length, document, bin_header = \
+            shared_parsers.glb_header_json(path)
+    except (OSError, ValueError):
         return None
-    try:
-        document = json.loads(document_raw)
-    except (ValueError, UnicodeDecodeError):
+    if len(bin_header) < 8:
         return None
     _bin_length, bin_type = struct.unpack("<I4s", bin_header)
     if bin_type != b"BIN\x00":
         return None
     try:
-        primitive = document["meshes"][0]["primitives"][0]
-        accessors = document["accessors"]
-        vertices = int(accessors[primitive["attributes"]["POSITION"]]["count"])
-        index_count = int(accessors[primitive["indices"]]["count"])
-    except (KeyError, IndexError, TypeError, ValueError):
+        vertices, faces = shared_parsers.glb_first_primitive_counts(
+            document, path)
+    except ValueError:
         return None
     return {
         "vertices": vertices,
-        "faces": index_count // 3,
+        "faces": faces,
         "declared_length": declared_length,
         "file_size": file_size,
     }
@@ -241,22 +228,13 @@ def count_colmap_registered_images(images_txt: Path) -> int | None:
     """Count images in a COLMAP text model images.txt, or None.
 
     Format: comment lines start with '#'; each image takes two lines
-    (the image line, then its points line, which may be empty).
+    (the image line, then its points line, which may be empty). The
+    counting itself lives in shared_parsers.py.
     """
     try:
-        lines = images_txt.read_text(encoding="utf-8", errors="replace").splitlines()
+        return shared_parsers.images_txt_entry_count(images_txt)
     except OSError:
         return None
-    count = 0
-    index = 0
-    while index < len(lines):
-        line = lines[index].strip()
-        index += 1
-        if not line or line.startswith("#"):
-            continue
-        count += 1
-        index += 1  # skip the points line for this image
-    return count
 
 
 def count_colmap_registered_images_bin(images_bin: Path) -> int | None:
@@ -267,15 +245,12 @@ def count_colmap_registered_images_bin(images_bin: Path) -> int | None:
     64-bit integer, the same fact the orchestrator reads from its own
     work folder. (VALIDATION.md used to claim a standard-library
     script cannot read the binary model; it can, and this does.)
+    The read itself lives in shared_parsers.py.
     """
     try:
-        with open(images_bin, "rb") as handle:
-            head = handle.read(8)
-    except OSError:
+        return shared_parsers.images_bin_count(images_bin)
+    except (OSError, ValueError):
         return None
-    if len(head) != 8:
-        return None
-    return struct.unpack("<Q", head)[0]
 
 
 def find_number(data: object, names: tuple[str, ...]) -> float | None:

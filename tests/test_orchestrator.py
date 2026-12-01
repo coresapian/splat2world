@@ -1980,5 +1980,155 @@ class ReviewRemediationP2Tests(unittest.TestCase):
                 (path.parent / (path.name + ".tmp")).exists())
 
 
+
+
+class ReviewRemediationP3Tests(unittest.TestCase):
+    """Tests added for the 2026-11-30 review, section 7 gaps."""
+
+    def test_run_pipeline_phase4_failure_still_writes_metadata(self):
+        # The exact regression from review 2.1, end to end: the
+        # exported splat is corrupt, Phase 4 fails, and metadata.json
+        # must still be written (with the failure recorded) before
+        # the run raises. Stage subprocesses are faked; everything
+        # from export onward is the real code.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            # Stage outputs the export step will copy: a corrupt
+            # splat and a good mesh.
+            splat = orchestrator.splat_path(cfg)
+            splat.parent.mkdir(parents=True, exist_ok=True)
+            splat.write_bytes(b"this is not a ply file")
+            mesh = orchestrator.tsdf_mesh_path(cfg)
+            mesh.parent.mkdir(parents=True, exist_ok=True)
+            write_binary_cube_ply(mesh)
+
+            def fake_run(stage, command, cwd=None, **kwargs):
+                produced = orchestrator.collision_glb_path(cfg)
+                produced.parent.mkdir(parents=True, exist_ok=True)
+                produced.write_bytes(b"glTF fake collision")
+                return 0.0
+
+            with unittest.mock.patch.object(
+                    orchestrator, "check_tools", return_value=None), \
+                 unittest.mock.patch.object(
+                    orchestrator, "_planned_stages",
+                    return_value=[("collision", ["fake"], None)]), \
+                 unittest.mock.patch.object(
+                    orchestrator, "_run", side_effect=fake_run):
+                with self.assertRaises(Exception):
+                    orchestrator.run_pipeline(cfg, dry_run=False)
+            metadata_file = orchestrator.metadata_path(cfg)
+            self.assertTrue(metadata_file.is_file())
+            metadata = json.loads(metadata_file.read_text())
+            self.assertFalse(metadata["quality_checks"]["passed"])
+            self.assertIsNone(metadata["gaussian_count"])
+            self.assertEqual(metadata["mesh_vertex_count"], 8)
+
+    def test_parse_args_defaults_and_overrides(self):
+        cfg, dry_run = orchestrator._parse_args([
+            "--input", "in.mp4", "--output-dir", "out",
+            "--nerficg-dir", "nerficg",
+        ])
+        self.assertFalse(dry_run)
+        self.assertEqual(cfg.iterations, 30000)
+        cfg, dry_run = orchestrator._parse_args([
+            "--input", "in.mp4", "--output-dir", "out",
+            "--nerficg-dir", "nerficg", "--dry-run",
+            "--iterations", "7000",
+        ])
+        self.assertTrue(dry_run)
+        self.assertEqual(cfg.iterations, 7000)
+
+    def test_parse_args_missing_required_exits(self):
+        with self.assertRaises(SystemExit):
+            orchestrator._parse_args(["--input", "in.mp4"])
+
+    def test_convert_large_vertex_count_uses_uint32_indices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "big.ply"
+            target = root / "big.glb"
+            vertex_total = 70000  # past the uint16 range
+            header = (
+                "ply\nformat binary_little_endian 1.0\n"
+                f"element vertex {vertex_total}\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+            ).encode("ascii")
+            body = bytearray()
+            body.extend(struct.pack("<fff", 0.0, 0.0, 0.0) * vertex_total)
+            body.extend(struct.pack("<B", 3))
+            body.extend(struct.pack("<iii", 0, vertex_total - 1, 1))
+            source.write_bytes(header + bytes(body))
+            counts = convert_ply_to_glb(source, target)
+            self.assertEqual(counts, (vertex_total, 1, 1))
+            _header, gltf, bin_chunk, _jt, _bt = parse_glb(target)
+            primitive = gltf["meshes"][0]["primitives"][0]
+            index_accessor = gltf["accessors"][primitive["indices"]]
+            self.assertEqual(index_accessor["componentType"], 5125)
+            view = gltf["bufferViews"][index_accessor["bufferView"]]
+            indices = struct.unpack_from("<III", bin_chunk, view["byteOffset"])
+            self.assertEqual(indices, (0, vertex_total - 1, 1))
+
+    def test_convert_vertex_colours_become_color_accessor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "coloured.ply"
+            target = root / "coloured.glb"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n"
+                "3 0 1 2\n",
+                encoding="utf-8")
+            convert_ply_to_glb(source, target)
+            _header, gltf, _bin, _jt, _bt = parse_glb(target)
+            primitive = gltf["meshes"][0]["primitives"][0]
+            self.assertIn("COLOR_0", primitive["attributes"])
+            accessor = gltf["accessors"][primitive["attributes"]["COLOR_0"]]
+            self.assertEqual(accessor["count"], 3)
+
+    def test_convert_degenerate_face_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "degenerate.ply"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "0 0 0\n1 0 0\n0 1 0\n"
+                "2 0 1\n",
+                encoding="utf-8")
+            with self.assertRaises(ValueError):
+                convert_ply_to_glb(source, root / "out.glb")
+
+    def test_convert_out_of_range_index_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "range.ply"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "0 0 0\n1 0 0\n0 1 0\n"
+                "3 0 1 99\n",
+                encoding="utf-8")
+            with self.assertRaises(ValueError):
+                convert_ply_to_glb(source, root / "out.glb")
+
+
 if __name__ == "__main__":
     unittest.main()

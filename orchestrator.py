@@ -18,11 +18,13 @@ Pipeline (one input, end to end):
                                     volume by tsdf_mesh.py)
       -> export                    (trained splat and TSDF mesh copied
                                     into the output layout)
-          -> mesh to GLB               (the exported TSDF mesh, converted from
-                                         PLY to GLB in-process, standard library
-                                         only)
       -> segmentation              (VCAR, only with --segment: its own
                                     batch runner, see below)
+      -> mesh cleanup              (Phase 7: outlier and small-component
+                                    removal on the exported mesh, in place)
+          -> mesh to GLB               (the cleaned exported mesh, converted
+                                         from PLY to GLB in-process, standard
+                                         library only)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
       -> quality checks            (Phase 4: verify the real outputs, see
@@ -111,6 +113,8 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+import shared_parsers
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -1671,54 +1675,14 @@ def parse_glb_mesh_counts(path: Path) -> dict:
     Phase 6 converter writes). Raises ValueError naming the defect when
     the container, the JSON chunk, or the mesh structure is not what a
     converted mesh must be. Only the header and JSON chunk are read;
-    the binary chunk is never decoded.
+    the binary chunk is never decoded. The container parsing itself
+    lives in shared_parsers.py, shared with validate.py.
     """
-    file_size = path.stat().st_size
-    with open(path, "rb") as handle:
-        header = handle.read(20)
-        if len(header) < 20:
-            raise ValueError(f"GLB file is truncated (under 20 bytes): {path}")
-        chunk_length, chunk_type = struct.unpack_from("<I4s", header, 12)
-        if chunk_type != b"JSON":
-            raise ValueError(f"GLB first chunk is not JSON: {path}")
-        if 20 + chunk_length > file_size:
-            raise ValueError(f"GLB JSON chunk overruns the file: {path}")
-        json_bytes = handle.read(chunk_length)
-    data = header
-    magic, version, declared = struct.unpack_from("<4sII", data, 0)
-    if magic != b"glTF":
-        raise ValueError(f"GLB file has bad magic bytes (not glTF): {path}")
-    if version != 2:
-        raise ValueError(f"GLB file is not version 2 (found {version}): {path}")
-    if declared != file_size:
-        raise ValueError(
-            f"GLB declared length {declared} does not match file size "
-            f"{file_size}: {path}"
-        )
-    try:
-        gltf = json.loads(json_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"GLB JSON chunk does not parse: {path}: {error}") from None
-    try:
-        primitive = gltf["meshes"][0]["primitives"][0]
-        accessors = gltf["accessors"]
-        vertex_count = accessors[primitive["attributes"]["POSITION"]]["count"]
-        index_count = accessors[primitive["indices"]]["count"]
-    except (KeyError, IndexError, TypeError) as error:
-        raise ValueError(
-            f"GLB has no readable first mesh primitive with POSITION and "
-            f"index accessors: {path}: {error}"
-        ) from None
-    if primitive.get("mode", 4) != 4:
-        raise ValueError(
-            f"GLB first primitive is not triangles (mode "
-            f"{primitive.get('mode')}): {path}"
-        )
-    if index_count % 3 != 0:
-        raise ValueError(
-            f"GLB index count {index_count} is not divisible by 3: {path}"
-        )
-    return {"vertex_count": vertex_count, "triangle_count": index_count // 3}
+    _file_size, _declared, document, _bin_header = \
+        shared_parsers.glb_header_json(path)
+    vertex_count, triangle_count = \
+        shared_parsers.glb_first_primitive_counts(document, path)
+    return {"vertex_count": vertex_count, "triangle_count": triangle_count}
 
 
 def count_colmap_registered_images(model_dir_path: Path) -> int:
@@ -1735,21 +1699,10 @@ def count_colmap_registered_images(model_dir_path: Path) -> int:
     """
     binary = model_dir_path / "images.bin"
     if binary.is_file():
-        with open(binary, "rb") as handle:
-            head = handle.read(8)
-        if len(head) != 8:
-            raise ValueError(f"COLMAP images.bin is truncated (under 8 bytes): {binary}")
-        return struct.unpack("<Q", head)[0]
+        return shared_parsers.images_bin_count(binary)
     text = model_dir_path / "images.txt"
     if text.is_file():
-        for line in text.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("# Number of images:"):
-                rest = stripped[len("# Number of images:"):].strip()
-                return int(rest.split(",", 1)[0].strip().split()[0])
-        raise ValueError(
-            f"COLMAP images.txt has no '# Number of images:' header line: {text}"
-        )
+        return shared_parsers.images_txt_header_count(text)
     raise FileNotFoundError(
         f"COLMAP sparse model has neither images.bin nor images.txt: {model_dir_path}"
     )

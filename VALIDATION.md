@@ -57,7 +57,7 @@ work folder (beside the output folder, named <output>-work by default):
 ```
 
 Phase 1 `metadata.json` fields, verified in the code: `input`,
-`dry_run`, `iterations`, `resolution`, `seed_pos`, `voxel_size`,
+`dry_run`, `iterations`, `image_scale_factor`, `seed_pos`, `voxel_size`,
 `collision_mesh`, `matcher`, `stage_durations_seconds`, `outputs`,
 `output_dir`.
 
@@ -274,11 +274,13 @@ overlap for a small scene.
 ### 3. COLMAP registration rate
 
 Measured: registered images divided by extracted frames, times 100.
-Registered images are counted from the COLMAP text model at
-`scene/sparse/0/images.txt` in the work folder when present, or taken
-from `registered_images` / `registration_rate` in metadata. If only
-the binary model (`images.bin`) is present, the rate cannot be read
-by a standard library script and this check warns.
+Registered images are counted from the COLMAP model at
+`scene/sparse/0/images.bin` in the work folder when present (the
+binary model is COLMAP's default; its first eight bytes are the
+registered image count as a little-endian unsigned 64-bit integer,
+which a standard library script reads directly), or from
+`scene/sparse/0/images.txt` for a text model, or taken
+from `registered_images` / `registration_rate` in metadata.
 
 | Result | Condition |
 | --- | --- |
