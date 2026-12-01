@@ -23,6 +23,12 @@ Pipeline (one input, end to end):
                                          only)
       -> segmentation              (VCAR, only with --segment: its own
                                     batch runner, see below)
+      -> instance reconstruction   (InstanceRecon, only with
+                                    --instance-recon: per-object
+                                    complete separate meshes, see
+                                    below; mutually exclusive with
+                                    --segment, because both write
+                                    output/segmentation/object_*.ply)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
       -> quality checks            (Phase 4: verify the real outputs, see
@@ -55,6 +61,26 @@ other segmenter is substituted when VCAR or its inputs are missing.
 VCAR also needs its SAM3 service (sam3_segment_api.py) already running;
 the runner talks to it at --vcar-api-url and fails if it is not there.
 
+InstanceRecon reality check (checked against the paper, "InstanceRecon:
+Instance-Decomposed Scene Reconstruction from Sparse Views", Schmid,
+von Luetzow, Hladky, Dai, Niessner, 2026-11-27): the authors have
+released no code and no model weights, so there is no authors' program
+to drive the way VCAR is driven above. The paper's learned completion
+step (a TRELLIS.2 generative prior generating all volumes jointly) is
+therefore not part of this stage. The stage script beside this file,
+instance_recon.py, implements the paper's decomposition method with
+existing libraries: predicted instance masks from Segment Anything
+automatic mask generation on the posed undistorted images, depths
+rendered from the trained splat with gsplat, mask lifting to 3D with
+cross-view association, a proximity graph over the lifted instances,
+proximity-weighted graph coloring with soft constraints into N
+volumes (default 4, the paper's number; the largest instance, the
+terrain or room structure, is pinned to volume 0), per-volume TSDF
+fusion of only that volume's instances' depth pixels, and
+connected-component extraction into output/segmentation/object_*.ply.
+Completeness is TSDF closure only, recorded per object with Open3D's
+watertight verdict; no surface is hallucinated by a learned prior.
+
 Output layout (under --output-dir):
 
     geometry/high_quality_mesh.ply   faithful mesh from TSDF depth fusion
@@ -64,7 +90,17 @@ Output layout (under --output-dir):
     segmentation/object_*.ply        per-object Gaussian subsets from VCAR
                                      (only when --segment is given; the
                                      folder is created empty otherwise)
+                                     OR per-object complete meshes from
+                                     the InstanceRecon stage (only when
+                                     --instance-recon is given; the two
+                                     stages never run together)
     segmentation/lerf_ovs_summary.csv  VCAR runner summary (with --segment)
+    segmentation/instance_recon.json InstanceRecon stage record (with
+                                     --instance-recon): settings, the
+                                     proximity graph, the volume
+                                     coloring and its conflicts, and
+                                     per-object counts and watertight
+                                     verdicts
     metadata.json                    inputs, parameters, stage timings,
                                      output file paths, and (Phase 4) the
                                      quality check results under the single
@@ -161,6 +197,20 @@ class Config:
     vcar_config: Path | None = None
     vcar_data_root: Path | None = None
     vcar_api_url: str = "http://localhost:8000"
+    # InstanceRecon stage settings (only with --instance-recon).
+    # instance_recon_num_volumes = 4: the paper's volume count; touching
+    # objects are colored into different volumes so they stay separate
+    # meshes. instance_recon_proximity_distance = 0.0 means the stage
+    # script derives it from the TSDF voxel length (10x). The Segment
+    # Anything settings name the mask predictor the paper's "predicted
+    # instance masks" role is filled by in this pipeline.
+    instance_recon: bool = False
+    instance_recon_script: Path | None = None
+    sam_checkpoint: Path | None = None
+    sam_model_type: str = "vit_h"
+    instance_recon_num_volumes: int = 4
+    instance_recon_proximity_distance: float = 0.0
+    instance_recon_min_object_vertices: int = 100
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -206,6 +256,36 @@ class Config:
             self.tsdf_script = Path(__file__).with_name("tsdf_mesh.py")
         else:
             self.tsdf_script = Path(self.tsdf_script)
+        if self.instance_recon_script is None:
+            self.instance_recon_script = Path(__file__).with_name(
+                "instance_recon.py"
+            )
+        else:
+            self.instance_recon_script = Path(self.instance_recon_script)
+        if self.sam_checkpoint is not None:
+            self.sam_checkpoint = Path(self.sam_checkpoint)
+        if self.segment and self.instance_recon:
+            raise ValueError(
+                "segmentation (--segment) and instance reconstruction "
+                "(--instance-recon) cannot both be enabled: both write "
+                "output/segmentation/object_*.ply"
+            )
+        if self.instance_recon_num_volumes < 2:
+            raise ValueError(
+                "instance_recon_num_volumes must be at least 2, "
+                f"got {self.instance_recon_num_volumes!r}"
+            )
+        if self.instance_recon_proximity_distance < 0.0:
+            raise ValueError(
+                "instance_recon_proximity_distance must be zero (derive "
+                "from the voxel length) or positive, got "
+                f"{self.instance_recon_proximity_distance!r}"
+            )
+        if self.instance_recon_min_object_vertices < 1:
+            raise ValueError(
+                "instance_recon_min_object_vertices must be at least 1, "
+                f"got {self.instance_recon_min_object_vertices!r}"
+            )
         if not 0.0 < self.image_scale_factor <= 1.0:
             raise ValueError(
                 "image_scale_factor must be in (0, 1], "
@@ -717,6 +797,11 @@ def segmentation_summary_out_path(cfg: Config) -> Path:
     return segmentation_out_dir(cfg) / "lerf_ovs_summary.csv"
 
 
+def instance_recon_record_path(cfg: Config) -> Path:
+    """The InstanceRecon stage's JSON record, in the segmentation dir."""
+    return segmentation_out_dir(cfg) / "instance_recon.json"
+
+
 def metadata_path(cfg: Config) -> Path:
     return cfg.output_dir / "metadata.json"
 
@@ -948,6 +1033,60 @@ def build_vcar_command(cfg: Config) -> list[str]:
     ]
 
 
+def _require_instance_recon_settings(cfg: Config) -> None:
+    """InstanceRecon needs its script and a Segment Anything checkpoint."""
+    missing = []
+    if cfg.sam_checkpoint is None:
+        missing.append("--sam-checkpoint")
+    if missing:
+        raise ValueError(
+            "instance reconstruction (--instance-recon) requires "
+            + ", ".join(missing)
+        )
+
+
+def build_instance_recon_command(cfg: Config) -> list[str]:
+    """InstanceRecon stage: instance_recon.py beside this file.
+
+    The script reads the trained splat and the undistorted COLMAP
+    scene (the posed images and cameras), predicts instance masks
+    with Segment Anything, lifts and associates them in 3D, colors
+    the instances into volumes by proximity, fuses one TSDF volume
+    per volume, and writes one complete mesh per object into the
+    segmentation output directory, plus its JSON record there. It
+    runs with the caller's Python (cfg.python_bin), which must have
+    gsplat, Open3D, pycolmap, scipy and segment_anything installed;
+    see SETUP.md.
+    """
+    _require_instance_recon_settings(cfg)
+    return [
+        cfg.python_bin,
+        str(cfg.instance_recon_script),
+        "--splat",
+        str(splat_path(cfg)),
+        "--scene",
+        str(undistorted_dir(cfg)),
+        "--output-dir",
+        str(segmentation_out_dir(cfg)),
+        "--sam-checkpoint",
+        str(cfg.sam_checkpoint),
+        "--sam-model-type",
+        cfg.sam_model_type,
+        "--image-scale-factor",
+        str(cfg.image_scale_factor),
+        "--opacity-threshold",
+        str(cfg.depth_opacity_threshold),
+        "--voxel-length",
+        str(cfg.tsdf_voxel_length),
+        "--num-volumes",
+        str(cfg.instance_recon_num_volumes),
+        "--proximity-distance",
+        str(cfg.instance_recon_proximity_distance),
+        "--min-object-vertices",
+        str(cfg.instance_recon_min_object_vertices),
+    ]
+
+
 def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
     """(scene_name, object_name) for every row of the VCAR configuration.
 
@@ -1109,6 +1248,18 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             raise FileNotFoundError(
                 f"required tool not found: VCAR data root "
                 f"(looked for {cfg.vcar_data_root})"
+            )
+    if cfg.instance_recon:
+        _require_instance_recon_settings(cfg)
+        if not cfg.instance_recon_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: InstanceRecon stage script "
+                f"(looked for {cfg.instance_recon_script})"
+            )
+        if not cfg.sam_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: Segment Anything checkpoint "
+                f"(looked for {cfg.sam_checkpoint})"
             )
     # The mesh_to_glb stage has no external tool; its up-front check
     # verifies the standard library pieces it is built from.
@@ -1444,6 +1595,9 @@ def quality_thresholds(cfg: Config) -> dict:
         "quality_min_gaussians": cfg.quality_min_gaussians,
         "quality_min_collision_mesh_bytes": cfg.quality_min_collision_mesh_bytes,
         "quality_min_segment_gaussians": cfg.quality_min_segment_gaussians,
+        "instance_recon_min_object_vertices": (
+            cfg.instance_recon_min_object_vertices
+        ),
     }
 
 
@@ -1939,6 +2093,114 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
             )
         )
 
+    # Check 7: InstanceRecon per-object meshes, only on an
+    # instance-recon run. The stage is opt-in (--instance-recon) and
+    # mutually exclusive with VCAR segmentation: without it this
+    # check records itself as skipped. With it, the stage record
+    # must exist, name at least one object, and every named object
+    # file must exist in output/segmentation/, parse as a PLY, and
+    # hold at least the configured minimum vertex count. Watertight
+    # verdicts are reported in the record but do not pass or fail
+    # this check: TSDF closure on partially observed objects is a
+    # measured property of the run, not a promise.
+    ir_thresholds = {
+        "instance_recon_min_object_vertices": (
+            cfg.instance_recon_min_object_vertices
+        )
+    }
+    summary["instance_recon_enabled"] = bool(cfg.instance_recon)
+    if not cfg.instance_recon:
+        summary["instance_recon_objects"] = 0
+        checks.append(
+            _skipped_check(
+                "instance_recon_outputs",
+                {"enabled": False, "record": None, "files": []},
+                ir_thresholds,
+                "instance reconstruction was not enabled for this run, "
+                "so there are no per-object meshes to check",
+            )
+        )
+    else:
+        ir_measured: dict = {
+            "enabled": True,
+            "record": str(instance_recon_record_path(cfg)),
+            "files": [],
+            "error": None,
+        }
+        ir_passed = True
+        ir_details: list[str] = []
+        record_objects: list = []
+        record_file = instance_recon_record_path(cfg)
+        if not record_file.is_file():
+            ir_passed = False
+            ir_measured["error"] = "record file does not exist"
+            ir_details.append(f"InstanceRecon record does not exist: {record_file}")
+        else:
+            try:
+                record_data = json.loads(record_file.read_text(encoding="utf-8"))
+                record_objects = record_data.get("objects") or []
+            except (OSError, json.JSONDecodeError) as error:
+                ir_passed = False
+                ir_measured["error"] = str(error)
+                ir_details.append(f"InstanceRecon record is not readable: {error}")
+        if record_file.is_file() and ir_measured["error"] is None and not record_objects:
+            ir_passed = False
+            ir_details.append("InstanceRecon record names no objects")
+        present_ir = 0
+        for obj in record_objects:
+            filename = obj.get("file") if isinstance(obj, dict) else None
+            target = segmentation_out_dir(cfg) / filename if filename else None
+            entry: dict = {
+                "file": filename,
+                "path": str(target) if target else None,
+                "vertex_count": None,
+                "error": None,
+            }
+            if target is None:
+                entry["error"] = "record entry has no file name"
+                ir_passed = False
+                ir_details.append("InstanceRecon record entry has no file name")
+            elif not target.is_file():
+                entry["error"] = "file does not exist"
+                ir_passed = False
+                ir_details.append(f"object {filename!r}: missing {target}")
+            else:
+                try:
+                    vertex_count, _face_count = read_ply_counts(target)
+                    entry["vertex_count"] = vertex_count
+                    if vertex_count >= cfg.instance_recon_min_object_vertices:
+                        present_ir += 1
+                    else:
+                        ir_passed = False
+                        ir_details.append(
+                            f"object {filename!r}: {vertex_count} vertices, "
+                            f"under the floor of "
+                            f"{cfg.instance_recon_min_object_vertices}"
+                        )
+                except ValueError as error:
+                    entry["error"] = str(error)
+                    ir_passed = False
+                    ir_details.append(
+                        f"object {filename!r}: does not parse as a PLY: {error}"
+                    )
+            ir_measured["files"].append(entry)
+        summary["instance_recon_objects"] = present_ir
+        checks.append(
+            _check(
+                "instance_recon_outputs",
+                ir_passed,
+                ir_measured,
+                ir_thresholds,
+                (
+                    f"instance reconstruction produced {present_ir} "
+                    f"per-object meshes in {segmentation_out_dir(cfg)}"
+                    if ir_passed
+                    else "instance reconstruction outputs incomplete: "
+                    + "; ".join(ir_details)
+                ),
+            )
+        )
+
     graded = [entry for entry in checks if entry["passed"] is not None]
     passed = all(entry["passed"] for entry in graded)
     print(
@@ -2023,6 +2285,10 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
     )
     stages.append(("fastergs_train", build_train_command(cfg), cfg.nerficg_dir))
     stages.append(("tsdf_mesh", build_tsdf_command(cfg), None))
+    if cfg.instance_recon:
+        stages.append(
+            ("instance_recon", build_instance_recon_command(cfg), None)
+        )
     if cfg.segment:
         stages.append(("vcar_segmentation", build_vcar_command(cfg), cfg.vcar_dir))
     stages.append(("collision", build_collision_command(cfg), None))
@@ -2054,6 +2320,70 @@ def _segmentation_metadata(
         "summary": (
             str(segmentation_summary_out_path(cfg)) if cfg.segment else None
         ),
+    }
+
+
+def skipped_instance_recon(cfg: Config, reason: str) -> dict:
+    """The metadata ``instance_recon`` entry when the stage did not run."""
+    return {
+        "enabled": cfg.instance_recon,
+        "ran": False,
+        "skipped": True,
+        "reason": reason,
+        "script": str(cfg.instance_recon_script),
+        "sam_checkpoint": str(cfg.sam_checkpoint) if cfg.sam_checkpoint else None,
+        "sam_model_type": cfg.sam_model_type,
+        "num_volumes": cfg.instance_recon_num_volumes,
+        "proximity_distance": cfg.instance_recon_proximity_distance,
+        "min_object_vertices": cfg.instance_recon_min_object_vertices,
+        "record": None,
+        "object_count": None,
+        "objects": [],
+    }
+
+
+def read_instance_recon_record(cfg: Config) -> dict:
+    """The metadata ``instance_recon`` entry from the stage's record.
+
+    Called once, after the stage ran, so the numbers describe exactly
+    the record the stage wrote into the segmentation directory. A
+    missing or malformed record after a successful stage is a loud
+    RuntimeError, never a silent empty entry.
+    """
+    record_file = instance_recon_record_path(cfg)
+    if not record_file.is_file():
+        raise RuntimeError(
+            f"expected output missing after instance_recon stage: {record_file}"
+        )
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"instance_recon record is not readable JSON: {record_file}: {error}"
+        ) from error
+    objects = record.get("objects")
+    if not isinstance(objects, list):
+        raise RuntimeError(
+            f"instance_recon record has no objects list: {record_file}"
+        )
+    return {
+        "enabled": True,
+        "ran": True,
+        "skipped": False,
+        "reason": None,
+        "script": str(cfg.instance_recon_script),
+        "sam_checkpoint": str(cfg.sam_checkpoint) if cfg.sam_checkpoint else None,
+        "sam_model_type": cfg.sam_model_type,
+        "num_volumes": cfg.instance_recon_num_volumes,
+        "proximity_distance": cfg.instance_recon_proximity_distance,
+        "min_object_vertices": cfg.instance_recon_min_object_vertices,
+        "record": str(record_file),
+        "method": record.get("method"),
+        "completion_method": record.get("completion_method"),
+        "global_instances": record.get("global_instances"),
+        "coloring_conflicts": record.get("coloring_conflicts"),
+        "object_count": len(objects),
+        "objects": objects,
     }
 
 
@@ -2119,6 +2449,7 @@ def _base_metadata(
     quality_checks: dict | None = None,
     mesh_cleanup: dict | None = None,
     counts: dict | None = None,
+    instance_recon: dict | None = None,
 ) -> dict:
     if vram is None:
         vram = _unavailable_vram(cfg, "monitoring not run")
@@ -2126,6 +2457,8 @@ def _base_metadata(
         quality_checks = skipped_quality_checks(cfg, "quality checks not run")
     if mesh_cleanup is None:
         mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup not run")
+    if instance_recon is None:
+        instance_recon = skipped_instance_recon(cfg, "instance_recon not run")
     if counts is None:
         # No exported files to count (a dry run): the keys are still
         # written, as null, so a reader can tell "not counted" apart
@@ -2162,6 +2495,7 @@ def _base_metadata(
         "mesh_cleanup": mesh_cleanup,
         "vram": vram,
         "segmentation": _segmentation_metadata(cfg, segmentation_outputs),
+        "instance_recon": instance_recon,
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
         # Phase 4: the only top-level key this branch adds. Phase 2 adds
@@ -3203,6 +3537,8 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
                 ),
                 mesh_cleanup=skipped_mesh_cleanup(
                     cfg, "dry_run: cleanup not run"),
+                instance_recon=skipped_instance_recon(
+                    cfg, "dry_run: instance reconstruction not run"),
             )
         )
 
@@ -3335,7 +3671,13 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     quality_start = time.perf_counter()
     quality = run_quality_checks(cfg, mesh_cleanup=mesh_cleanup)
     durations["quality_checks"] = time.perf_counter() - quality_start
-    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg))
+    if cfg.instance_recon:
+        instance_recon_meta = read_instance_recon_record(cfg)
+    else:
+        instance_recon_meta = skipped_instance_recon(
+            cfg, "instance reconstruction not enabled for this run"
+        )
+    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), instance_recon=instance_recon_meta)
     _write_metadata(cfg, metadata)
     ensure_quality_passed(quality)
     return metadata
@@ -3386,6 +3728,13 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--vcar-config", type=Path, default=None)
     parser.add_argument("--vcar-data-root", type=Path, default=None)
     parser.add_argument("--vcar-api-url", default="http://localhost:8000")
+    parser.add_argument("--instance-recon", action="store_true")
+    parser.add_argument("--instance-recon-script", type=Path, default=None)
+    parser.add_argument("--sam-checkpoint", type=Path, default=None)
+    parser.add_argument("--sam-model-type", default="vit_h")
+    parser.add_argument("--instance-recon-num-volumes", type=int, default=4)
+    parser.add_argument("--instance-recon-proximity-distance", type=float, default=0.0)
+    parser.add_argument("--instance-recon-min-object-vertices", type=int, default=100)
     parser.add_argument("--quality-min-registered-fraction", type=float, default=0.5)
     parser.add_argument("--quality-min-mesh-vertices", type=int, default=1000)
     parser.add_argument("--quality-min-mesh-faces", type=int, default=1000)
@@ -3429,6 +3778,13 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,
         vcar_api_url=args.vcar_api_url,
+        instance_recon=args.instance_recon,
+        instance_recon_script=args.instance_recon_script,
+        sam_checkpoint=args.sam_checkpoint,
+        sam_model_type=args.sam_model_type,
+        instance_recon_num_volumes=args.instance_recon_num_volumes,
+        instance_recon_proximity_distance=args.instance_recon_proximity_distance,
+        instance_recon_min_object_vertices=args.instance_recon_min_object_vertices,
         quality_min_registered_fraction=args.quality_min_registered_fraction,
         quality_min_mesh_vertices=args.quality_min_mesh_vertices,
         quality_min_mesh_faces=args.quality_min_mesh_faces,

@@ -1,0 +1,914 @@
+"""InstanceRecon stage for splat2world: per-object complete separate
+meshes from posed RGB images, following the decomposition method of
+"InstanceRecon: Instance-Decomposed Scene Reconstruction from Sparse
+Views" (Schmid, von Luetzow, Hladky, Dai, Niessner, 2026-11-27).
+
+Reality check (checked 2026-11-30): the paper's authors have released
+no code and no model weights, so there is nothing of theirs to run.
+The paper's learned completion step (a TRELLIS.2 generative prior
+lifted to scenes, generating N volumes jointly with global attention)
+is therefore NOT part of this stage, and this stage does not claim
+it. What this stage implements is the paper's decomposition method,
+with existing libraries:
+
+    posed RGB images (the undistorted COLMAP images)
+      -> predicted instance masks per image (Segment Anything
+         automatic mask generation; the paper likewise uses predicted
+         instance masks, not ground truth)
+      -> depths rendered from the trained FasterGS splat with gsplat
+         (expected depth + accumulated opacity, pixels under the
+         opacity threshold masked out; the paper uses predicted depth,
+         this pipeline already has measured geometry, so it uses it)
+      -> mask lifting: each mask's valid depth pixels are
+         back-projected to world points; masks from different views
+         whose point sets share enough voxels are merged into one
+         global instance (cross-view association)
+      -> proximity graph over global instances (an edge joins two
+         instances whose point sets come within the proximity
+         distance; the edge weight grows as they get closer)
+      -> proximity-weighted graph coloring with soft constraints
+         into N volumes (default 4, the paper's number): the largest
+         instance (the terrain / room structure) is pinned to
+         volume 0, every other instance takes the volume with the
+         least conflict weight, and unavoidable conflicts are
+         recorded, least-close pairs first
+      -> per-volume TSDF fusion (Open3D ScalableTSDFVolume): each
+         volume fuses only the depth pixels belonging to its own
+         instances, the paper's per-volume TSDF construction
+      -> per-object meshes: each volume's fused mesh is split into
+         connected components; every component at or over the minimum
+         vertex count is assigned to the instance whose lifted points
+         it matches best and written as one file,
+         object_<instance>.ply, in the output directory
+
+Completeness, honestly: a per-object mesh here is complete in the
+sense that TSDF fusion closes it (the volume's zero level set is a
+closed surface where the observations constrain it, and the record
+reports Open3D's watertight and edge-manifold verdicts per object).
+Surfaces no camera ever saw are closed by the TSDF truncation
+surface, NOT hallucinated by a learned prior the way the paper's
+model completes them. The record file says this in its
+"completion_method" field, and the per-object "watertight" flags say
+which objects actually came out closed.
+
+This script is NOT standard-library only: it needs gsplat, Open3D,
+pycolmap, torch, numpy, scipy and segment_anything (Segment
+Anything) in the Python that runs it, plus a Segment Anything
+checkpoint file. It is a pipeline stage invoked by orchestrator.py,
+not a fallback: any missing dependency, missing input, or empty
+result raises and fails the stage.
+
+Output: one PLY per object in --output-dir, plus a JSON record at
+<output-dir>/instance_recon.json with the settings, the proximity
+graph, the volume coloring and its conflicts, and per-object counts
+and completeness verdicts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers (standard library + numpy only): association, proximity
+# graph, graph coloring. These are unit-tested without a GPU.
+# ---------------------------------------------------------------------------
+
+
+class UnionFind:
+    """Disjoint-set union over integer ids, for mask association."""
+
+    def __init__(self) -> None:
+        self.parent: dict[int, int] = {}
+
+    def find(self, item: int) -> int:
+        root = item
+        while self.parent.get(root, root) != root:
+            root = self.parent[root]
+        while self.parent.get(item, item) != item:
+            self.parent[item], item = root, self.parent[item]
+        return root
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.parent[max(ra, rb)] = min(ra, rb)
+
+
+def voxel_keys(points, cell_size: float):
+    """Integer voxel key per point: floor(point / cell_size) per axis.
+
+    ``points`` is an (n, 3) numpy array. Returns an (n, 3) int64 array.
+    """
+    import numpy as np
+
+    if cell_size <= 0:
+        raise ValueError(f"cell_size must be positive, got {cell_size!r}")
+    return np.floor(np.asarray(points, dtype=np.float64) / cell_size).astype(np.int64)
+
+
+def shared_voxel_counts(keys_a, keys_b) -> int:
+    """Number of distinct voxels occupied by both key sets."""
+    set_a = {tuple(row) for row in keys_a.tolist()}
+    set_b = {tuple(row) for row in keys_b.tolist()}
+    return len(set_a & set_b)
+
+
+def proximity_edges(instances, proximity_distance: float):
+    """Proximity graph edges between global instances.
+
+    ``instances`` is a list of dicts with "points" ((n, 3) numpy
+    array, already subsampled by the caller). Two instances get an
+    edge when the closest pair of their points is within
+    ``proximity_distance``; the weight is 1 / (1 + distance), so
+    closer (more likely touching) pairs weigh more, matching the
+    paper's proximity weighting. Returns a list of dicts with
+    "a", "b", "distance", "weight", sorted by descending weight.
+    """
+    from scipy.spatial import cKDTree
+
+    edges = []
+    trees = []
+    for instance in instances:
+        points = instance["points"]
+        trees.append(cKDTree(points) if len(points) else None)
+    for i in range(len(instances)):
+        if trees[i] is None:
+            continue
+        for j in range(i + 1, len(instances)):
+            if trees[j] is None:
+                continue
+            distance, _ = trees[j].query(
+                instances[i]["points"], k=1, workers=1
+            )
+            closest = float(distance.min()) if len(distance) else math.inf
+            if closest <= proximity_distance:
+                edges.append(
+                    {
+                        "a": i,
+                        "b": j,
+                        "distance": closest,
+                        "weight": 1.0 / (1.0 + closest),
+                    }
+                )
+    edges.sort(key=lambda edge: -edge["weight"])
+    return edges
+
+
+def color_instances(num_instances: int, edges, num_volumes: int,
+                    background_index: int):
+    """Proximity-weighted graph coloring with soft constraints.
+
+    The background instance is pinned to volume 0. Every other
+    instance is processed in order of descending total proximity
+    weight (most constrained first) and assigned the volume with the
+    least total conflict weight from already-colored neighbours;
+    ties go to the lowest volume number. When every volume has a
+    conflict, the least-bad volume still wins and the conflicting
+    edges are returned as soft conflicts (the paper tolerates
+    conflicts on the least-proximate pairs rather than promising a
+    perfect coloring).
+
+    Returns (volumes, conflicts): volumes[i] is instance i's volume;
+    conflicts is a list of {"a", "b", "volume", "weight"} for edges
+    whose endpoints ended up sharing a volume.
+    """
+    if num_volumes < 2:
+        raise ValueError(f"num_volumes must be at least 2, got {num_volumes!r}")
+    if not 0 <= background_index < num_instances:
+        raise ValueError(
+            f"background_index {background_index} out of range for "
+            f"{num_instances} instances"
+        )
+    neighbours: dict[int, list[dict]] = {i: [] for i in range(num_instances)}
+    total_weight = [0.0] * num_instances
+    for edge in edges:
+        neighbours[edge["a"]].append({"other": edge["b"], "weight": edge["weight"]})
+        neighbours[edge["b"]].append({"other": edge["a"], "weight": edge["weight"]})
+        total_weight[edge["a"]] += edge["weight"]
+        total_weight[edge["b"]] += edge["weight"]
+
+    volumes: list[int | None] = [None] * num_instances
+    volumes[background_index] = 0
+    order = sorted(
+        (i for i in range(num_instances) if i != background_index),
+        key=lambda i: (-total_weight[i], i),
+    )
+    for i in order:
+        conflict_by_volume = [0.0] * num_volumes
+        for link in neighbours[i]:
+            other_volume = volumes[link["other"]]
+            if other_volume is not None:
+                conflict_by_volume[other_volume] += link["weight"]
+        volumes[i] = min(
+            range(num_volumes), key=lambda v: (conflict_by_volume[v], v)
+        )
+
+    conflicts = [
+        {
+            "a": edge["a"],
+            "b": edge["b"],
+            "volume": volumes[edge["a"]],
+            "weight": edge["weight"],
+        }
+        for edge in edges
+        if volumes[edge["a"]] == volumes[edge["b"]]
+    ]
+    return [int(v) for v in volumes], conflicts
+
+
+# ---------------------------------------------------------------------------
+# Splat loading and camera reading (same patterns as tsdf_mesh.py)
+# ---------------------------------------------------------------------------
+
+
+def _load_splat(path: Path):
+    import numpy as np
+    import torch
+    from plyfile import PlyData
+
+    ply = PlyData.read(str(path))
+    vertex = ply["vertex"]
+    names = set(vertex.data.dtype.names or ())
+    required = {"x", "y", "z", "opacity",
+                "scale_0", "scale_1", "scale_2",
+                "rot_0", "rot_1", "rot_2", "rot_3",
+                "f_dc_0", "f_dc_1", "f_dc_2"}
+    missing = required - names
+    if missing:
+        raise ValueError(f"splat PLY is missing properties: {sorted(missing)}")
+
+    def column(name):
+        return torch.tensor(np.asarray(vertex[name], dtype=np.float32))
+
+    means = torch.stack([column("x"), column("y"), column("z")], dim=1)
+    scales = torch.exp(torch.stack(
+        [column("scale_0"), column("scale_1"), column("scale_2")], dim=1))
+    quats = torch.stack(
+        [column("rot_0"), column("rot_1"), column("rot_2"), column("rot_3")],
+        dim=1)
+    quats = quats / quats.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    opacities = torch.sigmoid(column("opacity"))
+    colours = 0.5 + 0.28209479177387814 * torch.stack(
+        [column("f_dc_0"), column("f_dc_1"), column("f_dc_2")], dim=1)
+    colours = colours.clamp(0.0, 1.0)
+    return {
+        "means": means.cuda(),
+        "scales": scales.cuda(),
+        "quats": quats.cuda(),
+        "opacities": opacities.cuda(),
+        "colours": colours.cuda(),
+    }
+
+
+def _cameras(scene_dir: Path, scale_factor: float):
+    import numpy as np
+    import pycolmap
+
+    sparse = scene_dir / "sparse" / "0"
+    if not sparse.is_dir():
+        sparse = scene_dir / "sparse"
+    reconstruction = pycolmap.Reconstruction(str(sparse))
+    views = []
+    for image in reconstruction.images.values():
+        camera = image.camera
+        if camera.model.name != "PINHOLE":
+            raise ValueError(
+                f"camera {camera.camera_id} is {camera.model.name}, "
+                "expected PINHOLE (run COLMAP image_undistorter first)"
+            )
+        fx, fy, cx, cy = camera.params
+        width = int(round(camera.width * scale_factor))
+        height = int(round(camera.height * scale_factor))
+        K = np.array(
+            [[fx * scale_factor, 0.0, cx * scale_factor],
+             [0.0, fy * scale_factor, cy * scale_factor],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        world_to_cam = np.eye(4, dtype=np.float64)
+        world_to_cam[:3, :4] = image.cam_from_world().matrix()[:3, :4]
+        views.append(
+            {
+                "name": image.name,
+                "K": K,
+                "width": width,
+                "height": height,
+                "world_to_cam": world_to_cam,
+            }
+        )
+    views.sort(key=lambda view: view["name"])
+    if not views:
+        raise ValueError(f"no images in COLMAP reconstruction at {sparse}")
+    return views
+
+
+def _render_depths(splat, views, opacity_threshold: float):
+    """Render expected depth + opacity per view with gsplat.
+
+    Returns a list parallel to ``views`` of (depth, valid) numpy
+    arrays, where valid marks pixels at or over the opacity
+    threshold with positive depth.
+    """
+    import numpy as np
+    import torch
+    from gsplat.rendering import rasterization
+
+    rendered = []
+    for index, view in enumerate(views):
+        K_torch = torch.tensor(
+            view["K"], dtype=torch.float32, device="cuda").unsqueeze(0)
+        viewmat = torch.tensor(
+            view["world_to_cam"], dtype=torch.float32,
+            device="cuda").unsqueeze(0)
+        colours, alphas, _meta = rasterization(
+            means=splat["means"],
+            quats=splat["quats"],
+            scales=splat["scales"],
+            opacities=splat["opacities"],
+            colors=splat["colours"],
+            viewmats=viewmat,
+            Ks=K_torch,
+            width=view["width"],
+            height=view["height"],
+            render_mode="ED",
+            packed=False,
+        )
+        depth = colours[0, ..., 0].detach().cpu().numpy()
+        opacity = alphas[0, ..., 0].detach().cpu().numpy()
+        valid = (opacity >= opacity_threshold) & (depth > 0.0)
+        rendered.append((depth.astype(np.float32), valid))
+        print(f"[instance_recon] rendered depth {index + 1}/{len(views)} "
+              f"({view['name']})", flush=True)
+    return rendered
+
+
+def _segment_view(image_path: Path, width: int, height: int, generator):
+    """Segment Anything automatic masks for one image, as an id map.
+
+    Returns an int32 array of (height, width) at the rendered size:
+    each pixel holds the index of the smallest mask covering it
+    (small masks are objects, large masks are the surfaces behind
+    them), or -1 where no mask covers the pixel. The image is read
+    at its stored size and the mask map is resized to the rendered
+    size with nearest-neighbour sampling, so mask ids survive.
+    """
+    import cv2
+    import numpy as np
+
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise FileNotFoundError(f"posed image not readable: {image_path}")
+    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    masks = generator.generate(image)
+    id_map = np.full(image.shape[:2], -1, dtype=np.int32)
+    # Largest first, so the smallest covering mask is painted last
+    # and wins each pixel.
+    for mask_index, mask in sorted(
+        enumerate(masks), key=lambda pair: -int(pair[1]["area"])
+    ):
+        id_map[mask["segmentation"]] = mask_index
+    if (id_map.shape[1], id_map.shape[0]) != (width, height):
+        id_map = cv2.resize(
+            id_map, (width, height), interpolation=cv2.INTER_NEAREST
+        )
+    return id_map, len(masks)
+
+
+def _back_project(depth, valid, id_map, view, stride: int):
+    """World points for sampled valid pixels, grouped by mask id.
+
+    Returns a dict mask_id -> (n, 3) numpy array of world points.
+    Pixels whose mask id is -1 are grouped under -1 (unassigned).
+    """
+    import numpy as np
+
+    ys, xs = np.nonzero(valid[::stride, ::stride])
+    if len(xs) == 0:
+        return {}
+    sub_depth = depth[::stride, ::stride][ys, xs]
+    sub_ids = id_map[::stride, ::stride][ys, xs]
+    xs_full = xs.astype(np.float64) * stride
+    ys_full = ys.astype(np.float64) * stride
+    K = view["K"]
+    cam_points = np.stack(
+        [
+            (xs_full - K[0, 2]) * sub_depth / K[0, 0],
+            (ys_full - K[1, 2]) * sub_depth / K[1, 1],
+            sub_depth,
+        ],
+        axis=1,
+    )
+    rotation = view["world_to_cam"][:3, :3]
+    translation = view["world_to_cam"][:3, 3]
+    world = (cam_points - translation) @ rotation
+    grouped: dict[int, list] = {}
+    for mask_id in np.unique(sub_ids):
+        grouped[int(mask_id)] = world[sub_ids == mask_id]
+    return grouped
+
+
+# ---------------------------------------------------------------------------
+# Main stage
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="instance_recon")
+    parser.add_argument("--splat", required=True, type=Path)
+    parser.add_argument("--scene", required=True, type=Path,
+                        help="undistorted COLMAP scene (sparse/0 + images/)")
+    parser.add_argument("--output-dir", required=True, type=Path,
+                        help="per-object meshes and the record go here")
+    parser.add_argument("--sam-checkpoint", required=True, type=Path)
+    parser.add_argument("--sam-model-type", default="vit_h")
+    parser.add_argument("--image-scale-factor", type=float, default=0.5)
+    parser.add_argument("--opacity-threshold", type=float, default=0.5)
+    parser.add_argument("--voxel-length", type=float, default=0.0,
+                        help="0 = derive from measured scene extent")
+    parser.add_argument("--num-volumes", type=int, default=4)
+    parser.add_argument("--proximity-distance", type=float, default=0.0,
+                        help="0 = derive as 10x the voxel length")
+    parser.add_argument("--points-per-side", type=int, default=32)
+    parser.add_argument("--pred-iou-thresh", type=float, default=0.86)
+    parser.add_argument("--stability-score-thresh", type=float, default=0.92)
+    parser.add_argument("--min-mask-region-area", type=int, default=100)
+    parser.add_argument("--lift-stride", type=int, default=4,
+                        help="sample every Nth pixel when lifting masks")
+    parser.add_argument("--association-cell-multiplier", type=float,
+                        default=8.0,
+                        help="association voxel size = voxel length x this")
+    parser.add_argument("--association-min-shared-voxels", type=int,
+                        default=8)
+    parser.add_argument("--association-min-overlap-fraction", type=float,
+                        default=0.02,
+                        help="shared voxels as a fraction of the smaller "
+                             "mask's voxel count")
+    parser.add_argument("--min-instance-points", type=int, default=200,
+                        help="lifted sample points an instance needs "
+                             "to survive")
+    parser.add_argument("--min-object-vertices", type=int, default=100,
+                        help="connected components under this are dropped "
+                             "and recorded")
+    parser.add_argument("--max-views", type=int, default=0,
+                        help="0 = all views; a positive value limits the "
+                             "run to the first N views (smoke runs)")
+    args = parser.parse_args(argv)
+
+    import numpy as np
+    import open3d as o3d
+    import torch
+    from scipy.spatial import cKDTree
+    from segment_anything import SamAutomaticMaskGenerator, sam_model_registry
+
+    if not args.splat.is_file():
+        raise FileNotFoundError(f"trained splat not found: {args.splat}")
+    if not args.sam_checkpoint.is_file():
+        raise FileNotFoundError(
+            f"Segment Anything checkpoint not found: {args.sam_checkpoint}"
+        )
+    if args.sam_model_type not in sam_model_registry:
+        raise ValueError(
+            f"unknown Segment Anything model type: {args.sam_model_type!r} "
+            f"(known: {sorted(sam_model_registry)})"
+        )
+
+    views = _cameras(args.scene, args.image_scale_factor)
+    if args.max_views > 0:
+        views = views[: args.max_views]
+    images_dir = args.scene / "images"
+    for view in views:
+        if not (images_dir / view["name"]).is_file():
+            raise FileNotFoundError(
+                f"posed image not found: {images_dir / view['name']}"
+            )
+    splat = _load_splat(args.splat)
+    print(f"[instance_recon] {len(views)} views, "
+          f"{splat['means'].shape[0]} Gaussians", flush=True)
+
+    # Scene extent and voxel length, derived exactly as tsdf_mesh.py.
+    centres = []
+    for view in views:
+        rotation = view["world_to_cam"][:3, :3]
+        translation = view["world_to_cam"][:3, 3]
+        centres.append(-rotation.T @ translation)
+    centres_np = np.stack(centres)
+    means_np = splat["means"].detach().cpu().numpy()
+    all_points = np.concatenate([centres_np, means_np], axis=0)
+    extent = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    if not math.isfinite(extent) or extent <= 0.0:
+        raise ValueError(f"scene extent is not usable: {extent}")
+    voxel_length = args.voxel_length if args.voxel_length > 0.0 else extent / 512.0
+    sdf_trunc = 4.0 * voxel_length
+    proximity_distance = (
+        args.proximity_distance
+        if args.proximity_distance > 0.0
+        else 10.0 * voxel_length
+    )
+    association_cell = voxel_length * args.association_cell_multiplier
+    print(f"[instance_recon] scene extent {extent:.3f}, voxel length "
+          f"{voxel_length:.5f}, truncation {sdf_trunc:.5f}, proximity "
+          f"distance {proximity_distance:.3f}, association cell "
+          f"{association_cell:.3f}", flush=True)
+
+    rendered = _render_depths(splat, views, args.opacity_threshold)
+    del splat
+    torch.cuda.empty_cache()
+
+    print(f"[instance_recon] loading Segment Anything "
+          f"({args.sam_model_type}) from {args.sam_checkpoint}", flush=True)
+    sam = sam_model_registry[args.sam_model_type](
+        checkpoint=str(args.sam_checkpoint)
+    )
+    sam.to(device="cuda")
+    generator = SamAutomaticMaskGenerator(
+        model=sam,
+        points_per_side=args.points_per_side,
+        pred_iou_thresh=args.pred_iou_thresh,
+        stability_score_thresh=args.stability_score_thresh,
+        min_mask_region_area=args.min_mask_region_area,
+    )
+
+    # Pass 1: segment every view, lift every mask to world points,
+    # and associate masks across views by shared association voxels.
+    union_find = UnionFind()
+    mask_records: list[dict] = []  # one per (view, mask), in order
+    id_maps: list = []
+    for view_index, view in enumerate(views):
+        id_map, mask_count = _segment_view(
+            images_dir / view["name"], view["width"], view["height"],
+            generator,
+        )
+        id_maps.append(id_map)
+        depth, valid = rendered[view_index]
+        grouped = _back_project(
+            depth, valid, id_map, view, args.lift_stride
+        )
+        for mask_id in sorted(grouped):
+            record_index = len(mask_records)
+            points = grouped[mask_id]
+            keys = voxel_keys(points, association_cell)
+            mask_records.append(
+                {
+                    "index": record_index,
+                    "view": view_index,
+                    "mask_id": mask_id,
+                    "points": points,
+                    "voxel_set": {tuple(row) for row in keys.tolist()},
+                }
+            )
+        print(f"[instance_recon] view {view_index + 1}/{len(views)} "
+              f"({view['name']}): {mask_count} masks, "
+              f"{len(grouped)} with valid depth", flush=True)
+
+    # Candidate pairs come from an inverted voxel index (only mask
+    # records sharing at least one association voxel can overlap);
+    # a plain all-pairs pass over thousands of lifted masks would be
+    # far too slow.
+    from collections import Counter
+
+    voxel_owners: dict[tuple, list[int]] = {}
+    for record in mask_records:
+        for voxel in record["voxel_set"]:
+            voxel_owners.setdefault(voxel, []).append(record["index"])
+    shared_counts: Counter = Counter()
+    for owners in voxel_owners.values():
+        for x in range(len(owners)):
+            for y in range(x + 1, len(owners)):
+                a, b = owners[x], owners[y]
+                if mask_records[a]["view"] == mask_records[b]["view"]:
+                    continue
+                shared_counts[(a, b)] += 1
+    for (a, b), shared in shared_counts.items():
+        if shared < args.association_min_shared_voxels:
+            continue
+        smaller = min(
+            len(mask_records[a]["voxel_set"]),
+            len(mask_records[b]["voxel_set"]),
+        )
+        if smaller and shared / smaller >= (
+            args.association_min_overlap_fraction
+        ):
+            union_find.union(a, b)
+
+    # Global instances: merged mask groups at or over the point floor.
+    groups: dict[int, list[int]] = {}
+    for record in mask_records:
+        groups.setdefault(union_find.find(record["index"]), []).append(
+            record["index"]
+        )
+    instances: list[dict] = []
+    dropped_groups = []
+    for root in sorted(groups):
+        members = groups[root]
+        points = np.concatenate(
+            [mask_records[m]["points"] for m in members], axis=0
+        )
+        views_seen = sorted({mask_records[m]["view"] for m in members})
+        if len(points) < args.min_instance_points:
+            dropped_groups.append(
+                {
+                    "mask_records": members,
+                    "points": int(len(points)),
+                    "views": views_seen,
+                    "reason": (
+                        f"under the minimum instance point floor of "
+                        f"{args.min_instance_points}"
+                    ),
+                }
+            )
+            continue
+        instances.append(
+            {
+                "mask_records": members,
+                "points": points,
+                "views": views_seen,
+            }
+        )
+    if not instances:
+        raise RuntimeError(
+            "instance association produced no instance at or over the "
+            f"minimum point floor of {args.min_instance_points}"
+        )
+    # Deterministic order: largest first. Index 0 after sorting by
+    # size would be the background candidate, but background is
+    # chosen by point count explicitly below, not by position.
+    instances.sort(key=lambda inst: -len(inst["points"]))
+    background_index = int(
+        np.argmax([len(inst["points"]) for inst in instances])
+    )
+    print(f"[instance_recon] {len(mask_records)} lifted masks -> "
+          f"{len(instances)} global instances "
+          f"({len(dropped_groups)} groups dropped under the point "
+          f"floor); background instance {background_index} "
+          f"({len(instances[background_index]['points'])} points)",
+          flush=True)
+
+    # Per-view pixel -> global instance maps, for per-volume fusion.
+    record_to_instance: dict[int, int] = {}
+    for instance_index, instance in enumerate(instances):
+        for member in instance["mask_records"]:
+            record_to_instance[member] = instance_index
+    record_by_view_mask: dict[tuple[int, int], int] = {
+        (record["view"], record["mask_id"]): record["index"]
+        for record in mask_records
+    }
+    instance_id_maps: list = []
+    for view_index, id_map in enumerate(id_maps):
+        instance_map = np.full(id_map.shape, -1, dtype=np.int32)
+        for mask_id in np.unique(id_map):
+            if mask_id < 0:
+                continue
+            record_index = record_by_view_mask.get(
+                (view_index, int(mask_id))
+            )
+            if record_index is None:
+                continue
+            instance_index = record_to_instance.get(record_index)
+            if instance_index is not None:
+                instance_map[id_map == mask_id] = instance_index
+        instance_id_maps.append(instance_map)
+
+    # Proximity graph + coloring (pure helpers above).
+    subsampled = []
+    for instance in instances:
+        points = instance["points"]
+        if len(points) > 2000:
+            choice = np.random.default_rng(0).choice(
+                len(points), size=2000, replace=False
+            )
+            points = points[choice]
+        subsampled.append({"points": points})
+    edges = proximity_edges(subsampled, proximity_distance)
+    volumes, conflicts = color_instances(
+        len(instances), edges, args.num_volumes, background_index
+    )
+    print(f"[instance_recon] proximity graph: {len(edges)} edges; "
+          f"coloring into {args.num_volumes} volumes with "
+          f"{len(conflicts)} soft conflicts", flush=True)
+    for instance_index, instance in enumerate(instances):
+        instance["volume"] = volumes[instance_index]
+        instance["subsampled_points"] = subsampled[instance_index]["points"]
+
+    # Pass 2: per-volume TSDF fusion. Each volume fuses only the
+    # depth pixels whose global instance belongs to that volume;
+    # unassigned pixels (no surviving instance) go to the background
+    # instance's volume, so the scene stays fully covered.
+    background_volume = volumes[background_index]
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    objects: list[dict] = []
+    components_dropped = []
+    for volume_index in range(args.num_volumes):
+        member_instances = [
+            i for i in range(len(instances)) if volumes[i] == volume_index
+        ]
+        if not member_instances:
+            print(f"[instance_recon] volume {volume_index}: no instances, "
+                  "skipped", flush=True)
+            continue
+        volume = o3d.pipelines.integration.ScalableTSDFVolume(
+            voxel_length=voxel_length,
+            sdf_trunc=sdf_trunc,
+            color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
+        )
+        member_set = set(member_instances)
+        for view_index, view in enumerate(views):
+            depth, valid = rendered[view_index]
+            instance_map = instance_id_maps[view_index]
+            in_volume = np.isin(instance_map, list(member_set))
+            if volume_index == background_volume:
+                in_volume |= instance_map < 0
+            masked_depth = np.where(
+                valid & in_volume, depth, 0.0
+            ).astype(np.float32)
+            if not np.any(masked_depth > 0.0):
+                continue
+            depth_image = o3d.geometry.Image(masked_depth)
+            extrinsic = np.eye(4)
+            extrinsic[:3, :4] = view["world_to_cam"]
+            intrinsic = o3d.camera.PinholeCameraIntrinsic(
+                view["width"], view["height"],
+                view["K"][0, 0], view["K"][1, 1],
+                view["K"][0, 2], view["K"][1, 2],
+            )
+            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                o3d.geometry.Image(
+                    np.zeros(
+                        (view["height"], view["width"], 3), dtype=np.uint8
+                    )
+                ),
+                depth_image,
+                depth_scale=1.0,
+                depth_trunc=extent,
+                convert_rgb_to_intensity=False,
+            )
+            volume.integrate(rgbd, intrinsic, extrinsic)
+        mesh = volume.extract_triangle_mesh()
+        print(f"[instance_recon] volume {volume_index}: "
+              f"{len(member_instances)} instances, fused mesh "
+              f"{len(mesh.vertices)} vertices, "
+              f"{len(mesh.triangles)} faces", flush=True)
+        if len(mesh.vertices) == 0:
+            continue
+        mesh = mesh.remove_duplicated_vertices().remove_duplicated_triangles()
+        clusters, counts, _areas = mesh.cluster_connected_triangles()
+        clusters = np.asarray(clusters)
+        counts = np.asarray(counts)
+        trees = {
+            i: cKDTree(instances[i]["subsampled_points"])
+            for i in member_instances
+        }
+        parts_per_instance: dict[int, int] = {}
+        for cluster_index in range(len(counts)):
+            triangle_ids = np.nonzero(clusters == cluster_index)[0]
+            if len(triangle_ids) == 0:
+                continue
+            vertex_ids = np.unique(
+                np.asarray(mesh.triangles)[triangle_ids].reshape(-1)
+            )
+            if len(vertex_ids) < args.min_object_vertices:
+                components_dropped.append(
+                    {
+                        "volume": volume_index,
+                        "vertices": int(len(vertex_ids)),
+                        "reason": (
+                            f"under the minimum object vertex floor of "
+                            f"{args.min_object_vertices}"
+                        ),
+                    }
+                )
+                continue
+            component = mesh.select_by_index(vertex_ids.tolist())
+            vertices_np = np.asarray(component.vertices)
+            sample = vertices_np
+            if len(sample) > 500:
+                choice = np.random.default_rng(0).choice(
+                    len(sample), size=500, replace=False
+                )
+                sample = sample[choice]
+            best_instance, best_fraction = None, -1.0
+            for instance_index in member_instances:
+                distances, _ = trees[instance_index].query(sample, k=1)
+                fraction = float(
+                    np.mean(distances <= association_cell * 2.0)
+                )
+                if fraction > best_fraction:
+                    best_instance, best_fraction = instance_index, fraction
+            part = parts_per_instance.get(best_instance, 0)
+            parts_per_instance[best_instance] = part + 1
+            if part == 0:
+                filename = f"object_{best_instance:03d}.ply"
+            else:
+                filename = f"object_{best_instance:03d}_part{part + 1}.ply"
+            target = args.output_dir / filename
+            if not o3d.io.write_triangle_mesh(str(target), component):
+                raise RuntimeError(f"failed to write object mesh: {target}")
+            objects.append(
+                {
+                    "file": filename,
+                    "instance": int(best_instance),
+                    "volume": volume_index,
+                    "is_background": bool(best_instance == background_index),
+                    "assignment_fraction": best_fraction,
+                    "vertex_count": int(len(component.vertices)),
+                    "face_count": int(len(component.triangles)),
+                    "watertight": bool(component.is_watertight()),
+                    "edge_manifold": bool(component.is_edge_manifold()),
+                    "views_seen": instances[best_instance]["views"],
+                    "lifted_points": int(
+                        len(instances[best_instance]["points"])
+                    ),
+                }
+            )
+            print(f"[instance_recon] wrote {filename}: "
+                  f"{len(component.vertices)} vertices, "
+                  f"{len(component.triangles)} faces, instance "
+                  f"{best_instance}, volume {volume_index}, watertight "
+                  f"{component.is_watertight()}", flush=True)
+
+    if not objects:
+        raise RuntimeError(
+            "per-volume TSDF fusion produced no object mesh at or over "
+            f"the minimum vertex floor of {args.min_object_vertices}"
+        )
+    objects.sort(key=lambda obj: obj["file"])
+
+    record = {
+        "method": (
+            "InstanceRecon decomposition (Schmid et al. 2026): predicted "
+            "instance masks, per-volume TSDF, proximity-weighted graph "
+            "coloring, connected-component extraction"
+        ),
+        "completion_method": (
+            "TSDF closure only: surfaces are closed by the fused TSDF "
+            "volume; the paper's learned TRELLIS.2 generative completion "
+            "is not included because the authors have released no code "
+            "or weights (checked 2026-11-30)"
+        ),
+        "mask_source": (
+            "Segment Anything automatic mask generation on the posed "
+            "undistorted RGB images"
+        ),
+        "depth_source": (
+            "gsplat expected depth rendered from the trained FasterGS "
+            "splat, masked at the opacity threshold"
+        ),
+        "splat": str(args.splat),
+        "scene": str(args.scene),
+        "output_dir": str(args.output_dir),
+        "views": len(views),
+        "image_scale_factor": args.image_scale_factor,
+        "opacity_threshold": args.opacity_threshold,
+        "scene_extent": extent,
+        "voxel_length": voxel_length,
+        "sdf_trunc": sdf_trunc,
+        "num_volumes": args.num_volumes,
+        "proximity_distance": proximity_distance,
+        "association_cell": association_cell,
+        "sam_model_type": args.sam_model_type,
+        "sam_checkpoint": str(args.sam_checkpoint),
+        "points_per_side": args.points_per_side,
+        "lifted_masks": len(mask_records),
+        "global_instances": len(instances),
+        "background_instance": background_index,
+        "proximity_edges": [
+            {
+                "a": int(edge["a"]),
+                "b": int(edge["b"]),
+                "distance": edge["distance"],
+                "weight": edge["weight"],
+            }
+            for edge in edges
+        ],
+        "coloring_conflicts": conflicts,
+        "instances": [
+            {
+                "instance": i,
+                "volume": int(instances[i]["volume"]),
+                "is_background": bool(i == background_index),
+                "lifted_points": int(len(instances[i]["points"])),
+                "views_seen": instances[i]["views"],
+                "mask_records": instances[i]["mask_records"],
+            }
+            for i in range(len(instances))
+        ],
+        "dropped_instance_groups": dropped_groups,
+        "dropped_components": components_dropped,
+        "objects": objects,
+        "object_count": len(objects),
+    }
+    record_path = args.output_dir / "instance_recon.json"
+    record_path.write_text(
+        json.dumps(record, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[instance_recon] {len(objects)} object meshes written to "
+          f"{args.output_dir}; record written to {record_path}",
+          flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

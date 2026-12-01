@@ -38,6 +38,9 @@ from orchestrator import (  # noqa: E402
     undistorted_dir,
     build_nvidia_smi_command,
     build_vcar_command,
+    build_instance_recon_command,
+    instance_recon_record_path,
+    read_instance_recon_record,
     check_tools,
     copy_segmentation_outputs,
     expected_segmentation_outputs,
@@ -644,6 +647,265 @@ class VcarDryRunTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# InstanceRecon tests
+# ---------------------------------------------------------------------------
+
+
+def make_instance_recon_cfg(root: Path, **overrides) -> Config:
+    """A Config with instance reconstruction on, inputs under root."""
+    checkpoint = root / "sam_vit_h.pth"
+    checkpoint.write_bytes(b"fixture-checkpoint")
+    script = root / "instance_recon.py"
+    script.write_text("# fixture stage script\n")
+    values = dict(
+        instance_recon=True,
+        sam_checkpoint=checkpoint,
+        instance_recon_script=script,
+    )
+    values.update(overrides)
+    return make_cfg(root, **values)
+
+
+class InstanceReconConfigTests(unittest.TestCase):
+    def test_instance_recon_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertIs(cfg.instance_recon, False)
+            self.assertIsNone(cfg.sam_checkpoint)
+            self.assertEqual(cfg.sam_model_type, "vit_h")
+            self.assertEqual(cfg.instance_recon_num_volumes, 4)
+            self.assertEqual(cfg.instance_recon_proximity_distance, 0.0)
+            self.assertEqual(cfg.instance_recon_min_object_vertices, 100)
+            self.assertEqual(
+                cfg.instance_recon_script.name, "instance_recon.py"
+            )
+
+    def test_instance_recon_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                make_cfg(root, instance_recon_num_volumes=1)
+            with self.assertRaises(ValueError):
+                make_cfg(root, instance_recon_proximity_distance=-1.0)
+            with self.assertRaises(ValueError):
+                make_cfg(root, instance_recon_min_object_vertices=0)
+
+    def test_segment_and_instance_recon_are_mutually_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError) as caught:
+                make_cfg(Path(tmp), segment=True, instance_recon=True)
+            self.assertIn("cannot both be enabled", str(caught.exception))
+
+
+class InstanceReconCommandTests(unittest.TestCase):
+    def test_instance_recon_command_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            command = build_instance_recon_command(cfg)
+            self.assertEqual(command[0], cfg.python_bin)
+            self.assertEqual(command[1], str(cfg.instance_recon_script))
+            self.assertEqual(arg_value(command, "--splat"), str(splat_path(cfg)))
+            self.assertEqual(
+                arg_value(command, "--scene"), str(undistorted_dir(cfg))
+            )
+            self.assertEqual(
+                arg_value(command, "--output-dir"),
+                str(segmentation_out_dir(cfg)),
+            )
+            self.assertEqual(
+                arg_value(command, "--sam-checkpoint"), str(cfg.sam_checkpoint)
+            )
+            self.assertEqual(arg_value(command, "--sam-model-type"), "vit_h")
+            self.assertEqual(arg_value(command, "--num-volumes"), "4")
+            self.assertEqual(
+                arg_value(command, "--min-object-vertices"), "100"
+            )
+
+    def test_instance_recon_command_missing_checkpoint_setting_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), instance_recon=True)
+            with self.assertRaises(ValueError) as caught:
+                build_instance_recon_command(cfg)
+            self.assertIn("--sam-checkpoint", str(caught.exception))
+
+    def test_check_tools_missing_sam_checkpoint_raises_file_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            cfg.sam_checkpoint.unlink()
+            cfg.nerficg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.nerficg_dir / "train.py").write_text("")
+            method = cfg.nerficg_dir / "src" / "Methods" / "FasterGS"
+            method.mkdir(parents=True, exist_ok=True)
+            cfg.instance_recon_script.write_text("")
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("Segment Anything checkpoint", str(caught.exception))
+
+
+class InstanceReconDryRunTests(unittest.TestCase):
+    def test_dry_run_plans_stage_and_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_instance_recon_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["instance_recon"]["enabled"], True)
+            self.assertIs(result["instance_recon"]["ran"], False)
+            self.assertIn("dry_run", result["instance_recon"]["reason"])
+            stages = list(result["stage_durations_seconds"])
+            self.assertIn("instance_recon", stages)
+            self.assertLess(
+                stages.index("tsdf_mesh"), stages.index("instance_recon")
+            )
+            self.assertLess(
+                stages.index("instance_recon"), stages.index("collision")
+            )
+
+    def test_dry_run_without_instance_recon_has_no_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["instance_recon"]["enabled"], False)
+            self.assertNotIn(
+                "instance_recon", result["stage_durations_seconds"]
+            )
+
+
+class InstanceReconRecordTests(unittest.TestCase):
+    def test_read_instance_recon_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            record = {
+                "method": "fixture method",
+                "completion_method": "fixture completion",
+                "global_instances": 3,
+                "coloring_conflicts": [],
+                "objects": [
+                    {"file": "object_000.ply", "vertex_count": 500},
+                    {"file": "object_001.ply", "vertex_count": 300},
+                ],
+            }
+            path = instance_recon_record_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record))
+
+            result = read_instance_recon_record(cfg)
+
+            self.assertIs(result["ran"], True)
+            self.assertEqual(result["object_count"], 2)
+            self.assertEqual(result["global_instances"], 3)
+            self.assertEqual(result["record"], str(path))
+
+    def test_read_instance_recon_record_missing_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_instance_recon_cfg(Path(tmp))
+            with self.assertRaises(RuntimeError):
+                read_instance_recon_record(cfg)
+
+
+class InstanceReconQualityCheckTests(unittest.TestCase):
+    def test_check_skipped_when_not_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "instance_recon_outputs")
+            self.assertIsNone(entry["passed"])
+            self.assertTrue(entry["skipped"])
+            self.assertTrue(quality["passed"])
+
+    def test_check_passes_with_record_and_objects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            make_good_outputs(cfg)
+            write_ply_fixture(
+                segmentation_out_dir(cfg) / "object_000.ply", 500, 400,
+                ply_format="binary_little_endian",
+            )
+            record = {
+                "objects": [
+                    {"file": "object_000.ply", "vertex_count": 500}
+                ]
+            }
+            path = instance_recon_record_path(cfg)
+            path.write_text(json.dumps(record))
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "instance_recon_outputs")
+            self.assertIs(entry["passed"], True)
+            self.assertEqual(quality["summary"]["instance_recon_objects"], 1)
+
+    def test_check_fails_when_record_names_missing_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            make_good_outputs(cfg)
+            record = {
+                "objects": [
+                    {"file": "object_009.ply", "vertex_count": 500}
+                ]
+            }
+            record_path = instance_recon_record_path(cfg)
+            record_path.parent.mkdir(parents=True, exist_ok=True)
+            record_path.write_text(json.dumps(record))
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "instance_recon_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertFalse(quality["passed"])
+
+
+class InstanceReconColoringTests(unittest.TestCase):
+    """The stage script's pure helpers, tested without a GPU."""
+
+    def test_coloring_separates_touching_instances(self):
+        import instance_recon
+
+        edges = [
+            {"a": 0, "b": 1, "distance": 0.1, "weight": 0.9},
+            {"a": 1, "b": 2, "distance": 0.2, "weight": 0.8},
+        ]
+        volumes, conflicts = instance_recon.color_instances(
+            3, edges, num_volumes=4, background_index=0
+        )
+        self.assertEqual(volumes[0], 0)
+        self.assertNotEqual(volumes[1], 0)
+        self.assertNotEqual(volumes[2], volumes[1])
+        self.assertEqual(conflicts, [])
+
+    def test_coloring_records_soft_conflict_when_volumes_run_out(self):
+        import instance_recon
+
+        # A triangle of touching instances with only 2 volumes cannot
+        # be colored without one shared volume.
+        edges = [
+            {"a": 0, "b": 1, "distance": 0.1, "weight": 0.9},
+            {"a": 0, "b": 2, "distance": 0.1, "weight": 0.9},
+            {"a": 1, "b": 2, "distance": 0.1, "weight": 0.9},
+        ]
+        volumes, conflicts = instance_recon.color_instances(
+            3, edges, num_volumes=2, background_index=0
+        )
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(volumes[conflicts[0]["a"]], volumes[conflicts[0]["b"]])
+
+
+# ---------------------------------------------------------------------------
 # Phase 4 tests (added by the union merge with the phase4-quality branch)
 # ---------------------------------------------------------------------------
 
@@ -849,11 +1111,15 @@ class QualityCheckTests(unittest.TestCase):
                     "splat_gaussian_count",
                     "collision_mesh_glb",
                     "segmentation_outputs",
+                    "instance_recon_outputs",
                 ],
             )
             for entry in quality["checks"]:
-                if entry["name"] == "segmentation_outputs":
-                    # No segmentation in this run: skipped, not passed.
+                if entry["name"] in (
+                    "segmentation_outputs",
+                    "instance_recon_outputs",
+                ):
+                    # Neither opt-in stage ran: skipped, not passed.
                     self.assertIsNone(entry["passed"], entry)
                     self.assertIs(entry["skipped"], True, entry)
                 else:

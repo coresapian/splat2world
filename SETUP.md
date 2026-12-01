@@ -405,6 +405,35 @@ record, when the merged pipeline hands that record to the quality
 checks. This branch has no cleanup stage, so here the cross-check
 records itself as not run and changes nothing.
 
+## 9. Segment Anything (only for InstanceRecon runs, with `--instance-recon`)
+
+What it does here: predicted instance masks. The InstanceRecon stage
+(`instance_recon.py`, beside the orchestrator) runs Segment Anything's
+automatic mask generator on the posed undistorted images; everything
+after the masks (lifting, association, graph coloring, per-volume
+TSDF fusion, component extraction) uses the same Python environment
+as the TSDF stage (section 4), plus scipy, which that environment
+already carries on the target machine.
+
+Install the package into the pipeline Python environment:
+
+```
+pip install segment-anything
+```
+
+Download the checkpoint that matches `--sam-model-type` (the default
+is `vit_h`) from Meta's official release page,
+https://github.com/facebookresearch/segment-anything#model-checkpoints
+(for `vit_h`: `sam_vit_h_4b8939.pth`, about 2.6 GB), and pass its path
+with `--sam-checkpoint`. Segment Anything is Apache-2.0. The
+orchestrator checks the checkpoint file exists before any stage runs
+and stops, naming it, if it does not.
+
+There is no InstanceRecon authors' code to install: the paper
+(Schmid and others, 2026-11-27) has released no code and no weights
+(checked 2026-11-30), so the stage implements the paper's
+decomposition method itself, as its own module docstring records.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |

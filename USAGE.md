@@ -84,6 +84,45 @@ person picks an object in a browser, are not automated by this
 pipeline. This stage has not yet been run against VCAR on a real
 machine; a dry run and the unit tests are the proof that exists so far.
 
+### 3b. Real run with InstanceRecon per-object meshes
+
+Instance reconstruction is off unless `--instance-recon` is passed, and
+it cannot be combined with `--segment` (both stages write
+`output/segmentation/object_*.ply`, so the orchestrator refuses a run
+that enables both). It needs a Segment Anything checkpoint file
+(SETUP.md section 8).
+
+```
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG --instance-recon --sam-checkpoint /path/to/sam_vit_h_4b8939.pth
+```
+
+What happens: after the TSDF mesh stage, the orchestrator runs
+`instance_recon.py`. It predicts instance masks on the posed
+undistorted images with Segment Anything automatic mask generation,
+renders depths from the trained splat, lifts the masks to 3D and
+associates them across views into global instances, builds the
+proximity graph between instances, colors them into 4 volumes with
+soft constraints (the largest instance, the terrain or room
+structure, is pinned to volume 0), fuses one TSDF volume per volume
+from only that volume's instances' depth pixels, and extracts each
+volume's connected components as separate per-object meshes in
+`output/segmentation/object_<instance>.ply`. The stage's record,
+`output/segmentation/instance_recon.json`, holds the graph, the
+coloring and its conflicts, and per-object vertex/face counts and
+watertight verdicts; `metadata.json` records the stage under
+`instance_recon`, and the Phase 4 check `instance_recon_outputs`
+verifies the named files.
+
+Be clear about what this is and is not. This implements the
+decomposition method of the InstanceRecon paper (Schmid and others,
+2026-11-27) with existing libraries. The paper's own model, a trained
+generative prior that completes hidden surfaces, has not been
+released (no code, no weights, checked 2026-11-30), so it is not part
+of this stage: objects are closed by TSDF fusion only, and the
+record's per-object watertight flags say which ones actually came
+out closed. Mask errors propagate exactly as the paper warns: a
+missed or merged mask produces a missed or merged object.
+
 ### 4. Real run on an image folder
 
 ```
@@ -123,6 +162,12 @@ Every option, with its default and what it means in plain English:
 | `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 7. |
 | `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 7. |
 | `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 6); the orchestrator does not start it. |
+| `--instance-recon` | off | Turn on the InstanceRecon stage, which runs after the TSDF mesh stage and before collision generation, and writes one complete mesh per object into `segmentation/`. Cannot be combined with `--segment`. Off by default: without it, no Segment Anything tool is checked or run. |
+| `--sam-checkpoint` | (required with `--instance-recon`) | The Segment Anything checkpoint file (`sam_vit_h_4b8939.pth` for the default model type). See SETUP.md section 8. |
+| `--sam-model-type` | `vit_h` | Which Segment Anything model the checkpoint holds. Must match the checkpoint file. |
+| `--instance-recon-num-volumes` | `4` | How many volumes the proximity graph coloring distributes instances across. The paper uses 4. More volumes separate more touching objects and cost more TSDF fusion time. |
+| `--instance-recon-proximity-distance` | `0.0` | Two instances get a proximity edge when their lifted point sets come within this distance, in scene units. `0.0` derives it in the stage script as 10x the TSDF voxel length. |
+| `--instance-recon-min-object-vertices` | `100` | Connected components under this vertex count are dropped by the stage (and recorded in its record file), and the Phase 4 check fails any named object file under this floor. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. With `--segment` and a readable configuration file, the dry-run metadata lists the per-object files a real run would produce. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |
