@@ -224,14 +224,14 @@ def depth_agreement(measured_depth, completed_depth, tolerance: float):
 # ---------------------------------------------------------------------------
 
 
-def _load_pipeline(repo: Path, model: str, tier: str):
+def _load_pipeline(repo: Path, model: str):
     """Load Trellis2ImageTo3DPipeline from the repo checkout.
 
     The pipeline is imported from the checkout itself (``repo`` is
     put on sys.path) so the code that runs is exactly the released
-    code, in its own environment. ``tier`` names the resolution
-    pipeline ("512", "1024" or "1536"); on the 16 GB target card
-    only "512" is expected to fit, which the caller chooses.
+    code, in its own environment. The released ``from_pretrained``
+    takes only the model path; the resolution tier is a ``run``
+    argument (see ``_generate``).
     """
     import os
 
@@ -242,25 +242,30 @@ def _load_pipeline(repo: Path, model: str, tier: str):
         sys.path.insert(0, str(repo))
     from trellis2.pipelines import Trellis2ImageTo3DPipeline
 
-    pipeline = Trellis2ImageTo3DPipeline.from_pretrained(
-        model, pipeline_type=tier
-    )
+    pipeline = Trellis2ImageTo3DPipeline.from_pretrained(model)
     pipeline.cuda()
     return pipeline
 
 
-def _generate(pipeline, image, seed: int):
+# The released run() names its tiers "512", "1024", "1024_cascade"
+# and "1536_cascade"; the stage's own tier names map onto them.
+_RUN_TIERS = {"512": "512", "1024": "1024", "1536": "1536_cascade"}
+
+
+def _generate(pipeline, image, seed: int, tier: str):
     """One generated mesh as (vertices, faces) numpy arrays.
 
     Takes the raw mesh the pipeline returns (vertices and faces in
     TRELLIS.2's normalized frame); the textured GLB post-processing
     path is deliberately not used, because completion here is about
     geometry and the PBR remesh would change the surface being
-    verified.
+    verified. ``tier`` is the stage's resolution name; on the 16 GB
+    target card only "512" is expected to fit.
     """
     import numpy as np
 
-    outputs = pipeline.run(image, seed=seed)
+    outputs = pipeline.run(
+        image, seed=seed, pipeline_type=_RUN_TIERS[tier])
     mesh = outputs[0]
     vertices = np.asarray(mesh.vertices.detach().cpu().numpy()
                           if hasattr(mesh.vertices, "detach")
@@ -474,8 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     views_by_name = {view["name"]: view for view in views}
     images_dir = args.scene / "images"
 
-    pipeline = _load_pipeline(
-        args.trellis2_repo, args.trellis2_model, args.pipeline_tier)
+    pipeline = _load_pipeline(args.trellis2_repo, args.trellis2_model)
     print("[trellis2_completion] pipeline loaded", flush=True)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -534,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
             item["conditioning_crop_box"] = list(crop_box)
 
             gen_vertices, gen_faces = _generate(
-                pipeline, crop, args.seed)
+                pipeline, crop, args.seed, args.pipeline_tier)
             scale_factor, matrix, mean_res, median_res = _align(
                 gen_vertices, measured_vertices)
             matrix_np = np.asarray(matrix)
