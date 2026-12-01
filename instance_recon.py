@@ -161,6 +161,20 @@ def shared_voxel_counts(keys_a, keys_b) -> int:
     return len(set_a & set_b)
 
 
+def capped_list(items, limit):
+    """(first ``limit`` items, total count) for record-file lists.
+
+    The proximity edge list of a full scene holds millions of
+    entries (3,900,805 on the DJI village scene) and wrote a
+    547 MB record file before this cap existed. The record keeps
+    the strongest entries and the true total under a separate
+    count field, so the file stays inspectable without hiding
+    how much was cut.
+    """
+    items = list(items)
+    return items[:limit], len(items)
+
+
 def greedy_view_disjoint_groups(record_views, scored_pairs):
     """Merge mask records into global instances, greedily.
 
@@ -999,7 +1013,24 @@ def main(argv: list[str] | None = None) -> int:
         )
     objects.sort(key=lambda obj: obj["file"])
 
+    record_list_limit = 1000
+    edges_record, edge_count = capped_list(
+        [
+            {
+                "a": int(edge["a"]),
+                "b": int(edge["b"]),
+                "distance": edge["distance"],
+                "weight": edge["weight"],
+            }
+            for edge in edges
+        ],
+        record_list_limit,
+    )
+    conflicts_record, conflict_count = capped_list(
+        conflicts, record_list_limit
+    )
     record = {
+        "record_list_limit": record_list_limit,
         "method": (
             "InstanceRecon decomposition (Schmid et al. 2026): predicted "
             "instance masks, per-volume TSDF, proximity-weighted graph "
@@ -1038,16 +1069,10 @@ def main(argv: list[str] | None = None) -> int:
         "lifted_masks": len(mask_records),
         "global_instances": len(instances),
         "background_instance": background_index,
-        "proximity_edges": [
-            {
-                "a": int(edge["a"]),
-                "b": int(edge["b"]),
-                "distance": edge["distance"],
-                "weight": edge["weight"],
-            }
-            for edge in edges
-        ],
-        "coloring_conflicts": conflicts,
+        "proximity_edge_count": edge_count,
+        "proximity_edges": edges_record,
+        "coloring_conflict_count": conflict_count,
+        "coloring_conflicts": conflicts_record,
         "instances": [
             {
                 "instance": i,

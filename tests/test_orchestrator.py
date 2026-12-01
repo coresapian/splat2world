@@ -922,6 +922,17 @@ class InstanceReconColoringTests(unittest.TestCase):
         # percentile range, so the robust extent barely moves.
         self.assertLess(robust2, robust + 1.0)
 
+    def test_capped_list_keeps_first_items_and_true_count(self):
+        import instance_recon
+
+        kept, total = instance_recon.capped_list(range(2500), 1000)
+        self.assertEqual(total, 2500)
+        self.assertEqual(len(kept), 1000)
+        self.assertEqual(kept[0], 0)
+        self.assertEqual(kept[-1], 999)
+        kept, total = instance_recon.capped_list([1, 2], 1000)
+        self.assertEqual((kept, total), ([1, 2], 2))
+
     def test_proximity_edges_find_closest_pairs_only(self):
         import numpy
 
