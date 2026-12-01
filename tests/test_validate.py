@@ -105,6 +105,7 @@ def good_metadata(**overrides) -> dict:
             "colmap_feature_extractor": 60.0,
             "colmap_sequential_matcher": 60.0,
             "colmap_mapper": 120.0,
+            "colmap_image_undistorter": 45.0,
             "fastergs_train": 3600.0,
             "tsdf_mesh": 300.0,
             "collision": 60.0,
@@ -740,6 +741,87 @@ class CliTests(unittest.TestCase):
             payload = json.loads(buffer.getvalue())
             self.assertIn(payload["verdict"], (PASS, WARN))
             self.assertTrue(payload["checks"])
+
+
+
+
+class ReviewRemediationP2Tests(unittest.TestCase):
+    """Regression tests for the 2026-11-30 code review, Priority 2."""
+
+    def test_images_bin_count_reads_first_u64(self):
+        import validate as v
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "images.bin"
+            path.write_bytes(struct.pack("<Q", 57) + b"\x00" * 100)
+            self.assertEqual(v.count_colmap_registered_images_bin(path), 57)
+            path.write_bytes(b"\x01\x02")
+            self.assertIsNone(v.count_colmap_registered_images_bin(path))
+            self.assertIsNone(
+                v.count_colmap_registered_images_bin(Path(tmp) / "nope.bin"))
+
+    def test_registration_rate_from_images_bin_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            sparse = work_dir / "scene" / "sparse" / "0"
+            (sparse / "images.txt").unlink()
+            (sparse / "images.bin").write_bytes(struct.pack("<Q", 57))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "colmap_registration"), PASS)
+
+    def test_find_number_rejects_bool(self):
+        import validate as v
+        self.assertIsNone(v.find_number({"mesh_vertex_count": True},
+                                        ("mesh_vertex_count",)))
+        self.assertEqual(
+            v.find_number({"mesh_vertex_count": 50000},
+                          ("mesh_vertex_count",)), 50000.0)
+
+    def test_summary_number_reads_only_the_summary(self):
+        import validate as v
+        metadata = {
+            "mesh_vertex_count": 111,
+            "quality_checks": {"summary": {"mesh_vertex_count": 50000}},
+        }
+        self.assertEqual(v.summary_number(metadata, "mesh_vertex_count"),
+                         50000.0)
+        self.assertIsNone(v.summary_number({}, "mesh_vertex_count"))
+        self.assertIsNone(v.summary_number(
+            {"quality_checks": {"summary": {"mesh_vertex_count": True}}},
+            "mesh_vertex_count"))
+
+    def test_top_level_mesh_count_divergence_warns(self):
+        # Summary agrees with the PLY (50000) but the top-level count
+        # says 111: the two records disagree and that must warn, where
+        # the old find_number shadowing read only one of them.
+        metadata = good_metadata()
+        metadata["mesh_vertex_count"] = 111
+        metadata["mesh_face_count"] = 90000
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp), metadata=metadata)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "mesh_sanity"), WARN)
+
+    def test_required_stages_include_image_undistorter(self):
+        import validate as v
+        self.assertIn("colmap_image_undistorter", v.REQUIRED_STAGES)
+        metadata = good_metadata()
+        del metadata["stage_durations_seconds"]["colmap_image_undistorter"]
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp), metadata=metadata)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(
+                check_status(report, "training_completion"), FAIL)
+
+    def test_segmentation_absolute_output_resolved_portably(self):
+        metadata = good_metadata()
+        metadata["segmentation"] = dict(
+            metadata["segmentation"],
+            outputs=["/old/machine/output/segmentation/object_1.ply"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp), metadata=metadata)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), PASS)
 
 
 if __name__ == "__main__":

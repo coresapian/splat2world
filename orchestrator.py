@@ -1184,6 +1184,50 @@ def build_vcar_command(cfg: Config) -> list[str]:
     ]
 
 
+_VCAR_NAME_FORBIDDEN = ("/", "\\", "\x00")
+
+
+def _validate_vcar_name(name: str, kind: str, cfg: Config) -> str:
+    """Reject a VCAR scene/object name that could escape its folder.
+
+    Both names are interpolated into filesystem paths (the runner's
+    staging folder, and output/segmentation/object_<name>.ply), so a
+    name carrying a path separator, a parent reference, a null byte,
+    or a Windows drive prefix is a path traversal, not a name. The
+    CSV is an operator-supplied file, but its rows are data, and data
+    does not get to choose paths outside the run's own folders.
+    """
+    if (
+        not name
+        or name in (".", "..")
+        or any(bad in name for bad in _VCAR_NAME_FORBIDDEN)
+        or "\x00" in name
+        or (len(name) >= 2 and name[1] == ":")
+    ):
+        raise ValueError(
+            f"VCAR configuration has an unsafe {kind} {name!r}: names "
+            f"must be plain file-name components (no path separators, "
+            f"no '..', no drive prefix): {cfg.vcar_config}"
+        )
+    return name
+
+
+def _atomic_write_bytes(path, data: bytes) -> None:
+    """Write data to path via a sibling temp file and os.replace.
+
+    A crash mid-write on a multi-gigabyte output then leaves the old
+    file (or no file), never a truncated file that looks finished.
+    """
+    path = Path(path)
+    tmp = path.parent / (path.name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
     """(scene_name, object_name) for every row of the VCAR configuration.
 
@@ -1203,7 +1247,10 @@ def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
                     f"VCAR configuration row {row_index + 2} is missing "
                     f"scene_name or object_name: {cfg.vcar_config}"
                 )
-            targets.append((scene, obj))
+            targets.append((
+                _validate_vcar_name(scene, "scene_name", cfg),
+                _validate_vcar_name(obj, "object_name", cfg),
+            ))
     if not targets:
         raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
     return targets
@@ -1746,7 +1793,8 @@ def configured_segmentation_objects(cfg: Config) -> list[str]:
                     f"VCAR configuration row {row_index + 2} is missing "
                     f"scene_name or object_name: {cfg.vcar_config}"
                 )
-            objects.append(obj)
+            _validate_vcar_name(scene, "scene_name", cfg)
+            objects.append(_validate_vcar_name(obj, "object_name", cfg))
     if not objects:
         raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
     return objects
@@ -2309,9 +2357,10 @@ def _make_output_layout(cfg: Config) -> None:
 
 def _write_metadata(cfg: Config, metadata: dict) -> dict:
     _make_output_layout(cfg)
-    with open(metadata_path(cfg), "w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2)
-        handle.write("\n")
+    _atomic_write_bytes(
+        metadata_path(cfg),
+        (json.dumps(metadata, indent=2) + "\n").encode("utf-8"),
+    )
     return metadata
 
 
@@ -2675,7 +2724,7 @@ def write_ply_mesh(path, mesh):
                     else:
                         body += _ply_struct(mesh.format, kind[1]).pack(value)
         chunks.append(bytes(body))
-    Path(path).write_bytes(b"".join(chunks))
+    _atomic_write_bytes(path, b"".join(chunks))
 
 
 def _connected_components(vertex_count, faces):
@@ -3433,7 +3482,8 @@ def _clean_mesh_file_binary_fast(path, cfg):
         new_faces["count"] = kept_face_rows["count"]
         new_faces["idx"] = remap[kept_face_rows["idx"]].astype(
             face_rows["idx"].dtype)
-        Path(path).write_bytes(
+        _atomic_write_bytes(
+            path,
             header
             + vertex_rows[np.asarray(keep_vertices, dtype=np.int64)].tobytes()
             + new_faces.tobytes())

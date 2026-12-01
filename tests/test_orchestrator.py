@@ -1935,5 +1935,50 @@ class ReviewRemediationP1Tests(unittest.TestCase):
         self.assertEqual(stats["outlier_vertices_removed"], 17)
 
 
+
+
+class ReviewRemediationP2Tests(unittest.TestCase):
+    """Regression tests for the 2026-11-30 code review, Priority 2."""
+
+    def _vcar_cfg_with_csv(self, root: Path, rows: str):
+        cfg = make_vcar_cfg(root)
+        cfg.vcar_config.write_text(
+            "scene_name,object_name\n" + rows, encoding="utf-8")
+        return cfg
+
+    def test_vcar_targets_reject_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "../evil,chair\n")
+            with self.assertRaises(ValueError):
+                orchestrator.read_vcar_targets(cfg)
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "scene,../../evil\n")
+            with self.assertRaises(ValueError):
+                orchestrator.read_vcar_targets(cfg)
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "scene,C:\\evil\n")
+            with self.assertRaises(ValueError):
+                orchestrator.read_vcar_targets(cfg)
+
+    def test_vcar_targets_accept_plain_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "living_room,chair\n")
+            self.assertEqual(
+                orchestrator.read_vcar_targets(cfg),
+                [("living_room", "chair")])
+            self.assertEqual(
+                orchestrator.configured_segmentation_objects(cfg), ["chair"])
+
+    def test_write_metadata_is_atomic_and_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            metadata = {"probe": 1}
+            result = orchestrator._write_metadata(cfg, metadata)
+            path = orchestrator.metadata_path(cfg)
+            self.assertEqual(json.loads(path.read_text()), metadata)
+            self.assertEqual(result, metadata)
+            self.assertFalse(
+                (path.parent / (path.name + ".tmp")).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -58,7 +58,13 @@ export function createMovementController(options = {}) {
   const velocity = new THREE.Vector3();
   const keys = new Set();
   const raycaster = new THREE.Raycaster();
-  raycaster.firstHitOnly = true; // three-mesh-bvh fast path
+  // NOT firstHitOnly: the ground probe must see past the first
+  // triangle. With firstHitOnly = true a steep face above a floor
+  // (a railing, an overhang, a stair underside) stops the ray and
+  // the walkable floor underneath it is never found, so the player
+  // is left ungrounded. Ground probes take every hit and pick the
+  // highest one whose normal is walkable (see groundHitAt).
+  raycaster.firstHitOnly = false;
 
   function toVec3(v) {
     if (!v) return null;
@@ -92,14 +98,26 @@ export function createMovementController(options = {}) {
     raycaster.far = top - box.min.y + 2;
     const hits = raycaster.intersectObjects(meshes, false);
     if (!hits.length) return null;
-    const hit = hits[0];
-    // Face normal to world space (hit.face is geometry-local in three r150+ intersect data).
-    let normalY = 1;
-    if (hit.face?.normal && hit.object) {
-      const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
-      normalY = n.y;
+    // Hits arrive nearest first; the ray points down, so nearest is
+    // highest. Return the highest hit whose face normal is walkable
+    // ground, skipping steep faces above it. When no hit qualifies,
+    // return the first hit as before: callers that check normalY
+    // reject it themselves, and callers that do not (respawn,
+    // setMode) still get the topmost surface.
+    const describe = (hit) => {
+      // Face normal to world space (hit.face is geometry-local in three r150+ intersect data).
+      let normalY = 1;
+      if (hit.face?.normal && hit.object) {
+        const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+        normalY = n.y;
+      }
+      return { point: hit.point, normalY, distance: hit.distance };
+    };
+    for (const hit of hits) {
+      const described = describe(hit);
+      if (described.normalY >= minGroundNormalY) return described;
     }
-    return { point: hit.point, normalY, distance: hit.distance };
+    return describe(hits[0]);
   }
 
   function respawn() {

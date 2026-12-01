@@ -22,7 +22,8 @@ What is read, and where it comes from:
     geometry/scene.voxel.json     must exist and parse as JSON
     segmentation/*.ply            per object files (Phase 3)
     <work>/scene/images/          extracted frames (count)
-    <work>/scene/sparse/0/images.txt  COLMAP registered images (count)
+    <work>/scene/sparse/0/images.bin  COLMAP registered images (count,
+                                  or images.txt for a text model)
 
 Phase 4's layout is settled (branch phase4-quality, commits 30a6ad2
 and 8d568a1, the latter adding the fifth check segmentation_outputs,
@@ -68,7 +69,7 @@ COLLISION_PASS_BYTES = 1024
 VRAM_PASS_MIB = 15000
 VRAM_CARD_MIB = 16384
 
-REQUIRED_STAGES = ("colmap_mapper", "fastergs_train", "tsdf_mesh", "collision")
+REQUIRED_STAGES = ("colmap_mapper", "colmap_image_undistorter", "fastergs_train", "tsdf_mesh", "collision")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 
@@ -258,16 +259,62 @@ def count_colmap_registered_images(images_txt: Path) -> int | None:
     return count
 
 
+def count_colmap_registered_images_bin(images_bin: Path) -> int | None:
+    """Count images in a COLMAP binary model images.bin, or None.
+
+    COLMAP's mapper writes binary models by default: images.bin opens
+    with the registered image count as a little-endian unsigned
+    64-bit integer, the same fact the orchestrator reads from its own
+    work folder. (VALIDATION.md used to claim a standard-library
+    script cannot read the binary model; it can, and this does.)
+    """
+    try:
+        with open(images_bin, "rb") as handle:
+            head = handle.read(8)
+    except OSError:
+        return None
+    if len(head) != 8:
+        return None
+    return struct.unpack("<Q", head)[0]
+
+
 def find_number(data: object, names: tuple[str, ...]) -> float | None:
     """First numeric value whose key is in names, searching nested dicts."""
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in names and isinstance(value, (int, float)):
+            if key in names and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool):
                 return float(value)
         for value in data.values():
             found = find_number(value, names)
             if found is not None:
                 return found
+    return None
+
+
+def summary_number(metadata: object, name: str) -> float | None:
+    """A number from quality_checks.summary only, or None.
+
+    find_number searches the whole metadata dict in key order, so a
+    top-level key with the same name (mesh_vertex_count is both a
+    top-level count and a Phase 4 summary key) shadows the summary
+    value: a cross-check written against the summary silently reads
+    the top level instead, and a divergence between the two records
+    goes undetected. Cross-checks that mean the summary must look
+    there explicitly, which is what this does. Booleans are not
+    numbers here (isinstance(True, int) is True in Python).
+    """
+    if not isinstance(metadata, dict):
+        return None
+    quality = metadata.get("quality_checks")
+    if not isinstance(quality, dict):
+        return None
+    summary = quality.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    value = summary.get(name)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
     return None
 
 
@@ -395,10 +442,16 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
     rate_detail = ""
     if work_dir is not None:
         for sparse_model in sorted((work_dir / "scene" / "sparse").glob("*")):
-            images_txt = sparse_model / "images.txt"
-            if images_txt.is_file():
-                registered = count_colmap_registered_images(images_txt)
-                if registered is not None and frames:
+            registered = None
+            images_bin = sparse_model / "images.bin"
+            if images_bin.is_file():
+                registered = count_colmap_registered_images_bin(images_bin)
+            if registered is None:
+                images_txt = sparse_model / "images.txt"
+                if images_txt.is_file():
+                    registered = count_colmap_registered_images(images_txt)
+            if registered is not None:
+                if frames:
                     rate = 100.0 * registered / frames
                     rate_detail = f"{registered} of {frames} images registered"
                 break
@@ -517,16 +570,27 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             # (quality_checks.summary.mesh_vertex_count and
             # mesh_face_count). Two records of the same file that
             # disagree are a warn, never a silent pass.
-            summary_vertices = find_number(metadata, ("mesh_vertex_count",))
-            summary_faces = find_number(metadata, ("mesh_face_count",))
+            summary_vertices = summary_number(metadata, "mesh_vertex_count")
+            summary_faces = summary_number(metadata, "mesh_face_count")
+            top_vertices = metadata.get("mesh_vertex_count") if metadata else None
+            top_faces = metadata.get("mesh_face_count") if metadata else None
+            if not isinstance(top_vertices, (int, float)) or isinstance(top_vertices, bool):
+                top_vertices = None
+            if not isinstance(top_faces, (int, float)) or isinstance(top_faces, bool):
+                top_faces = None
             mismatch = (
                 (summary_vertices is not None and int(summary_vertices) != vertices)
                 or (summary_faces is not None and int(summary_faces) != faces)
+                or (top_vertices is not None and int(top_vertices) != vertices)
+                or (top_faces is not None and int(top_faces) != faces)
             )
             if mismatch:
                 detail += (
-                    f" (Phase 4 summary says {summary_vertices} vertices, "
-                    f"{summary_faces} faces: mismatch)"
+                    f" (counts disagree: Phase 4 summary says "
+                    f"{summary_vertices} vertices, {summary_faces} faces; "
+                    f"top level says {top_vertices} vertices, {top_faces} "
+                    f"faces; the PLY header says {vertices} vertices, "
+                    f"{faces} faces)"
                 )
             # Cross-check against Phase 7's mesh_cleanup record
             # (branch phase7-cleanup, commit 086bfb3): on a run where
@@ -625,13 +689,26 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                     candidate = Path(str(entry))
                     if not candidate.is_absolute():
                         candidate = output_dir / candidate
+                    elif not candidate.is_file():
+                        # An absolute path recorded on the machine that
+                        # ran the pipeline: on any other machine (or a
+                        # moved output folder) resolve it against this
+                        # output folder's segmentation directory, where
+                        # the file actually lives.
+                        portable = output_dir / "segmentation" / candidate.name
+                        if portable.is_file():
+                            candidate = portable
                     if not candidate.is_file():
                         missing_listed.append(str(entry))
             # Cross-check against Phase 4's summary counts (commit
             # 8d568a1): segmentation_expected_objects and
             # segmentation_present_objects under quality_checks.summary.
-            expected_objects = find_number(metadata, ("segmentation_expected_objects",))
-            present_objects = find_number(metadata, ("segmentation_present_objects",))
+            expected_objects = summary_number(metadata, "segmentation_expected_objects")
+            if expected_objects is None:
+                expected_objects = find_number(metadata, ("segmentation_expected_objects",))
+            present_objects = summary_number(metadata, "segmentation_present_objects")
+            if present_objects is None:
+                present_objects = find_number(metadata, ("segmentation_present_objects",))
             count_conflict = None
             if (
                 expected_objects is not None
