@@ -302,10 +302,9 @@ across one worker process per core, and does the centroid,
 distance and filtering work in numpy. Results are identical to
 the pure-Python implementation (same keep lists, same metadata,
 same output bytes; this is pinned by tests in
-`tests/test_orchestrator.py`). The Gaussian Opacity Fields
-project's own requirements include numpy and scipy, so the
-environment used to run the pipeline on the target machine is
-expected to provide both already; and if it does not, the
+`tests/test_orchestrator.py`). The NeRFICG framework environment
+used to run the pipeline on the target machine includes numpy
+and scipy already; and if it does not, the
 fallback below applies automatically, so a missing package can
 never break a run.
 
