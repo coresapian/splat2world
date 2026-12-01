@@ -293,6 +293,19 @@ def _align(generated_vertices, measured_vertices, max_points: int = 20000):
     Returns (scale, 4x4 matrix as nested lists, mean_residual,
     median_residual) with residuals measured on the measured points
     against the aligned generated points (nearest neighbour).
+
+    Scoring builds its nearest-neighbour tree on the aligned
+    generated SAMPLE (the same points the ICP refined, at most
+    ``max_points`` of them), not on every generated vertex: a
+    512-tier generation can return millions of vertices, and
+    rebuilding a full-resolution tree for each of the 24 rotations
+    made the per-object cost grow with the generated mesh size
+    (measured on the village instances: the third object spent
+    over ten minutes in this stage while the first two, with
+    smaller generations, took about two and a half minutes each
+    end to end). The sample is the point set the alignment itself
+    was fitted on, so the score stays the fitted alignment's own
+    residual.
     """
     import numpy as np
     import open3d as o3d
@@ -332,10 +345,12 @@ def _align(generated_vertices, measured_vertices, max_points: int = 20000):
             o3d.pipelines.registration.ICPConvergenceCriteria(
                 max_iteration=60),
         )
-        aligned = (result.transformation[:3, :3] @ source_full.T).T \
+        aligned_sample = (
+            result.transformation[:3, :3] @ source_sample.T).T \
             + result.transformation[:3, 3]
         tree = o3d.geometry.KDTreeFlann(
-            o3d.geometry.PointCloud(o3d.utility.Vector3dVector(aligned)))
+            o3d.geometry.PointCloud(
+                o3d.utility.Vector3dVector(aligned_sample)))
         distances = np.empty(len(target))
         for i, point in enumerate(target):
             _k, _idx, dist2 = tree.search_knn_vector_3d(point, 1)
