@@ -21,8 +21,11 @@ with --extent-mode:
   is derived from the cameras and the splat (see subject_extent): the
   least-squares convergence point of the camera forward rays, the
   inner half of the opacity-filtered splat means by distance to that
-  point, and that core's per-axis 1st-99th percentile range. The voxel
-  length is the box's largest side / 512, and fusion integrates only
+  point, and that core's per-axis 1st-99th percentile range, expanded
+  on every side by a margin of one eighth of the core extent (see
+  subject_extent: the tight percentile box clips a subject whose own
+  frame is tilted against the world axes). The voxel length is the
+  expanded box's largest side / 512, and fusion integrates only
   depth samples whose back-projected point falls inside the box
   (expanded by the truncation distance), so the fine voxel is spent on
   the subject instead of the whole terrain. Deriving from the whole
@@ -157,8 +160,44 @@ def focal_point(centres, forwards):
         return centres.mean(axis=0)
 
 
+SUBJECT_BOX_MARGIN_FRACTION = 0.125
+
+
+def subject_margin(core_extent,
+                   fraction=SUBJECT_BOX_MARGIN_FRACTION):
+    """Per-side margin (world units) added to the subject core box.
+
+    The margin is a stated fraction of the core extent (the tight
+    box's largest side), the same on every side and every axis, so a
+    subject tilted against the world axes gains cover uniformly.
+    """
+    return float(fraction) * float(core_extent)
+
+
+def expand_box(box_min, box_max, margin):
+    """(box_min, box_max) grown by margin on every side."""
+    import numpy as np
+
+    margin = float(margin)
+    return (np.asarray(box_min, dtype=np.float64) - margin,
+            np.asarray(box_max, dtype=np.float64) + margin)
+
+
+def margin_from_expanded_extent(
+        expanded_extent, fraction=SUBJECT_BOX_MARGIN_FRACTION):
+    """Recover the per-side margin from an expanded extent.
+
+    The expanded box's largest side is the core extent plus two
+    margins, and the margin is a fraction of the core extent, so the
+    margin is fraction / (1 + 2 * fraction) of the expanded extent.
+    """
+    fraction = float(fraction)
+    return fraction * float(expanded_extent) / (1.0 + 2.0 * fraction)
+
+
 def subject_extent(centres, forwards, means, opacities=None,
-                   opacity_threshold=0.5):
+                   opacity_threshold=0.5,
+                   margin_fraction=SUBJECT_BOX_MARGIN_FRACTION):
     """Subject box for a capture: (box_min, box_max, extent, focal).
 
     The subject is what the capture looks at. The focal point is the
@@ -167,9 +206,23 @@ def subject_extent(centres, forwards, means, opacities=None,
     point (distance at or below the median distance), restricted to
     means whose opacity reaches the fusion threshold when opacities
     are given, exactly the filter robust_extent in instance_recon.py
-    applies. The box is the core's per-axis 1st-99th percentile range,
-    the same robust percentile idiom as robust_extent; extent is the
-    box's largest side.
+    applies. The core box is the core's per-axis 1st-99th percentile
+    range, the same robust percentile idiom as robust_extent.
+
+    The returned box is the core box expanded on every side by
+    subject_margin (margin_fraction of the core extent, one eighth by
+    default), and the returned extent is the EXPANDED box's largest
+    side, so the derived voxel length (extent / 512) is computed from
+    the expanded box. The margin exists because the tight percentile
+    box of an inner-half core clips the subject itself when the
+    subject's own frame is tilted against the world axes: measured on
+    the DJI village scene (RESULTS11 in the prop prototype record),
+    the un-margined box contained only 91.0% of the tower's slab rim
+    circle and left everything below the slab's local z -0.43 outside
+    the fused region, while a margin of one sixteenth of the extent
+    already recovered every measured landmark circle in full. One
+    eighth doubles that measured minimum and keeps the derived voxel
+    at 0.0187 on that scene, well under the 0.05 the derivation targets.
 
     A whole-scene percentile range is not a substitute: on the DJI
     village scene robust_extent measures 109 units (voxel 0.213)
@@ -195,9 +248,12 @@ def subject_extent(centres, forwards, means, opacities=None,
         raise ValueError("subject core is empty")
     box_min = np.percentile(core, 1.0, axis=0)
     box_max = np.percentile(core, 99.0, axis=0)
+    core_extent = float((box_max - box_min).max())
+    if not math.isfinite(core_extent) or core_extent <= 0.0:
+        raise ValueError(f"subject extent is not usable: {core_extent}")
+    box_min, box_max = expand_box(
+        box_min, box_max, subject_margin(core_extent, margin_fraction))
     extent = float((box_max - box_min).max())
-    if not math.isfinite(extent) or extent <= 0.0:
-        raise ValueError(f"subject extent is not usable: {extent}")
     return box_min, box_max, extent, focal
 
 
@@ -442,6 +498,14 @@ def main(argv: list[str] | None = None) -> int:
         "scene_extent": extent,
         "extent_mode": voxel_mode,
         "subject_extent": subject_extent_value,
+        "subject_box_margin_fraction": (
+            SUBJECT_BOX_MARGIN_FRACTION if subject_box is not None
+            else None
+        ),
+        "subject_box_margin": (
+            margin_from_expanded_extent(subject_extent_value)
+            if subject_box is not None else None
+        ),
         "subject_box_min": (
             subject_box[0].tolist() if subject_box is not None else None
         ),

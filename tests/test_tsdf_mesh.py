@@ -166,6 +166,55 @@ class SubjectExtentTests(unittest.TestCase):
         self.assertAlmostEqual(extent2, extent, places=9)
 
 
+class SubjectMarginTests(unittest.TestCase):
+    """The subject box margin: pure arithmetic plus the derivation."""
+
+    def test_margin_is_the_stated_fraction_of_the_core_extent(self):
+        self.assertEqual(tsdf_mesh.SUBJECT_BOX_MARGIN_FRACTION, 0.125)
+        self.assertEqual(tsdf_mesh.subject_margin(8.0), 1.0)
+        self.assertEqual(tsdf_mesh.subject_margin(8.0, 0.25), 2.0)
+        self.assertEqual(tsdf_mesh.subject_margin(8.0, 0.0), 0.0)
+
+    def test_expand_box_grows_every_side_by_the_margin(self):
+        np = _working_numpy()
+        if np is None:
+            self.skipTest("numpy is broken in this environment")
+        box_min, box_max = tsdf_mesh.expand_box(
+            np.array([0.0, -1.0, 2.0]), np.array([4.0, 1.0, 3.0]), 0.5)
+        self.assertTrue(np.allclose(box_min, [-0.5, -1.5, 1.5]))
+        self.assertTrue(np.allclose(box_max, [4.5, 1.5, 3.5]))
+
+    def test_margin_round_trips_through_the_expanded_extent(self):
+        # Largest side 8.0, fraction 1/8: margin 1.0, expanded 10.0,
+        # and the recovery helper returns the same 1.0.
+        expanded = 8.0 + 2.0 * tsdf_mesh.subject_margin(8.0)
+        self.assertEqual(expanded, 10.0)
+        self.assertAlmostEqual(
+            tsdf_mesh.margin_from_expanded_extent(expanded), 1.0)
+
+    def test_subject_extent_returns_the_expanded_box(self):
+        np = _working_numpy()
+        if np is None:
+            self.skipTest("numpy is broken in this environment")
+        centres, forwards, means, opacities = \
+            SubjectExtentTests()._scene(np)
+        tight_min, tight_max, tight_extent, _ = tsdf_mesh.subject_extent(
+            centres, forwards, means, opacities, opacity_threshold=0.5,
+            margin_fraction=0.0)
+        box_min, box_max, extent, _ = tsdf_mesh.subject_extent(
+            centres, forwards, means, opacities, opacity_threshold=0.5)
+        margin = tsdf_mesh.subject_margin(tight_extent)
+        self.assertTrue(np.allclose(box_min, tight_min - margin))
+        self.assertTrue(np.allclose(box_max, tight_max + margin))
+        # The returned extent is the expanded box's largest side, so
+        # the subject-mode voxel derivation uses the expanded box.
+        self.assertAlmostEqual(extent, tight_extent + 2.0 * margin)
+        voxel, used = tsdf_mesh.resolve_voxel_length(
+            0.0, "subject", 160.0, extent)
+        self.assertEqual(used, "subject")
+        self.assertAlmostEqual(voxel, extent / 512.0)
+
+
 class ResolveVoxelLengthTests(unittest.TestCase):
     """Pure arithmetic: these run in every environment."""
 
