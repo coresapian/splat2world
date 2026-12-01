@@ -354,13 +354,31 @@ def _align(generated_vertices, measured_vertices, max_points: int = 20000):
     )
 
 
-def _mesh_depths(mesh, view):
-    """Depth map of one mesh from one posed view, by raycasting."""
-    import numpy as np
+def _raycasting_scene(mesh):
+    """Raycasting scene for one mesh, built once and reused per view.
+
+    Building the scene builds a bounding-volume hierarchy over every
+    triangle; rebuilding it for every view of the same mesh wasted
+    that work on every call (measured on the village instances: the
+    verification loop alone rebuilt each scene once per observed
+    view).
+    """
     import open3d as o3d
 
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+    return scene
+
+
+def _mesh_depths(scene, view):
+    """Depth map of one mesh from one posed view, by raycasting.
+
+    ``scene`` is a raycasting scene prepared by
+    :func:`_raycasting_scene` for the mesh being rendered.
+    """
+    import numpy as np
+    import open3d as o3d
+
     K = view["K"]
     world_to_cam = view["world_to_cam"]
     cam_to_world = np.linalg.inv(world_to_cam)
@@ -522,8 +540,9 @@ def main(argv: list[str] | None = None) -> int:
             # Conditioning view: the observed view where the measured
             # mesh projects largest.
             best_view, best_area, best_box = None, -1, None
+            measured_scene = _raycasting_scene(measured)
             for view in _resolve_views(entry["views_seen"], views):
-                depth = _mesh_depths(measured, view)
+                depth = _mesh_depths(measured_scene, view)
                 ys, xs = np.nonzero(depth > 0)
                 if len(xs) == 0:
                     continue
@@ -580,9 +599,10 @@ def main(argv: list[str] | None = None) -> int:
 
             # Verification: depth agreement from every observed view.
             agreements = []
+            completed_scene = _raycasting_scene(completed)
             for view in _resolve_views(entry["views_seen"], views):
-                measured_depth = _mesh_depths(measured, view)
-                completed_depth = _mesh_depths(completed, view)
+                measured_depth = _mesh_depths(measured_scene, view)
+                completed_depth = _mesh_depths(completed_scene, view)
                 agreement = depth_agreement(
                     measured_depth, completed_depth, tolerance)
                 if agreement is not None:
