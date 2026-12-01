@@ -96,7 +96,7 @@ every run of that branch, real or dry, writes the key.
 | `mesh_route` | string | how the high-quality mesh was produced: TSDF depth fusion (gsplat rendered depths, Open3D ScalableTSDFVolume) | always |
 | `image_scale_factor` | number | training image scale factor for the Colmap dataset (`0.5` = half size). Replaces the pre-FasterGS `resolution` key | always |
 | `depth_opacity_threshold` | number | TSDF stage opacity mask threshold | always |
-| `tsdf_voxel_length` | number | TSDF stage voxel length setting (`0.0` = derived from scene extent) | always |
+| `tsdf_voxel_length` | number | TSDF stage voxel length setting (`0.0` = derived automatically from the subject extent; see tsdf_mesh.py `--extent-mode`) | always |
 | `fps` | number | frames per second extracted from video inputs (ffmpeg `fps=` filter). Phase 8 fix: the base used this parameter but never recorded it before this branch | always (Phase 8 and later; absent in pre Phase 8 files) |
 | `seed_pos` | string | collision seed point, `"x,y,z"` in metres, the splat-transform `--seed-pos` value. Default `"0,1.6,0"` (eye height, for interiors). This is the plan's seed point, and it is recorded | always |
 | `voxel_size` | number | collision voxel size, metres | always |

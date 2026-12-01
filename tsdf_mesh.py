@@ -12,10 +12,31 @@ splat was trained with, read with pycolmap, at the same image scale
 factor training used.
 
 Fusion uses Open3D's ScalableTSDFVolume. When --voxel-length is 0 (the
-default) the voxel length is derived from the measured scene extent
-(the largest spread of camera centres and splat means): extent / 512,
-with the truncation distance at 4x the voxel length. The values actually
-used are printed and written to a JSON record beside the output mesh.
+default) the voxel length is derived automatically, with the truncation
+distance at 4x the voxel length. Auto derivation has two modes, chosen
+with --extent-mode:
+
+- "subject" (the default): the extent comes from the subject region,
+  the part of the scene the capture actually looks at. The subject box
+  is derived from the cameras and the splat (see subject_extent): the
+  least-squares convergence point of the camera forward rays, the
+  inner half of the opacity-filtered splat means by distance to that
+  point, and that core's per-axis 1st-99th percentile range. The voxel
+  length is the box's largest side / 512, and fusion integrates only
+  depth samples whose back-projected point falls inside the box
+  (expanded by the truncation distance), so the fine voxel is spent on
+  the subject instead of the whole terrain. Deriving from the whole
+  splat extent instead put this scene's voxel at 0.311 units and fused
+  its central structure at 18 voxels across, with no edges left to
+  measure (RESULTS10 in the prop prototype record).
+- "scene": the previous behaviour, kept reachable on purpose. The
+  extent is the measured scene extent (the largest spread of camera
+  centres and splat means) and the voxel length is extent / 512, with
+  no restriction on which depth samples integrate.
+
+An explicit --voxel-length above 0 always wins over both modes and
+also integrates without restriction. The values actually used are
+printed and written to a JSON record beside the output mesh.
 
 This script is NOT standard-library only: it needs gsplat, Open3D,
 pycolmap and torch in the Python that runs it (the FasterGS
@@ -83,6 +104,120 @@ def _load_splat(path: Path):
     }
 
 
+def _as_view_matrix(matrix):
+    """4x4 float64 view matrix from a pycolmap cam_from_world matrix.
+
+    pycolmap's cam_from_world().matrix() returns a 3x4 matrix in
+    current versions; gsplat's rasterization asserts a 4x4 view
+    matrix, so the 3x4 form is padded into an identity 4x4 (the
+    identical fix instance_recon.py already carries). A 4x4 input is
+    returned unchanged; any other shape raises.
+    """
+    import numpy as np
+
+    result = np.asarray(matrix, dtype=np.float64)
+    if result.shape == (4, 4):
+        return result.copy()
+    if result.shape == (3, 4):
+        padded = np.eye(4, dtype=np.float64)
+        padded[:3, :4] = result
+        return padded
+    raise ValueError(
+        f"cam_from_world matrix has shape {result.shape}, expected "
+        "(3, 4) or (4, 4)"
+    )
+
+
+def focal_point(centres, forwards):
+    """Least-squares point closest to all camera forward rays.
+
+    The point a walkaround or orbit capture looks at: minimises the
+    sum of squared perpendicular distances to the ray from each camera
+    centre along its forward direction. Falls back to the mean camera
+    centre if the normal equations are singular (for example a single
+    camera, whose rays cannot define a convergence point).
+    """
+    import numpy as np
+
+    centres = np.asarray(centres, dtype=np.float64)
+    forwards = np.asarray(forwards, dtype=np.float64)
+    normal = np.zeros((3, 3))
+    rhs = np.zeros(3)
+    for centre, forward in zip(centres, forwards):
+        norm = float(np.linalg.norm(forward))
+        if not math.isfinite(norm) or norm <= 0.0:
+            continue
+        unit = forward / norm
+        projector = np.eye(3) - np.outer(unit, unit)
+        normal += projector
+        rhs += projector @ centre
+    try:
+        return np.linalg.solve(normal, rhs)
+    except np.linalg.LinAlgError:
+        return centres.mean(axis=0)
+
+
+def subject_extent(centres, forwards, means, opacities=None,
+                   opacity_threshold=0.5):
+    """Subject box for a capture: (box_min, box_max, extent, focal).
+
+    The subject is what the capture looks at. The focal point is the
+    forward rays' convergence point (focal_point). The subject core is
+    the inner half of the finite splat means by distance to the focal
+    point (distance at or below the median distance), restricted to
+    means whose opacity reaches the fusion threshold when opacities
+    are given, exactly the filter robust_extent in instance_recon.py
+    applies. The box is the core's per-axis 1st-99th percentile range,
+    the same robust percentile idiom as robust_extent; extent is the
+    box's largest side.
+
+    A whole-scene percentile range is not a substitute: on the DJI
+    village scene robust_extent measures 109 units (voxel 0.213)
+    because terrain fills the percentiles, while the subject core
+    measures about 9 units (voxel about 0.018).
+    """
+    import numpy as np
+
+    centres = np.asarray(centres, dtype=np.float64)
+    means = np.asarray(means, dtype=np.float64)
+    focal = focal_point(centres, forwards)
+    usable = means
+    if opacities is not None:
+        mask = np.asarray(opacities, dtype=np.float64) >= opacity_threshold
+        if bool(mask.any()):
+            usable = means[mask]
+    finite = usable[np.isfinite(usable).all(axis=1)]
+    if not len(finite):
+        raise ValueError("no finite splat means to derive a subject from")
+    distances = np.linalg.norm(finite - focal, axis=1)
+    core = finite[distances <= float(np.median(distances))]
+    if not len(core):
+        raise ValueError("subject core is empty")
+    box_min = np.percentile(core, 1.0, axis=0)
+    box_max = np.percentile(core, 99.0, axis=0)
+    extent = float((box_max - box_min).max())
+    if not math.isfinite(extent) or extent <= 0.0:
+        raise ValueError(f"subject extent is not usable: {extent}")
+    return box_min, box_max, extent, focal
+
+
+def resolve_voxel_length(voxel_length, extent_mode, scene_extent,
+                         subject_extent_value):
+    """(voxel_length, mode_used) for the fusion.
+
+    An explicit voxel length above 0 always wins, in either mode.
+    Otherwise "scene" derives from the whole scene extent and
+    "subject" from the subject extent, both as extent / 512.
+    """
+    if voxel_length > 0.0:
+        return float(voxel_length), "explicit"
+    if extent_mode == "scene":
+        return float(scene_extent) / 512.0, "scene"
+    if extent_mode == "subject":
+        return float(subject_extent_value) / 512.0, "subject"
+    raise ValueError(f"unknown extent mode: {extent_mode!r}")
+
+
 def _cameras(scene_dir: Path, scale_factor: float):
     """Undistorted COLMAP cameras + poses from the scene's sparse model.
 
@@ -113,7 +248,7 @@ def _cameras(scene_dir: Path, scale_factor: float):
              [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
-        world_to_cam = image.cam_from_world().matrix()
+        world_to_cam = _as_view_matrix(image.cam_from_world().matrix())
         views.append(
             {
                 "name": image.name,
@@ -138,7 +273,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-scale-factor", type=float, default=0.5)
     parser.add_argument("--opacity-threshold", type=float, default=0.5)
     parser.add_argument("--voxel-length", type=float, default=0.0,
-                        help="0 = derive from measured scene extent")
+                        help="0 = derive automatically (see --extent-mode); "
+                             "an explicit value always wins and integrates "
+                             "without a subject restriction")
+    parser.add_argument("--extent-mode", choices=("subject", "scene"),
+                        default="subject",
+                        help="auto derivation source when --voxel-length "
+                             "is 0: 'subject' (default) derives from the "
+                             "subject region and fuses only that region; "
+                             "'scene' is the previous whole-scene extent "
+                             "derivation with unrestricted fusion")
     args = parser.parse_args(argv)
 
     import numpy as np
@@ -154,22 +298,48 @@ def main(argv: list[str] | None = None) -> int:
           f"{splat['means'].shape[0]} Gaussians", flush=True)
 
     # Scene extent from camera centres and splat means: the measured
-    # size the voxel length is derived from.
+    # size of the whole scene, kept for the record and for the "scene"
+    # derivation mode.
     centres = []
+    forwards = []
     for view in views:
         rotation = view["world_to_cam"][:3, :3]
         translation = view["world_to_cam"][:3, 3]
         centres.append(-rotation.T @ translation)
+        forwards.append(rotation.T @ np.array([0.0, 0.0, 1.0]))
     centres_np = np.stack(centres)
     means_np = splat["means"].detach().cpu().numpy()
     all_points = np.concatenate([centres_np, means_np], axis=0)
     extent = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
     if not math.isfinite(extent) or extent <= 0.0:
         raise ValueError(f"scene extent is not usable: {extent}")
-    voxel_length = args.voxel_length if args.voxel_length > 0.0 else extent / 512.0
+
+    # Voxel derivation. The subject box is computed only when the
+    # derivation can use it (auto + subject mode); subject_box is not
+    # None exactly when fusion is restricted to the subject region.
+    subject_box = None
+    subject_extent_value = None
+    subject_focal = None
+    if args.voxel_length <= 0.0 and args.extent_mode == "subject":
+        opacities_np = splat["opacities"].detach().cpu().numpy()
+        box_min, box_max, subject_extent_value, subject_focal = \
+            subject_extent(
+                centres_np, np.stack(forwards), means_np, opacities_np,
+                opacity_threshold=args.opacity_threshold,
+            )
+        subject_box = (box_min, box_max)
+    voxel_length, voxel_mode = resolve_voxel_length(
+        args.voxel_length, args.extent_mode, extent, subject_extent_value
+    )
     sdf_trunc = 4.0 * voxel_length
     print(f"[tsdf_mesh] scene extent {extent:.3f}, voxel length "
-          f"{voxel_length:.5f}, truncation {sdf_trunc:.5f}", flush=True)
+          f"{voxel_length:.5f} (mode {voxel_mode}), truncation "
+          f"{sdf_trunc:.5f}", flush=True)
+    if subject_box is not None:
+        print(f"[tsdf_mesh] subject extent {subject_extent_value:.3f}, "
+              f"box min {np.round(subject_box[0], 3).tolist()}, max "
+              f"{np.round(subject_box[1], 3).tolist()}, focal "
+              f"{np.round(subject_focal, 3).tolist()}", flush=True)
 
     volume = o3d.pipelines.integration.ScalableTSDFVolume(
         voxel_length=voxel_length,
@@ -178,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     masked_pixels = 0
+    subject_masked_pixels = 0
     total_pixels = 0
     for index, view in enumerate(views):
         K_torch = torch.tensor(
@@ -203,13 +374,33 @@ def main(argv: list[str] | None = None) -> int:
         depth = _colours[0, ..., 0].detach().cpu().numpy()
         opacity = alphas[0, ..., 0].detach().cpu().numpy()
         valid = (opacity >= args.opacity_threshold) & (depth > 0.0)
+        if subject_box is not None:
+            # Subject mode: keep only depth samples whose
+            # back-projected world point falls inside the subject
+            # box, expanded by the truncation distance so surfaces on
+            # the box boundary keep their full truncation band.
+            rotation = view["world_to_cam"][:3, :3]
+            translation = view["world_to_cam"][:3, 3]
+            centre = -rotation.T @ translation
+            columns, rows = np.meshgrid(
+                np.arange(view["width"]), np.arange(view["height"]))
+            pixels = np.stack(
+                [columns, rows, np.ones_like(columns)], axis=-1)
+            rays = pixels @ np.linalg.inv(view["K"]).T
+            points = (rays * depth[..., None]) @ rotation.T + centre
+            inside = (
+                (points >= subject_box[0] - sdf_trunc).all(axis=-1)
+                & (points <= subject_box[1] + sdf_trunc).all(axis=-1)
+            )
+            subject_masked_pixels += int((valid & ~inside).sum())
+            valid &= inside
         masked_pixels += int((~valid).sum())
         total_pixels += int(valid.size)
         depth = np.where(valid, depth, 0.0).astype(np.float32)
 
         depth_image = o3d.geometry.Image(depth)
         extrinsic = np.eye(4)
-        extrinsic[:3, :4] = view["world_to_cam"]
+        extrinsic[:3, :4] = view["world_to_cam"][:3, :4]
         intrinsic = o3d.camera.PinholeCameraIntrinsic(
             view["width"], view["height"],
             view["K"][0, 0], view["K"][1, 1],
@@ -249,9 +440,21 @@ def main(argv: list[str] | None = None) -> int:
         "image_scale_factor": args.image_scale_factor,
         "opacity_threshold": args.opacity_threshold,
         "scene_extent": extent,
+        "extent_mode": voxel_mode,
+        "subject_extent": subject_extent_value,
+        "subject_box_min": (
+            subject_box[0].tolist() if subject_box is not None else None
+        ),
+        "subject_box_max": (
+            subject_box[1].tolist() if subject_box is not None else None
+        ),
+        "subject_focal_point": (
+            subject_focal.tolist() if subject_focal is not None else None
+        ),
         "voxel_length": voxel_length,
         "sdf_trunc": sdf_trunc,
         "masked_pixels": masked_pixels,
+        "subject_masked_pixels": subject_masked_pixels,
         "total_pixels": total_pixels,
         "vertex_count": vertices,
         "face_count": faces,

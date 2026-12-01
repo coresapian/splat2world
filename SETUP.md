@@ -131,9 +131,11 @@ depths are fused with Open3D's scalable TSDF volume into the
 high-quality mesh. The stage script is `tsdf_mesh.py` in this
 repository; it writes `<model>/tsdf/mesh.ply`, which the orchestrator
 exports as `geometry/high_quality_mesh.ply`. Voxel length and
-truncation are derived from the measured scene extent (extent / 512,
-truncation 4x) unless `--tsdf-voxel-length` pins them, and the values
-used are recorded in a JSON file beside the mesh.
+truncation are derived automatically from the subject extent
+(subject extent / 512, truncation 4x; the stage's `--extent-mode
+scene` restores the previous whole-scene extent derivation) unless
+`--tsdf-voxel-length` pins them, and the values used are recorded in
+a JSON file beside the mesh.
 
 Install: gsplat, Open3D and pycolmap go into the same framework
 environment as section 3 (the live run's environment), with the package

@@ -208,10 +208,10 @@ class Config:
     # pixel whose accumulated opacity is below this is treated as
     # unreliable and masked out of the fusion, the rule the live FasterGS
     # run's TSDF route was built with. tsdf_voxel_length = 0.0 means the
-    # TSDF script derives the voxel length from the measured scene extent
-    # (extent / 512, truncation 4x the voxel length) and records the
-    # values it used; a positive value pins the voxel length in scene
-    # units.
+    # TSDF script derives the voxel length automatically (subject
+    # extent / 512 by default, truncation 4x the voxel length; see
+    # tsdf_mesh.py's --extent-mode) and records the values it used; a
+    # positive value pins the voxel length in scene units.
     depth_opacity_threshold: float = 0.5
     tsdf_voxel_length: float = 0.0
     tsdf_script: Path | None = None
@@ -377,7 +377,7 @@ class Config:
             )
         if self.tsdf_voxel_length < 0.0:
             raise ValueError(
-                "tsdf_voxel_length must be zero (derive from scene extent) "
+                "tsdf_voxel_length must be zero (derive automatically) "
                 f"or positive, got {self.tsdf_voxel_length!r}"
             )
         if self.cleanup_outlier_sigma <= 0:
