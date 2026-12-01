@@ -134,7 +134,7 @@ class SubjectExtentTests(unittest.TestCase):
         if np is None:
             self.skipTest("numpy is broken in this environment")
         centres, forwards, means, opacities = self._scene(np)
-        box_min, box_max, extent, focal = tsdf_mesh.subject_extent(
+        box_min, box_max, _, extent, focal = tsdf_mesh.subject_extent(
             centres, forwards, means, opacities, opacity_threshold=0.5)
         # The whole-scene spread is about 160; the subject box must
         # come from the dense core around the focal point instead.
@@ -150,7 +150,7 @@ class SubjectExtentTests(unittest.TestCase):
         if np is None:
             self.skipTest("numpy is broken in this environment")
         centres, forwards, means, opacities = self._scene(np)
-        _, _, extent, _ = tsdf_mesh.subject_extent(
+        _, _, _, extent, _ = tsdf_mesh.subject_extent(
             centres, forwards, means, opacities, opacity_threshold=0.5)
         # A shell of far, nearly transparent Gaussians is below the
         # fusion threshold and must not move the subject box.
@@ -160,7 +160,7 @@ class SubjectExtentTests(unittest.TestCase):
         means2 = np.concatenate([means, shell])
         opacities2 = np.concatenate(
             [opacities, np.full(len(shell), 0.1)])
-        _, _, extent2, _ = tsdf_mesh.subject_extent(
+        _, _, _, extent2, _ = tsdf_mesh.subject_extent(
             centres, forwards, means2, opacities2,
             opacity_threshold=0.5)
         self.assertAlmostEqual(extent2, extent, places=9)
@@ -198,21 +198,32 @@ class SubjectMarginTests(unittest.TestCase):
             self.skipTest("numpy is broken in this environment")
         centres, forwards, means, opacities = \
             SubjectExtentTests()._scene(np)
-        tight_min, tight_max, tight_extent, _ = tsdf_mesh.subject_extent(
-            centres, forwards, means, opacities, opacity_threshold=0.5,
-            margin_fraction=0.0)
-        box_min, box_max, extent, _ = tsdf_mesh.subject_extent(
-            centres, forwards, means, opacities, opacity_threshold=0.5)
+        tight_min, tight_max, tight_extent, tight_expanded, _ = \
+            tsdf_mesh.subject_extent(
+                centres, forwards, means, opacities,
+                opacity_threshold=0.5, margin_fraction=0.0)
+        # With no margin the core and expanded extents coincide.
+        self.assertAlmostEqual(tight_expanded, tight_extent)
+        box_min, box_max, core_extent, expanded_extent, _ = \
+            tsdf_mesh.subject_extent(
+                centres, forwards, means, opacities,
+                opacity_threshold=0.5)
         margin = tsdf_mesh.subject_margin(tight_extent)
         self.assertTrue(np.allclose(box_min, tight_min - margin))
         self.assertTrue(np.allclose(box_max, tight_max + margin))
-        # The returned extent is the expanded box's largest side, so
-        # the subject-mode voxel derivation uses the expanded box.
-        self.assertAlmostEqual(extent, tight_extent + 2.0 * margin)
+        # Both extents are returned: the core extent is the tight
+        # box's largest side, the expanded extent is the returned
+        # (expanded) box's largest side.
+        self.assertAlmostEqual(core_extent, tight_extent)
+        self.assertAlmostEqual(
+            expanded_extent, tight_extent + 2.0 * margin)
+        # The subject-mode voxel derivation uses the CORE extent
+        # (decoupled from the margin), not the expanded box.
         voxel, used = tsdf_mesh.resolve_voxel_length(
-            0.0, "subject", 160.0, extent)
+            0.0, "subject", 160.0, core_extent)
         self.assertEqual(used, "subject")
-        self.assertAlmostEqual(voxel, extent / 512.0)
+        self.assertAlmostEqual(voxel, core_extent / 512.0)
+        self.assertNotAlmostEqual(voxel, expanded_extent / 512.0)
 
 
 class ResolveVoxelLengthTests(unittest.TestCase):
@@ -231,7 +242,8 @@ class ResolveVoxelLengthTests(unittest.TestCase):
         self.assertEqual(voxel, 160.0 / 512.0)
         self.assertEqual(used, "scene")
 
-    def test_subject_mode_derives_from_the_subject_extent(self):
+    def test_subject_mode_derives_from_the_subject_core_extent(self):
+        # The fourth argument is the subject CORE extent (unexpanded).
         voxel, used = tsdf_mesh.resolve_voxel_length(
             0.0, "subject", 160.0, 9.0)
         self.assertEqual(voxel, 9.0 / 512.0)
@@ -240,6 +252,64 @@ class ResolveVoxelLengthTests(unittest.TestCase):
     def test_unknown_mode_raises(self):
         with self.assertRaises(ValueError):
             tsdf_mesh.resolve_voxel_length(0.0, "bogus", 160.0, 9.0)
+
+
+class SubjectVoxelDecouplingTests(unittest.TestCase):
+    """The voxel derives from the core extent; the margin only
+    widens the fusion box. These pin the RESULTS12 decoupling: with
+    the voxel taken from the expanded box, the margin bought coverage
+    with resolution (0.0149 -> 0.0187 on the DJI village scene)."""
+
+    def test_voxel_is_the_core_extent_regardless_of_margin(self):
+        np = _working_numpy()
+        if np is None:
+            self.skipTest("numpy is broken in this environment")
+        centres, forwards, means, opacities = \
+            SubjectExtentTests()._scene(np)
+        cores = []
+        expanded = []
+        for fraction in (0.0, 0.125, 0.25):
+            _, _, core, exp, _ = tsdf_mesh.subject_extent(
+                centres, forwards, means, opacities,
+                opacity_threshold=0.5, margin_fraction=fraction)
+            cores.append(core)
+            expanded.append(exp)
+        # The margin never moves the core extent...
+        self.assertAlmostEqual(cores[0], cores[1])
+        self.assertAlmostEqual(cores[0], cores[2])
+        # ...while the expanded extent grows by two margins a side.
+        self.assertAlmostEqual(
+            expanded[1],
+            cores[0] + 2.0 * tsdf_mesh.subject_margin(cores[0], 0.125))
+        self.assertAlmostEqual(
+            expanded[2],
+            cores[0] + 2.0 * tsdf_mesh.subject_margin(cores[0], 0.25))
+        # So the subject-mode voxel is identical at every margin.
+        voxels = {
+            tsdf_mesh.resolve_voxel_length(0.0, "subject", 160.0, core)
+            for core in cores
+        }
+        self.assertEqual(len(voxels), 1)
+        voxel, used = voxels.pop()
+        self.assertEqual(used, "subject")
+        self.assertAlmostEqual(voxel, cores[0] / 512.0)
+
+    def test_voxel_extent_source_names_the_core_extent(self):
+        # The stage record's voxel_extent_source field is this
+        # mapping; every mode resolve_voxel_length can return must
+        # have a source name.
+        self.assertEqual(
+            tsdf_mesh.VOXEL_EXTENT_SOURCES["subject"],
+            "subject_core_extent")
+        self.assertEqual(
+            tsdf_mesh.VOXEL_EXTENT_SOURCES["scene"], "scene_extent")
+        self.assertEqual(
+            tsdf_mesh.VOXEL_EXTENT_SOURCES["explicit"], "explicit")
+        for args in ((0.5, "subject", 160.0, 9.0),
+                     (0.0, "scene", 160.0, 9.0),
+                     (0.0, "subject", 160.0, 9.0)):
+            _, used = tsdf_mesh.resolve_voxel_length(*args)
+            self.assertIn(used, tsdf_mesh.VOXEL_EXTENT_SOURCES)
 
 
 if __name__ == "__main__":

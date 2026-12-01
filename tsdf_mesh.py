@@ -25,10 +25,14 @@ with --extent-mode:
   on every side by a margin of one eighth of the core extent (see
   subject_extent: the tight percentile box clips a subject whose own
   frame is tilted against the world axes). The voxel length is the
-  expanded box's largest side / 512, and fusion integrates only
-  depth samples whose back-projected point falls inside the box
-  (expanded by the truncation distance), so the fine voxel is spent on
-  the subject instead of the whole terrain. Deriving from the whole
+  core box's largest side / 512, decoupled from the margin: fusion
+  integrates only depth samples whose back-projected point falls
+  inside the expanded box (expanded again by the truncation
+  distance), so the margin buys coverage while the fine voxel is
+  spent on the subject instead of the whole terrain. Deriving the
+  voxel from the expanded box instead coupled coverage to resolution
+  and cost the finer voxel the margin was meant to preserve
+  (RESULTS12 in the prop prototype record). Deriving from the whole
   splat extent instead put this scene's voxel at 0.311 units and fused
   its central structure at 18 voxels across, with no edges left to
   measure (RESULTS10 in the prop prototype record).
@@ -198,7 +202,9 @@ def margin_from_expanded_extent(
 def subject_extent(centres, forwards, means, opacities=None,
                    opacity_threshold=0.5,
                    margin_fraction=SUBJECT_BOX_MARGIN_FRACTION):
-    """Subject box for a capture: (box_min, box_max, extent, focal).
+    """Subject box for a capture.
+
+    Returns (box_min, box_max, core_extent, expanded_extent, focal).
 
     The subject is what the capture looks at. The focal point is the
     forward rays' convergence point (focal_point). The subject core is
@@ -211,9 +217,16 @@ def subject_extent(centres, forwards, means, opacities=None,
 
     The returned box is the core box expanded on every side by
     subject_margin (margin_fraction of the core extent, one eighth by
-    default), and the returned extent is the EXPANDED box's largest
-    side, so the derived voxel length (extent / 512) is computed from
-    the expanded box. The margin exists because the tight percentile
+    default): fusion is restricted to that expanded box. The two
+    extents are returned separately because they now have separate
+    jobs: the derived voxel length (core extent / 512) comes from the
+    UNEXPANDED core box, while coverage comes from the expanded box.
+    Deriving the voxel from the expanded box coupled the margin to
+    the resolution (measured on the DJI village scene, RESULTS12 in
+    the prop prototype record: margin one eighth raised the voxel
+    0.0149 to 0.0187, and the coarser mesh's fitted circles failed a
+    residual acceptance the finer mesh's candidates passed). The
+    margin exists because the tight percentile
     box of an inner-half core clips the subject itself when the
     subject's own frame is tilted against the world axes: measured on
     the DJI village scene (RESULTS11 in the prop prototype record),
@@ -253,24 +266,37 @@ def subject_extent(centres, forwards, means, opacities=None,
         raise ValueError(f"subject extent is not usable: {core_extent}")
     box_min, box_max = expand_box(
         box_min, box_max, subject_margin(core_extent, margin_fraction))
-    extent = float((box_max - box_min).max())
-    return box_min, box_max, extent, focal
+    expanded_extent = float((box_max - box_min).max())
+    return box_min, box_max, core_extent, expanded_extent, focal
+
+
+# Which extent each voxel derivation mode divides by 512, named as
+# the stage record's voxel_extent_source value. Subject mode derives
+# from the subject CORE extent (unexpanded), decoupled from the
+# fusion box margin.
+VOXEL_EXTENT_SOURCES = {
+    "explicit": "explicit",
+    "scene": "scene_extent",
+    "subject": "subject_core_extent",
+}
 
 
 def resolve_voxel_length(voxel_length, extent_mode, scene_extent,
-                         subject_extent_value):
+                         subject_core_extent):
     """(voxel_length, mode_used) for the fusion.
 
     An explicit voxel length above 0 always wins, in either mode.
     Otherwise "scene" derives from the whole scene extent and
-    "subject" from the subject extent, both as extent / 512.
+    "subject" from the subject CORE extent (the unexpanded subject
+    box's largest side), both as extent / 512. The expanded subject
+    box restricts which samples fuse; it never sets the voxel.
     """
     if voxel_length > 0.0:
         return float(voxel_length), "explicit"
     if extent_mode == "scene":
         return float(scene_extent) / 512.0, "scene"
     if extent_mode == "subject":
-        return float(subject_extent_value) / 512.0, "subject"
+        return float(subject_core_extent) / 512.0, "subject"
     raise ValueError(f"unknown extent mode: {extent_mode!r}")
 
 
@@ -374,26 +400,30 @@ def main(argv: list[str] | None = None) -> int:
     # derivation can use it (auto + subject mode); subject_box is not
     # None exactly when fusion is restricted to the subject region.
     subject_box = None
-    subject_extent_value = None
+    subject_core_extent = None
+    subject_expanded_extent = None
     subject_focal = None
     if args.voxel_length <= 0.0 and args.extent_mode == "subject":
         opacities_np = splat["opacities"].detach().cpu().numpy()
-        box_min, box_max, subject_extent_value, subject_focal = \
+        box_min, box_max, subject_core_extent, \
+            subject_expanded_extent, subject_focal = \
             subject_extent(
                 centres_np, np.stack(forwards), means_np, opacities_np,
                 opacity_threshold=args.opacity_threshold,
             )
         subject_box = (box_min, box_max)
     voxel_length, voxel_mode = resolve_voxel_length(
-        args.voxel_length, args.extent_mode, extent, subject_extent_value
+        args.voxel_length, args.extent_mode, extent, subject_core_extent
     )
     sdf_trunc = 4.0 * voxel_length
     print(f"[tsdf_mesh] scene extent {extent:.3f}, voxel length "
           f"{voxel_length:.5f} (mode {voxel_mode}), truncation "
           f"{sdf_trunc:.5f}", flush=True)
     if subject_box is not None:
-        print(f"[tsdf_mesh] subject extent {subject_extent_value:.3f}, "
-              f"box min {np.round(subject_box[0], 3).tolist()}, max "
+        print(f"[tsdf_mesh] subject core extent "
+              f"{subject_core_extent:.3f}, expanded extent "
+              f"{subject_expanded_extent:.3f}, box min "
+              f"{np.round(subject_box[0], 3).tolist()}, max "
               f"{np.round(subject_box[1], 3).tolist()}, focal "
               f"{np.round(subject_focal, 3).tolist()}", flush=True)
 
@@ -497,15 +527,18 @@ def main(argv: list[str] | None = None) -> int:
         "opacity_threshold": args.opacity_threshold,
         "scene_extent": extent,
         "extent_mode": voxel_mode,
-        "subject_extent": subject_extent_value,
+        "subject_extent": subject_expanded_extent,
+        "subject_core_extent": subject_core_extent,
+        "subject_expanded_extent": subject_expanded_extent,
         "subject_box_margin_fraction": (
             SUBJECT_BOX_MARGIN_FRACTION if subject_box is not None
             else None
         ),
         "subject_box_margin": (
-            margin_from_expanded_extent(subject_extent_value)
+            (subject_expanded_extent - subject_core_extent) / 2.0
             if subject_box is not None else None
         ),
+        "voxel_extent_source": VOXEL_EXTENT_SOURCES[voxel_mode],
         "subject_box_min": (
             subject_box[0].tolist() if subject_box is not None else None
         ),
