@@ -222,15 +222,34 @@ def proximity_edges(instances, proximity_distance: float):
     # pair's closest distance. The naive all-pairs version of this
     # (one tree query per instance pair) is quadratic in the
     # instance count and does not finish on a full scene: 4,039
-    # instances is about 8.1 million pairs. The neighbour search
-    # returns exactly the pairs whose closest distance is within
-    # the threshold, which is the same edge set.
+    # instances is about 8.1 million pairs.
+    #
+    # Two bounds keep the neighbour search itself finite. First,
+    # each instance's points are thinned to one point per voxel of
+    # a grid with cell = proximity distance / 4 before the search:
+    # at the full lifted density a single point can have hundreds
+    # of neighbours inside the radius and the neighbour lists of a
+    # whole scene do not fit in memory (a full-scene run was
+    # OOM-killed at 47 GB this way). Thinning makes the reported
+    # distance an upper bound on the true closest distance, off by
+    # at most about a cell diagonal; the graph feeds a soft
+    # coloring, where that slack is acceptable, and the thinning is
+    # recorded here rather than hidden. Second, the ball queries
+    # run in chunks and are aggregated immediately, so peak memory
+    # tracks one chunk's neighbour lists, not the whole scene's.
+    cell = proximity_distance / 4.0 if proximity_distance > 0 else 0.0
     all_points = []
     owners = []
     for index, instance in enumerate(instances):
         points = np.asarray(instance["points"], dtype=np.float64)
         if not len(points):
             continue
+        if cell > 0:
+            keys = np.floor(points / cell).astype(np.int64)
+            _unique, first = np.unique(
+                keys, axis=0, return_index=True
+            )
+            points = points[np.sort(first)]
         all_points.append(points)
         owners.append(np.full(len(points), index, dtype=np.int64))
     if not all_points:
@@ -238,23 +257,27 @@ def proximity_edges(instances, proximity_distance: float):
     all_points = np.concatenate(all_points, axis=0)
     owners = np.concatenate(owners, axis=0)
     tree = cKDTree(all_points)
-    neighbour_lists = tree.query_ball_point(
-        all_points, r=proximity_distance, workers=-1
-    )
     closest: dict[tuple[int, int], float] = {}
-    for point_index, neighbours in enumerate(neighbour_lists):
-        a = int(owners[point_index])
-        for other in neighbours:
-            if other == point_index:
-                continue
-            b = int(owners[other])
-            if a == b:
-                continue
-            pair = (a, b) if a < b else (b, a)
-            delta = all_points[point_index] - all_points[other]
-            distance = float(np.sqrt(delta @ delta))
-            if pair not in closest or distance < closest[pair]:
-                closest[pair] = distance
+    chunk = 65536
+    for start in range(0, len(all_points), chunk):
+        stop = min(start + chunk, len(all_points))
+        neighbour_lists = tree.query_ball_point(
+            all_points[start:stop], r=proximity_distance, workers=-1
+        )
+        for offset, neighbours in enumerate(neighbour_lists):
+            point_index = start + offset
+            a = int(owners[point_index])
+            for other in neighbours:
+                if other == point_index:
+                    continue
+                b = int(owners[other])
+                if a == b:
+                    continue
+                pair = (a, b) if a < b else (b, a)
+                delta = all_points[point_index] - all_points[other]
+                distance = float(np.sqrt(delta @ delta))
+                if pair not in closest or distance < closest[pair]:
+                    closest[pair] = distance
     edges = [
         {
             "a": a,
@@ -803,6 +826,14 @@ def main(argv: list[str] | None = None) -> int:
             if instance_index is not None:
                 instance_map[id_map == mask_id] = instance_index
         instance_id_maps.append(instance_map)
+
+    # The mask records' point sets and voxel sets are dead weight
+    # from here on (instances hold their own concatenated points);
+    # drop the references before the graph and fusion phases, which
+    # are the memory-heavy ones.
+    for record in mask_records:
+        record["points"] = None
+        record["voxel_set"] = None
 
     # Proximity graph + coloring (pure helpers above).
     subsampled = []
