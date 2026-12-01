@@ -448,6 +448,8 @@ Point the orchestrator at the checkout with `--trellis2-repo` and at the environ
 
 Hardware, plainly: Microsoft states a graphics card with at least 24 GB of memory is necessary and has verified only A100 and H100 cards. On a 16 GB card the 512 resolution tier (`--completion-pipeline-tier 512`, the default) is the only tier expected to fit; prove it on one object (`--completion-max-objects 1`) before a full batch.
 
+Verified on a 16 GB card (RTX 4060 Ti, 2026-12-01, full 46-object village batch at the 512 tier, 45 completed): the vendor setup script installs unpinned dependencies, and three adjustments were needed in the TRELLIS.2 environment. Pin `transformers` to 4.57.x (with 5.x the vendor DINOv3 feature extractor fails, because the model's layer layout changed). Install `xformers` and run with the environment variable `SPARSE_ATTN_BACKEND` set to `xformers`: the sparse-attention default is flash-attention, its build is the fragile one, and the sparse config does not accept the `sdpa` backend that the dense attention accepts through `ATTN_BACKEND`. CuMesh needs newer CUDA headers than a 12.1 toolkit ships (the CUDA 12.8 CCCL headers overlaid on the local toolkit worked), and nvdiffrec needs the toolkit's stub `libcuda` directory on the library path. Full run record: `proof/trellis2-completion-results.md`.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |
