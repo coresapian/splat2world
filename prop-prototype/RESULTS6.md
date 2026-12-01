@@ -293,6 +293,18 @@ object only, 150,000 samples each way unless stated:
   The spec does not resolve whether the render gate keeps veto power in that situation.
   Until it is decided, the render gate stands and a prop in this situation does not ship.
 
+  **DECIDED (David, 2026-11-30, button pick: "Ship prop 6: measured gates rule, render
+  gate becomes advisory")**: when every measured gate passes, the render/feature check
+  is advisory. A failed render read is recorded in the prop's metadata as a named
+  warning (for prop 6: "render: core top reads soft from above, profile matches the
+  original bin for bin") and does not block shipping. The render check is still run and
+  still reported for every prop; it keeps veto power only when at least one measured
+  gate also fails, in which case the fallback rule applies as before. Under this rule
+  **prop 6 SHIPS**: deliverables are `prop6_cage.ply`, `prop6_subdivided.ply`, and
+  `prop6_metadata.json` in this folder (plus `prop6_cage.blend` on the Mac). The
+  earlier statements in this file that prop 6 does not ship record the position before
+  this decision and are superseded by it.
+
 **Fallback rule.** If any gate fails, the subprocess returns the Phase 7 cleaned raw segment
 mesh for that object, with the failed scores recorded in metadata, instead of a subdivided
 prop. Iterations 1-5 all shipped the fallback under this rule; iteration 6 is the first run
