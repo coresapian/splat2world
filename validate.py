@@ -195,25 +195,30 @@ def parse_glb_mesh_counts(path: Path) -> dict | None:
     accessor count divided by 3 is the face count.
     """
     try:
-        raw = path.read_bytes()
+        file_size = path.stat().st_size
+        with open(path, "rb") as handle:
+            header = handle.read(20)
+            if len(header) < 20 or header[:4] != b"glTF":
+                return None
+            version, declared_length = struct.unpack("<II", header[4:12])
+            if version != 2 or declared_length != file_size:
+                return None
+            json_length, json_type = struct.unpack("<I4s", header[12:20])
+            if json_type != b"JSON":
+                return None
+            document_raw = handle.read(json_length)
+            bin_offset = 20 + json_length
+            if bin_offset + 8 > file_size:
+                return None
+            handle.seek(bin_offset)
+            bin_header = handle.read(8)
     except OSError:
         return None
-    if len(raw) < 20 or raw[:4] != b"glTF":
-        return None
-    version, declared_length = struct.unpack("<II", raw[4:12])
-    if version != 2 or declared_length != len(raw):
-        return None
-    json_length, json_type = struct.unpack("<I4s", raw[12:20])
-    if json_type != b"JSON":
-        return None
     try:
-        document = json.loads(raw[20 : 20 + json_length])
+        document = json.loads(document_raw)
     except (ValueError, UnicodeDecodeError):
         return None
-    bin_offset = 20 + json_length
-    if bin_offset + 8 > len(raw):
-        return None
-    _bin_length, bin_type = struct.unpack("<I4s", raw[bin_offset : bin_offset + 8])
+    _bin_length, bin_type = struct.unpack("<I4s", bin_header)
     if bin_type != b"BIN\x00":
         return None
     try:
@@ -227,7 +232,7 @@ def parse_glb_mesh_counts(path: Path) -> dict | None:
         "vertices": vertices,
         "faces": index_count // 3,
         "declared_length": declared_length,
-        "file_size": len(raw),
+        "file_size": file_size,
     }
 
 

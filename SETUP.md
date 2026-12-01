@@ -120,7 +120,7 @@ ls <path-to-NeRFICG-clone>/train.py <path-to-NeRFICG-clone>/src/Methods/FasterGS
 If either is missing, the clone is incomplete and the orchestrator will
 stop rather than run a partial pipeline.
 
-## 4. TSDF mesh stage (gsplat, Open3D, pycolmap)
+## 4. TSDF mesh stage (gsplat, Open3D, pycolmap, torch, plyfile)
 
 What it does here: the mesh. Depths are rendered from the trained splat
 itself with gsplat (its rasterizer returns expected depth and
@@ -135,16 +135,19 @@ truncation are derived from the measured scene extent (extent / 512,
 truncation 4x) unless `--tsdf-voxel-length` pins them, and the values
 used are recorded in a JSON file beside the mesh.
 
-Install: gsplat, Open3D and pycolmap go into the same framework
-environment as section 3 (the live run's environment), with the package
-manager that environment uses. Verify by importing all three in that
-environment's Python:
+Install: gsplat, Open3D, pycolmap, torch and plyfile go into the same
+framework environment as section 3 (the live run's environment), with
+the package manager that environment uses. Verify by importing all
+five in that environment's Python:
 
 ```
-python -c "import gsplat, open3d, pycolmap; print(gsplat.__version__, open3d.__version__)"
+python -c "import gsplat, open3d, pycolmap, torch, plyfile; print(gsplat.__version__, open3d.__version__)"
 ```
 
 This should print the two version strings without an import error.
+The orchestrator also checks these five imports in the configured
+Python before any stage runs, so a missing one fails the run in
+seconds rather than after training.
 
 ## 5. splat-transform
 

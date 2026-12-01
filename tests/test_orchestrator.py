@@ -1875,5 +1875,65 @@ class MeshCleanupFastPathTests(unittest.TestCase):
         self.assertEqual(outputs[0], outputs[1])
 
 
+
+
+class ReviewRemediationP1Tests(unittest.TestCase):
+    """Regression tests for the 2026-11-30 code review, Priority 1."""
+
+    def test_output_counts_unreadable_ply_records_none_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            # Neither exported PLY exists: _output_counts must record
+            # None counts, never raise, so metadata.json is written
+            # before ensure_quality_passed raises (review 2.1).
+            counts = orchestrator._output_counts(cfg)
+            self.assertIsNone(counts["gaussian_count"])
+            self.assertIsNone(counts["mesh_vertex_count"])
+            self.assertIsNone(counts["mesh_face_count"])
+            # And with a corrupt splat and a good mesh, only the
+            # corrupt side is None.
+            mesh_path = orchestrator.mesh_out_path(cfg)
+            mesh_path.parent.mkdir(parents=True, exist_ok=True)
+            write_binary_cube_ply(mesh_path)
+            splat_path = orchestrator.splat_out_path(cfg)
+            splat_path.parent.mkdir(parents=True, exist_ok=True)
+            splat_path.write_bytes(b"not a ply")
+            counts = orchestrator._output_counts(cfg)
+            self.assertIsNone(counts["gaussian_count"])
+            self.assertEqual(counts["mesh_vertex_count"], 8)
+
+    def test_check_tsdf_python_imports_missing_module_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            failed = unittest.mock.Mock(returncode=1, stderr="ModuleNotFoundError: No module named 'plyfile'", stdout="")
+            with unittest.mock.patch.object(orchestrator.subprocess, "run", return_value=failed):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    orchestrator.check_tsdf_python_imports(cfg)
+            self.assertIn("plyfile", str(caught.exception))
+
+    def test_check_tsdf_python_imports_ok_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            ok = unittest.mock.Mock(returncode=0, stderr="", stdout="")
+            with unittest.mock.patch.object(orchestrator.subprocess, "run", return_value=ok) as run:
+                orchestrator.check_tsdf_python_imports(cfg)
+            self.assertIn("plyfile", run.call_args[0][0][2])
+
+    def test_spike_on_main_body_does_not_shield_outlier_component(self):
+        # 20x20 main grid, one spike vertex 100 units out attached to
+        # it, and a separate 4x4 component 50 units away. The spike
+        # must not inflate the component threshold (review 2.4): the
+        # separate component is dropped as an outlier.
+        main = grid_mesh(size=20)
+        positions = list(main[0]) + [(100.0, 10.0, 0.0)]
+        faces = list(main[1]) + [(0, 1, len(main[0]))]
+        mid = grid_mesh(origin=(50.0, 0.0, 0.0), size=4)
+        positions, faces = combine((positions, faces), mid)
+        _keep_v, _keep_f, stats = clean_mesh(positions, faces)
+        self.assertEqual(stats["components_dropped_outlier"], 1)
+        self.assertEqual(stats["outlier_vertices_removed"], 17)
+
+
 if __name__ == "__main__":
     unittest.main()
