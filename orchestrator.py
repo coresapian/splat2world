@@ -73,9 +73,11 @@ A stage that exits non-zero, or an expected output file that does not
 appear, raises RuntimeError immediately. Nothing is substituted, skipped,
 or retried with a different tool.
 
-Standard library only. The external tools (COLMAP, ffmpeg, a Gaussian
-Opacity Fields checkout, VCAR when segmentation is requested, and
-splat-transform) are invoked as subprocesses
+The pipeline code is standard library only, except for the mesh
+cleanup fast path, which uses numpy and scipy when they are installed
+and falls back to the pure-Python implementation when they are not
+(see SETUP.md). The external tools (COLMAP, ffmpeg, a Gaussian
+Opacity Fields checkout, and splat-transform) are invoked as subprocesses
 and must already be installed on the machine that runs this script
 (the target machine is an RTX 4060 Ti 16 GB box; this file itself is
 platform-independent).
@@ -2252,20 +2254,41 @@ def _connected_components(vertex_count, faces):
     """Components of vertices joined by faces; isolated vertices alone."""
     parent = list(range(vertex_count))
 
-    def find(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
+    def find(a, parent=parent):
+        # Iterative find with full path compression. ``parent`` is bound
+        # as a default argument so lookups stay local. This changes only
+        # the internal shape of the union-find tree, never the partition:
+        # the returned groups are built by scanning vertices in increasing
+        # order, so each group is sorted and groups are ordered by their
+        # smallest vertex, regardless of which member is the tree root.
+        root = a
+        while parent[root] != root:
+            root = parent[root]
+        while parent[a] != root:
+            parent[a], a = root, parent[a]
+        return root
 
     for face in faces:
+        if not face:
+            continue
+        # ``first_root`` is exactly what find(face[0]) would return on
+        # each iteration of the original loop: after a union it is the
+        # root face[0] was just attached under, and after a non-union it
+        # is unchanged. Keeping it in a local avoids a redundant find.
+        first_root = find(face[0])
         for other in face[1:]:
-            ra, rb = find(face[0]), find(other)
-            if ra != rb:
-                parent[ra] = rb
+            other_root = find(other)
+            if first_root != other_root:
+                parent[first_root] = other_root
+                first_root = other_root
     groups = {}
     for vertex in range(vertex_count):
-        groups.setdefault(find(vertex), []).append(vertex)
+        root = find(vertex)
+        group = groups.get(root)
+        if group is None:
+            groups[root] = [vertex]
+        else:
+            group.append(vertex)
     return list(groups.values())
 
 
@@ -2279,7 +2302,367 @@ def _distance(a, b):
     return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
 
 
+
+
+# ---------------------------------------------------------------------------
+# Fast mesh cleanup: numpy + scipy machinery, genuinely parallel connected
+# components, pure-Python fallback.
+#
+# _clean_mesh_pure below is the 884d9ce implementation, kept verbatim. The
+# fast path must return exactly the same (keep_vertices, keep_faces, stats)
+# for every input; clean_mesh dispatches to it only when the input has a
+# regular shape the fast path handles exactly (uniform face width >= 1,
+# in-range non-negative indices, three numeric position columns), and the
+# fast path itself bails out to the pure code whenever a floating-point
+# decision lands within a generous epsilon of its threshold (see
+# _clean_mesh_fast_arrays), so borderline rounding can never flip a
+# removal decision. Set the environment variable
+# SPLAT2WORLD_CLEANUP_FAST=0 to force the pure-Python path.
+#
+# Parallel connected components: the star edges of all faces are split
+# into one chunk per worker process. Each worker runs scipy's compiled
+# connected_components on its chunk (in its own process, so chunks really
+# do run on separate cores) and returns only "representative pair" edges:
+# for each chunk-local component, an edge from its smallest vertex to
+# every other member. The main process unions those pairs with one more
+# compiled connected_components call. The pair graph has the same
+# connectivity as the full edge set (each chunk component is connected
+# through its pairs, and every original edge joins vertices that share a
+# chunk component), and it is far smaller (at most one edge per touched
+# vertex per chunk). Labels are then canonicalised to the smallest vertex
+# of each component, which reproduces the pure code's grouping exactly:
+# groups sorted ascending, ordered by their smallest vertex.
+# ---------------------------------------------------------------------------
+
+_CLEANUP_FAST_ENV = "SPLAT2WORLD_CLEANUP_FAST"
+_PARALLEL_CC_MIN_EDGES = 200_000
+_CC_CHUNK_EDGES = {}
+
+
+def _fast_libs():
+    """(numpy, coo_matrix, scipy connected_components) or None."""
+    try:
+        import numpy as np
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components as sp_cc
+    except Exception:
+        return None
+    return np, coo_matrix, sp_cc
+
+
+def _cc_chunk_pairs(chunk_range):
+    """Pool worker: representative pair edges for one edge chunk."""
+    np, coo_matrix, sp_cc = _fast_libs()
+    start, end = chunk_range
+    edges = _CC_CHUNK_EDGES["edges"][start:end]
+    if len(edges) == 0:
+        return None
+    touched, inverse = np.unique(edges, return_inverse=True)
+    local = inverse.reshape(edges.shape)
+    graph = coo_matrix(
+        (np.ones(len(local), dtype=np.int8), (local[:, 0], local[:, 1])),
+        shape=(len(touched), len(touched)))
+    _count, labels = sp_cc(graph, directed=False)
+    order = np.argsort(labels, kind="stable")
+    sorted_vertices = touched[order]
+    sorted_labels = labels[order]
+    starts = np.flatnonzero(
+        np.r_[True, sorted_labels[1:] != sorted_labels[:-1]])
+    sizes = np.diff(np.r_[starts, len(sorted_vertices)])
+    is_first = np.zeros(len(sorted_vertices), dtype=bool)
+    is_first[starts] = True
+    left = np.repeat(sorted_vertices[starts], sizes - 1)
+    right = sorted_vertices[~is_first]
+    if len(left) == 0:
+        return None
+    return np.stack([left, right], axis=1)
+
+
+def _cc_labels_fast(libs, vertex_count, faces_arr, workers):
+    """Canonical component label per vertex (label = smallest member)."""
+    np, coo_matrix, sp_cc = libs
+    n = vertex_count
+    if n == 0:
+        return np.zeros(0, dtype=np.int64), 1
+    if faces_arr.shape[1] > 1:
+        first = np.repeat(faces_arr[:, 0], faces_arr.shape[1] - 1)
+        others = faces_arr[:, 1:].reshape(-1)
+        edges = np.stack([first, others], axis=1)
+    else:
+        edges = np.zeros((0, 2), dtype=np.int64)
+    labels = None
+    used_workers = 1
+    if len(edges) >= _PARALLEL_CC_MIN_EDGES and workers > 1:
+        import multiprocessing as mp
+        step = (len(edges) + workers - 1) // workers
+        chunks = [(s, min(len(edges), s + step))
+                  for s in range(0, len(edges), step)]
+        _CC_CHUNK_EDGES["edges"] = edges
+        try:
+            try:
+                ctx = mp.get_context("fork")
+            except ValueError:
+                ctx = mp.get_context()
+            pair_blocks = []
+            with ctx.Pool(processes=min(workers, len(chunks))) as pool:
+                for block in pool.map(_cc_chunk_pairs, chunks):
+                    if block is not None:
+                        pair_blocks.append(block)
+            used_workers = min(workers, len(chunks))
+        finally:
+            _CC_CHUNK_EDGES.pop("edges", None)
+        if pair_blocks:
+            pairs = np.concatenate(pair_blocks)
+            graph = coo_matrix(
+                (np.ones(len(pairs), dtype=np.int8),
+                 (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+            _count, labels = sp_cc(graph, directed=False)
+    if labels is None:
+        if len(edges):
+            graph = coo_matrix(
+                (np.ones(len(edges), dtype=np.int8),
+                 (edges[:, 0], edges[:, 1])), shape=(n, n))
+            _count, labels = sp_cc(graph, directed=False)
+        else:
+            labels = np.arange(n)
+    # Canonicalise: order vertices by label (stable, so each group stays
+    # ascending), then relabel each group with its first (smallest) vertex.
+    order = np.argsort(labels, kind="stable")
+    sorted_labels = labels[order]
+    starts = np.flatnonzero(
+        np.r_[True, sorted_labels[1:] != sorted_labels[:-1]])
+    sizes = np.diff(np.r_[starts, n])
+    canonical = np.empty(n, dtype=np.int64)
+    canonical[order] = np.repeat(order[starts], sizes)
+    return canonical, used_workers
+
+
+def _largest_component(libs, labels, counts, comp_ids, member_mask=None):
+    """Reproduce max(components, key=(len, comp)) from canonical labels.
+
+    Returns (label, members list). Ties in size are broken by comparing
+    the sorted member lists lexicographically, exactly like the pure
+    code; only the tied candidates' member lists are materialised.
+    """
+    np = libs[0]
+    sizes = counts[comp_ids]
+    best_size = int(sizes.max())
+    candidates = comp_ids[sizes == best_size]
+    best_label, best_members = None, None
+    for label in candidates:
+        if member_mask is None:
+            members = np.flatnonzero(labels == label)
+        else:
+            members = np.flatnonzero((labels == label) & member_mask)
+        members = members.tolist()
+        if best_members is None or (len(members), members) > (
+                len(best_members), best_members):
+            best_label, best_members = int(label), members
+    return best_label, best_members
+
+
+def _clean_mesh_fast_arrays(libs, positions, faces_arr, outlier_sigma,
+                            min_component_vertices, min_component_fraction,
+                            workers):
+    """Fast clean on numpy arrays; None means "use the pure code".
+
+    positions: float64 array (n, 3). faces_arr: int64 array (f, k), k >= 1.
+    Floating-point rigour: per-vertex distances are computed from three
+    squared terms in the same order as _distance, and component centroid
+    sums accumulate per component in ascending vertex order via bincount.
+    The centroid of the largest component, the distance mean and the
+    variance use numpy pairwise summation, which can differ from the pure
+    code's left-to-right sums by a few units in the last place. That can
+    only matter for a decision whose value sits within that error of its
+    threshold, so if any decision value is within a generous epsilon
+    (1e-6 relative) of its threshold this function returns None and the
+    pure code decides the whole mesh exactly.
+    """
+    np = libs[0]
+    vertex_count = int(positions.shape[0])
+    face_count = int(faces_arr.shape[0])
+    stats = {
+        "vertices_before": vertex_count,
+        "faces_before": face_count,
+        "vertices_after": vertex_count,
+        "faces_after": face_count,
+        "outlier_vertices_removed": 0,
+        "outlier_faces_removed": 0,
+        "small_component_vertices_removed": 0,
+        "small_component_faces_removed": 0,
+        "components_before": 0,
+        "components_after": 0,
+        "components_dropped_outlier": 0,
+        "components_dropped_small": 0,
+        "thresholds": {
+            "outlier_sigma": outlier_sigma,
+            "min_component_vertices": min_component_vertices,
+            "min_component_fraction": min_component_fraction,
+        },
+    }
+    if vertex_count == 0:
+        return [], [], stats
+    print(f"[mesh_cleanup] clean_mesh: {vertex_count} vertices, "
+          f"{face_count} faces; computing connected components",
+          flush=True)
+    labels, used = _cc_labels_fast(libs, vertex_count, faces_arr, workers)
+    counts = np.bincount(labels, minlength=vertex_count)
+    comp_ids = np.flatnonzero(counts)
+    comp_index = np.searchsorted(comp_ids, labels)
+    stats["components_before"] = int(len(comp_ids))
+    print(f"[mesh_cleanup] components before: {len(comp_ids)}; "
+          f"checking outlier components (parallel CC workers: {used})",
+          flush=True)
+    largest_label, largest_members = _largest_component(
+        libs, labels, counts, comp_ids)
+    largest_idx = np.asarray(largest_members, dtype=np.int64)
+    # Centroids of every component: bincount accumulates in ascending
+    # vertex order within each component, matching _centroid's order.
+    group_count = len(comp_ids)
+    sums = np.stack([
+        np.bincount(comp_index, weights=positions[:, axis],
+                    minlength=group_count)
+        for axis in range(3)], axis=1)
+    centroids = sums / counts[comp_ids][:, None]
+    center = centroids[int(np.searchsorted(comp_ids, largest_label))]
+    diffs = positions[largest_idx] - center
+    distances = np.sqrt((diffs * diffs).sum(axis=1))
+    mean = float(distances.mean())
+    variance = float(((distances - mean) ** 2).mean())
+    limit = mean + outlier_sigma * math.sqrt(variance)
+    radius = float(distances.max())
+    threshold = max(radius, limit)
+    comp_dists = np.sqrt(((centroids - center) ** 2).sum(axis=1))
+    eps = 1e-6 * max(1.0, abs(threshold), abs(limit))
+    if (np.any(np.abs(comp_dists - threshold) <= eps)
+            or np.any(np.abs(distances - limit) <= eps)):
+        print("[mesh_cleanup] fast path: a removal decision is within "
+              "1e-6 of its threshold; deferring to the pure-Python "
+              "implementation for exact floating-point behaviour",
+              flush=True)
+        return None
+    outlier_group = comp_dists > threshold
+    outlier_group[int(np.searchsorted(comp_ids, largest_label))] = False
+    removed = outlier_group[comp_index]
+    removed[largest_idx[distances > limit]] = True
+    dropped_outlier = int(outlier_group.sum())
+    if face_count:
+        outlier_faces_mask = removed[faces_arr].any(axis=1)
+    else:
+        outlier_faces_mask = np.zeros(0, dtype=bool)
+    stats["outlier_vertices_removed"] = int(removed.sum())
+    stats["outlier_faces_removed"] = int(outlier_faces_mask.sum())
+    stats["components_dropped_outlier"] = dropped_outlier
+    print(f"[mesh_cleanup] outlier removal: {stats['outlier_vertices_removed']} "
+          f"vertices, {stats['outlier_faces_removed']} faces removed; "
+          f"recomputing remaining components", flush=True)
+    keep_faces_idx = np.flatnonzero(~outlier_faces_mask)
+    kept = ~removed
+    labels2, used2 = _cc_labels_fast(
+        libs, vertex_count, faces_arr[keep_faces_idx], workers)
+    counts2 = np.bincount(labels2[kept], minlength=vertex_count) \
+        if vertex_count else np.zeros(0, dtype=np.int64)
+    present_ids = np.flatnonzero(counts2)
+    print(f"[mesh_cleanup] remaining components: {len(present_ids)}; "
+          f"filtering small components (parallel CC workers: {used2})",
+          flush=True)
+    small_vertex_mask = np.zeros(vertex_count, dtype=bool)
+    small_faces_mask = np.zeros(len(keep_faces_idx), dtype=bool)
+    dropped_small = 0
+    if len(present_ids):
+        largest2_label, largest2_members = _largest_component(
+            libs, labels2, counts2, present_ids, member_mask=kept)
+        floor = max(min_component_vertices,
+                    math.ceil(min_component_fraction * len(largest2_members)))
+        small_groups = present_ids[
+            (counts2[present_ids] < floor) & (present_ids != largest2_label)]
+        dropped_small = int(len(small_groups))
+        if dropped_small:
+            small_vertex_mask = np.isin(labels2, small_groups) & kept
+            if len(keep_faces_idx):
+                small_faces_mask = small_vertex_mask[
+                    faces_arr[keep_faces_idx]].any(axis=1)
+            stats["small_component_vertices_removed"] = int(
+                small_vertex_mask.sum())
+            stats["small_component_faces_removed"] = int(
+                small_faces_mask.sum())
+            stats["components_dropped_small"] = dropped_small
+    keep_vertices_arr = np.flatnonzero(kept & ~small_vertex_mask)
+    keep_faces_arr = keep_faces_idx[~small_faces_mask]
+    if len(keep_vertices_arr) == 0:
+        stats["components_after"] = 0
+    else:
+        stats["components_after"] = int(len(present_ids) - dropped_small)
+    stats["vertices_after"] = int(len(keep_vertices_arr))
+    stats["faces_after"] = int(len(keep_faces_arr))
+    print(f"[mesh_cleanup] clean_mesh done: {stats['vertices_after']} "
+          f"vertices, {stats['faces_after']} faces, "
+          f"{stats['components_after']} components remain", flush=True)
+    return (keep_vertices_arr.tolist(), keep_faces_arr.tolist(), stats)
+
+
+def _clean_mesh_fast(positions, faces, outlier_sigma,
+                     min_component_vertices, min_component_fraction):
+    """Try the fast path on list inputs; None means use the pure code."""
+    libs = _fast_libs()
+    if libs is None:
+        return None
+    np = libs[0]
+    try:
+        positions_arr = np.asarray(positions, dtype=np.float64)
+        if positions_arr.ndim != 2 or positions_arr.shape[1] != 3:
+            return None
+        if len(faces) == 0:
+            faces_arr = np.zeros((0, 1), dtype=np.int64)
+        else:
+            width = len(faces[0])
+            if width == 0 or any(len(face) != width for face in faces):
+                return None
+            faces_arr = np.asarray(faces, dtype=np.int64)
+            if faces_arr.ndim != 2 or faces_arr.shape[1] != width:
+                return None
+        if faces_arr.size:
+            if int(faces_arr.min()) < 0 or int(faces_arr.max()) >= len(positions):
+                return None
+    except (ValueError, TypeError):
+        return None
+    workers = os.cpu_count() or 1
+    print(f"[mesh_cleanup] fast path: numpy/scipy, up to {workers} "
+          f"worker processes for connected components", flush=True)
+    return _clean_mesh_fast_arrays(
+        libs, positions_arr, faces_arr, outlier_sigma,
+        min_component_vertices, min_component_fraction, workers)
+
+
 def clean_mesh(positions, faces, outlier_sigma=5.0,
+               min_component_vertices=10, min_component_fraction=0.01):
+    """Apply both cleanup rules to (positions, faces).
+
+    Returns (keep_vertices, keep_faces, stats): sorted vertex indices
+    and face indices (into the input lists) that survive, plus the
+    counts dict stored under metadata key "mesh_cleanup" (without
+    the enabled/skipped wrapper, which clean_mesh_file adds).
+
+    Uses the numpy/scipy fast path when it is available and the input
+    shape allows it (see the fast-path notes above); otherwise, and
+    whenever SPLAT2WORLD_CLEANUP_FAST=0, the pure-Python implementation
+    (_clean_mesh_pure, the original code) runs. Both paths return
+    identical results.
+    """
+    if os.environ.get(_CLEANUP_FAST_ENV, "1") != "0":
+        result = _clean_mesh_fast(
+            positions, faces, outlier_sigma, min_component_vertices,
+            min_component_fraction)
+        if result is not None:
+            return result
+        print("[mesh_cleanup] fallback: pure python", flush=True)
+    return _clean_mesh_pure(
+        positions, faces, outlier_sigma, min_component_vertices,
+        min_component_fraction)
+
+
+
+def _clean_mesh_pure(positions, faces, outlier_sigma=5.0,
                min_component_vertices=10, min_component_fraction=0.01):
     """Apply both cleanup rules to (positions, faces).
 
@@ -2312,8 +2695,13 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     if vertex_count == 0:
         return [], [], stats
 
+    print(f"[mesh_cleanup] clean_mesh: {vertex_count} vertices, "
+          f"{face_count} faces; computing connected components",
+          flush=True)
     components = _connected_components(vertex_count, faces)
     stats["components_before"] = len(components)
+    print(f"[mesh_cleanup] components before: {len(components)}; "
+          f"checking outlier components", flush=True)
     largest = max(components, key=lambda comp: (len(comp), comp))
     center = _centroid(positions, largest)
     distances = [_distance(positions[i], center) for i in largest]
@@ -2325,7 +2713,11 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     removed_vertices = set()
     dropped_outlier_components = 0
     for comp in components:
-        if comp is largest or set(comp) == set(largest):
+        # Components are a disjoint partition, so a component whose set
+        # equals set(largest) would share every vertex with largest and
+        # therefore be largest itself. The identity test is exact and
+        # avoids rebuilding set(largest) once per component.
+        if comp is largest:
             continue
         comp_center = _centroid(positions, comp)
         if _distance(comp_center, center) > max(radius, limit):
@@ -2342,6 +2734,9 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     stats["outlier_faces_removed"] = len(outlier_faces)
     stats["components_dropped_outlier"] = dropped_outlier_components
 
+    print(f"[mesh_cleanup] outlier removal: {len(removed_vertices)} "
+          f"vertices, {len(outlier_faces)} faces removed; "
+          f"recomputing remaining components", flush=True)
     keep_vertices = [v for v in range(vertex_count)
                      if v not in removed_vertices]
     keep_faces = [f for f in range(face_count) if f not in outlier_faces]
@@ -2356,6 +2751,10 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
         for comp in remaining_components
     ]
     remaining_components = [c for c in remaining_components if c]
+    print(f"[mesh_cleanup] remaining components: "
+          f"{len(remaining_components)}; filtering small components",
+          flush=True)
+    dropped_small_components = 0
     if remaining_components:
         largest_after = max(remaining_components,
                             key=lambda comp: (len(comp), comp))
@@ -2364,11 +2763,17 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
         small_vertices = set()
         small_components = 0
         for comp in remaining_components:
-            if comp is largest_after or set(comp) == set(largest_after):
+            # Same disjoint-partition argument as for ``largest`` above:
+            # the identity test is exact, no set rebuild is needed.
+            if comp is largest_after:
                 continue
             if len(comp) < floor:
                 small_vertices.update(comp)
                 small_components += 1
+        # Every component counted here is non-empty, so it contributes
+        # at least one vertex; small_components is therefore exactly the
+        # number of whole components the small filter drops.
+        dropped_small_components = small_components
         if small_vertices:
             small_faces = {
                 f for f in keep_faces
@@ -2381,14 +2786,35 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
                              if v not in small_vertices]
             keep_faces = [f for f in keep_faces if f not in small_faces]
 
-    keep_set = set(keep_vertices)
-    final_components = _connected_components(
-        vertex_count, [faces[f] for f in keep_faces])
-    stats["components_after"] = len([
-        c for c in final_components if any(v in keep_set for v in c)
-    ]) if keep_vertices else 0
+    # components_after is derived exactly from remaining_components,
+    # with no third _connected_components call:
+    # - Small filtering removes whole remaining components only (every
+    #   vertex of a dropped component, and no other vertex, goes into
+    #   small_vertices), and largest_after is always kept, so at least
+    #   one component survives whenever remaining_components is non-empty.
+    # - No face joins two different remaining components, by definition
+    #   of that grouping, so every face removed as a small face has all
+    #   its vertices in a dropped component. Removing those faces and
+    #   vertices therefore cannot split, merge, or otherwise change any
+    #   surviving component.
+    # - Hence the final components are exactly the surviving remaining
+    #   components. (In the old code the dropped vertices reappeared in
+    #   the third grouping only as components with no kept vertex, which
+    #   its count filtered out, giving this same number.)
+    # - remaining_components is empty exactly when the kept set before
+    #   small filtering was empty, and small filtering only removes
+    #   vertices, so keep_vertices is empty in that case too; the first
+    #   branch covers it with the old code's 0.
+    if not keep_vertices:
+        stats["components_after"] = 0
+    else:
+        stats["components_after"] = (
+            len(remaining_components) - dropped_small_components)
     stats["vertices_after"] = len(keep_vertices)
     stats["faces_after"] = len(keep_faces)
+    print(f"[mesh_cleanup] clean_mesh done: {stats['vertices_after']} "
+          f"vertices, {stats['faces_after']} faces, "
+          f"{stats['components_after']} components remain", flush=True)
     return keep_vertices, keep_faces, stats
 
 
@@ -2422,12 +2848,136 @@ def skipped_mesh_cleanup(cfg, reason):
     }
 
 
+
+
+def _clean_mesh_file_binary_fast(path, cfg):
+    """Fast clean_mesh_file for binary PLY with a regular layout.
+
+    Handles exactly: binary format, vertex properties all scalar with
+    float/double x, y, z, and a single face list property whose counts
+    are all the same width. Anything else returns None and the caller
+    runs the original code, which also reproduces the original errors
+    for malformed files. Output bytes are built with the same header
+    text as write_ply_mesh and the raw vertex/face row layout, so a
+    rewritten file is byte-identical to the original writer's output.
+    """
+    libs = _fast_libs()
+    if libs is None or os.environ.get(_CLEANUP_FAST_ENV, "1") == "0":
+        return None
+    np = libs[0]
+    raw = Path(path).read_bytes()
+    fmt, comments, elements, body = _parse_ply_header(raw)
+    if fmt == "ascii" or [e[0] for e in elements] != ["vertex", "face"]:
+        return None
+    _vn, vertex_count, vertex_props = elements[0]
+    _fn, face_count, face_props = elements[1]
+    if any(kind[0] != "scalar" for _name, kind in vertex_props):
+        return None
+    if len(face_props) != 1 or face_props[0][1][0] != "list":
+        return None
+    endian = "<" if fmt == "binary_little_endian" else ">"
+    names = [name for name, _kind in vertex_props]
+    if not all(axis in names for axis in ("x", "y", "z")):
+        return None
+    for axis in ("x", "y", "z"):
+        kind = vertex_props[names.index(axis)][1]
+        if _PLY_SCALAR_TYPES[kind[1]][0] not in "fd":
+            return None
+    vertex_dtype = np.dtype([
+        (name, endian + _PLY_SCALAR_TYPES[kind[1]][0])
+        for name, kind in vertex_props])
+    _list_name, list_kind = face_props[0]
+    if _PLY_SCALAR_TYPES[list_kind[2]][0] in "fd":
+        return None
+    count_dtype = np.dtype(endian + _PLY_SCALAR_TYPES[list_kind[1]][0])
+    item_dtype = np.dtype(endian + _PLY_SCALAR_TYPES[list_kind[2]][0])
+    vertex_bytes = vertex_count * vertex_dtype.itemsize
+    if len(body) < vertex_bytes:
+        return None
+    face_dtype = None
+    for width in (3, 4, 2, 5, 6, 1, 7, 8):
+        candidate = np.dtype([("count", count_dtype),
+                              ("idx", item_dtype, width)])
+        if vertex_bytes + face_count * candidate.itemsize != len(body):
+            continue
+        rows = np.frombuffer(body, dtype=candidate, count=face_count,
+                             offset=vertex_bytes)
+        if face_count and not bool((rows["count"] == width).all()):
+            continue
+        face_dtype = candidate
+        break
+    if face_dtype is None:
+        return None
+    vertex_rows = np.frombuffer(body, dtype=vertex_dtype,
+                                count=vertex_count)
+    face_rows = np.frombuffer(body, dtype=face_dtype, count=face_count,
+                              offset=vertex_bytes)
+    faces_arr = face_rows["idx"].astype(np.int64)
+    if face_count and (int(faces_arr.min()) < 0
+                       or int(faces_arr.max()) >= vertex_count):
+        return None
+    positions = np.stack(
+        [vertex_rows[axis].astype(np.float64) for axis in ("x", "y", "z")],
+        axis=1)
+    workers = os.cpu_count() or 1
+    print(f"[mesh_cleanup] fast path: numpy/scipy, binary PLY via numpy, "
+          f"up to {workers} worker processes for connected components",
+          flush=True)
+    cleaned = _clean_mesh_fast_arrays(
+        libs, positions, faces_arr, cfg.cleanup_outlier_sigma,
+        cfg.cleanup_min_component_vertices,
+        cfg.cleanup_min_component_fraction, workers)
+    if cleaned is None:
+        return None
+    keep_vertices, keep_faces, stats = cleaned
+    result = {"enabled": True, "skipped": False, "reason": None}
+    result.update(stats)
+    removed = (stats["vertices_before"] - stats["vertices_after"]
+               + stats["faces_before"] - stats["faces_after"])
+    if removed:
+        header_lines = ["ply", f"format {fmt} 1.0"]
+        for comment in comments:
+            header_lines.append(
+                f"comment {comment}" if comment else "comment")
+        header_lines.append(f"element vertex {len(keep_vertices)}")
+        for pname, kind in vertex_props:
+            header_lines.append(f"property {kind[1]} {pname}")
+        header_lines.append(f"element face {len(keep_faces)}")
+        for pname, kind in face_props:
+            header_lines.append(
+                f"property list {kind[1]} {kind[2]} {pname}")
+        header_lines.append("end_header")
+        header = ("\n".join(header_lines) + "\n").encode("ascii")
+        remap = np.zeros(vertex_count, dtype=np.int64)
+        remap[np.asarray(keep_vertices, dtype=np.int64)] = np.arange(
+            len(keep_vertices))
+        new_faces = np.empty(len(keep_faces), dtype=face_dtype)
+        kept_face_rows = face_rows[np.asarray(keep_faces, dtype=np.int64)]
+        new_faces["count"] = kept_face_rows["count"]
+        new_faces["idx"] = remap[kept_face_rows["idx"]].astype(
+            face_rows["idx"].dtype)
+        Path(path).write_bytes(
+            header
+            + vertex_rows[np.asarray(keep_vertices, dtype=np.int64)].tobytes()
+            + new_faces.tobytes())
+    print(f"[mesh_cleanup] {path}: vertices "
+          f"{stats['vertices_before']} -> {stats['vertices_after']}, "
+          f"faces {stats['faces_before']} -> {stats['faces_after']} "
+          f"(outliers: {stats['outlier_vertices_removed']} vertices, "
+          f"{stats['outlier_faces_removed']} faces; small components: "
+          f"{stats['components_dropped_small']} dropped)", flush=True)
+    return result
+
+
 def clean_mesh_file(path, cfg):
     """Clean one PLY mesh file in place; return the metadata dict.
 
     The file is rewritten only when something was actually removed,
     so a clean mesh keeps its exact original bytes.
     """
+    fast_result = _clean_mesh_file_binary_fast(path, cfg)
+    if fast_result is not None:
+        return fast_result
     mesh = read_ply_mesh(path)
     positions = mesh.positions()
     faces = mesh.face_indices()

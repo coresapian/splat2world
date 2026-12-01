@@ -238,14 +238,41 @@ Splatting data format, but no run on the target graphics card machine
 has tested this yet. Treat the first real segmentation run as that test.
 ## Mesh cleanup (Phase 7)
 
-Nothing to install. The automated mesh cleanup stage (outlier
-removal and small component filtering, duty 6 of the plan's
-Automation Layer) is part of `orchestrator.py` itself and uses only
-the Python standard library, like the rest of the orchestrator. It
-reads and rewrites the extracted PLY mesh with its own PLY reader
-and writer, so there is no extra tool, package, or verify command
-for it. Its settings are the three `--cleanup-...` options and
-`--no-cleanup`, described in USAGE.md.
+The automated mesh cleanup stage (outlier removal and small
+component filtering, duty 6 of the plan's Automation Layer) is part
+of `orchestrator.py` itself. It reads and rewrites the extracted
+PLY mesh with its own PLY reader and writer, so there is no extra
+external tool for it. Its settings are the three `--cleanup-...`
+options and `--no-cleanup`, described in USAGE.md.
+
+For speed on large meshes the cleanup has an optional fast path
+that needs two Python packages:
+
+```
+pip install numpy scipy
+```
+
+Why: on a 20.3 million vertex mesh the pure-Python connected
+components and filtering loops take hours. The fast path labels
+connected components with scipy's compiled
+`sparse.csgraph.connected_components`, splitting the face edges
+across one worker process per core, and does the centroid,
+distance and filtering work in numpy. Results are identical to
+the pure-Python implementation (same keep lists, same metadata,
+same output bytes; this is pinned by tests in
+`tests/test_orchestrator.py`). The Gaussian Opacity Fields
+project's own requirements include numpy and scipy, so the
+environment used to run the pipeline on the target machine is
+expected to provide both already; and if it does not, the
+fallback below applies automatically, so a missing package can
+never break a run.
+
+If numpy or scipy is not installed, the cleanup automatically
+uses the pure-Python implementation, which is always present and
+needs nothing installed; it is slower on very large meshes. The
+progress prints state which path ran (`fast path: numpy/scipy`
+or `fallback: pure python`). Setting the environment variable
+`SPLAT2WORLD_CLEANUP_FAST=0` forces the pure-Python path.
 
 ## Final check
 
