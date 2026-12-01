@@ -17,7 +17,7 @@ npm run build    # static production build in dist/
   `visuals/scene.ply`, `geometry/high_quality_mesh.glb`, `geometry/collision_mesh.glb`, `metadata.json` (mesh, collision and metadata are optional; splat is required).
   Example for a splat2world run copied or symlinked into `public/runs/smoke/`:
   `http://localhost:5173/?scene=runs/smoke/`
-- `?scene=<file.ply|file.ksplat|file.splat>` — load that splat file directly.
+- `?scene=<file.ply|file.ksplat|file.splat|file.spz|file.sog|file.rad>` — load that splat file directly. For a chunked RAD file, add `&paged=1` to stream it with paged level of detail (see Web delivery formats below).
 - Overrides: `?splat=`, `?mesh=`, `?collision=` (empty value disables that layer), `?mode=walk`.
 
 ## Controls
@@ -35,6 +35,14 @@ Keys/buttons: F fly/walk, M mesh overlay, N wireframe, B splat on/off.
 Switched 2026-11-30 on the research/coordinator pick: @mkkellogg/gaussian-splats-3d was dropped (dormant, last publish January 2025, its README points users to Spark, no streamed level of detail). The first version ran on it and passed the same headless check; the Spark version is the current one.
 
 Scene folders also accept a compressed version with no code change: if visuals/scene.ply fails to load, the app tries visuals/scene.spz, then scene.splat, then scene.ksplat through the same ?scene= parameter. Raw .ply is about 250 MB per million splats; .spz is roughly 10x smaller (convert offline with the splat-transform tool).
+
+## Web delivery formats (hybrid, adopted 2026-11-30)
+
+- **Default web copy: SPZ.** Scene folders fall back to `visuals/scene.spz` automatically when the PLY fails to load (see above); convert offline with the splat-transform tool.
+- **Large scenes (over 2,000,000 Gaussians): RAD with paged streaming.** Load the chunked RAD file directly and add `&paged=1`, e.g. `?scene=<file.rad>&paged=1`. The bundle is a small header `.rad` plus `.radc` chunk files and must be served over HTTP with range-request support (the Vite dev server does this natively). Build the RAD from the scene PLY with Spark's own `build-lod` tool (`--quality --rad-chunked`).
+- Single-file `.sog` also loads directly, but SOG is not a delivery format we generate (quality, below). Streamed SOG (`lod-meta.json` bundles) is not supported by Spark 2.4.0 at all, so the loader does not accept `.json` scene files.
+
+Measured basis, on the 1,755,181-Gaussian smoke scene in this same renderer (PSNR against the PLY render): SPZ 32.2 MB and 45.31 dB; RAD 72.8 MB, first frame in 0.137 s after about 2.0 MB transferred with paged streaming, 36.88 dB non-paged; SOG 21.0 MB but only 27.58 dB, rejected on quality despite being smallest.
 
 Our code is glue only: `index.html` (HUD), `src/main.ts` (scene loading, toggles, HUD, spawn), `src/movement.js` (fallback movement). Everything that renders is library code.
 

@@ -12,7 +12,7 @@ async function resolveScene(): Promise<SceneCfg> {
   const scene = params.get('scene');
   const out: SceneCfg = { splat: params.get('splat'), splatFallbacks: [], mesh: params.get('mesh'), collision: params.get('collision'), metadataUrl: null, label: '' };
   if (scene) {
-    if (/\.(ply|ksplat|splat|spz|sog)$/i.test(scene)) { out.splat = scene; out.label = scene; }
+    if (/\.(ply|ksplat|splat|spz|sog|rad)$/i.test(scene)) { out.splat = scene; out.label = scene; }
     else {
       const base = scene.replace(/\/?$/, '/');
       out.splat = out.splat || base + 'visuals/scene.ply';
@@ -82,7 +82,7 @@ async function loadSplat(urls: string[]): Promise<SplatMesh> {
   for (const url of urls) {
     try {
       setProgress(5, 'Loading splat: ' + url);
-      const mesh = new SplatMesh({ url, onProgress: (e: ProgressEvent) => { if (e.lengthComputable) setProgress(Math.round(100 * e.loaded / e.total), `Loading splat… ${Math.round(100 * e.loaded / e.total)}%`); } });
+      const mesh = new SplatMesh({ url, ...(params.get('paged') === '1' ? { paged: true } : {}), onProgress: (e: ProgressEvent) => { if (e.lengthComputable) setProgress(Math.round(100 * e.loaded / e.total), `Loading splat… ${Math.round(100 * e.loaded / e.total)}%`); } });
       // .splat files (antimatter15 format) keep the INRIA Y-down axis; Spark converts .ply
       // automatically but not .splat, so flip those 180 degrees around X to stand upright.
       if (/\.splat($|\?)/i.test(url)) mesh.rotation.x = Math.PI;
