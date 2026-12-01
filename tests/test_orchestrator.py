@@ -922,6 +922,24 @@ class InstanceReconColoringTests(unittest.TestCase):
         # percentile range, so the robust extent barely moves.
         self.assertLess(robust2, robust + 1.0)
 
+    def test_proximity_edges_find_closest_pairs_only(self):
+        import numpy
+
+        import instance_recon
+
+        if getattr(numpy, "array", None) is None:
+            self.skipTest("numpy is broken in this environment")
+        instances = [
+            {"points": numpy.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])},
+            {"points": numpy.array([[1.5, 0.0, 0.0]])},
+            {"points": numpy.array([[50.0, 0.0, 0.0]])},
+        ]
+        edges = instance_recon.proximity_edges(instances, 2.0)
+        self.assertEqual(len(edges), 1)
+        self.assertEqual((edges[0]["a"], edges[0]["b"]), (0, 1))
+        self.assertAlmostEqual(edges[0]["distance"], 0.5)
+        self.assertAlmostEqual(edges[0]["weight"], 1.0 / 1.5)
+
     def test_association_merges_same_object_across_views(self):
         import instance_recon
 

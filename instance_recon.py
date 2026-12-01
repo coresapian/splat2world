@@ -213,32 +213,57 @@ def proximity_edges(instances, proximity_distance: float):
     paper's proximity weighting. Returns a list of dicts with
     "a", "b", "distance", "weight", sorted by descending weight.
     """
+    import numpy as np
     from scipy.spatial import cKDTree
 
-    edges = []
-    trees = []
-    for instance in instances:
-        points = instance["points"]
-        trees.append(cKDTree(points) if len(points) else None)
-    for i in range(len(instances)):
-        if trees[i] is None:
+    # One tree over every instance's points, with an owner label per
+    # point; each point then asks for its neighbours inside the
+    # proximity distance and cross-instance neighbours give the
+    # pair's closest distance. The naive all-pairs version of this
+    # (one tree query per instance pair) is quadratic in the
+    # instance count and does not finish on a full scene: 4,039
+    # instances is about 8.1 million pairs. The neighbour search
+    # returns exactly the pairs whose closest distance is within
+    # the threshold, which is the same edge set.
+    all_points = []
+    owners = []
+    for index, instance in enumerate(instances):
+        points = np.asarray(instance["points"], dtype=np.float64)
+        if not len(points):
             continue
-        for j in range(i + 1, len(instances)):
-            if trees[j] is None:
+        all_points.append(points)
+        owners.append(np.full(len(points), index, dtype=np.int64))
+    if not all_points:
+        return []
+    all_points = np.concatenate(all_points, axis=0)
+    owners = np.concatenate(owners, axis=0)
+    tree = cKDTree(all_points)
+    neighbour_lists = tree.query_ball_point(
+        all_points, r=proximity_distance, workers=-1
+    )
+    closest: dict[tuple[int, int], float] = {}
+    for point_index, neighbours in enumerate(neighbour_lists):
+        a = int(owners[point_index])
+        for other in neighbours:
+            if other == point_index:
                 continue
-            distance, _ = trees[j].query(
-                instances[i]["points"], k=1, workers=1
-            )
-            closest = float(distance.min()) if len(distance) else math.inf
-            if closest <= proximity_distance:
-                edges.append(
-                    {
-                        "a": i,
-                        "b": j,
-                        "distance": closest,
-                        "weight": 1.0 / (1.0 + closest),
-                    }
-                )
+            b = int(owners[other])
+            if a == b:
+                continue
+            pair = (a, b) if a < b else (b, a)
+            delta = all_points[point_index] - all_points[other]
+            distance = float(np.sqrt(delta @ delta))
+            if pair not in closest or distance < closest[pair]:
+                closest[pair] = distance
+    edges = [
+        {
+            "a": a,
+            "b": b,
+            "distance": distance,
+            "weight": 1.0 / (1.0 + distance),
+        }
+        for (a, b), distance in closest.items()
+    ]
     edges.sort(key=lambda edge: -edge["weight"])
     return edges
 
