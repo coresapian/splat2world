@@ -41,7 +41,7 @@ checker works. They are not validation evidence for the pipeline.
 ```
 output/
   geometry/
-    high_quality_mesh.ply    faithful mesh from Gaussian Opacity Fields
+    high_quality_mesh.ply    faithful mesh from TSDF depth fusion
     collision_mesh.glb       collision mesh from splat-transform
     scene.voxel.json         voxel grid the collision mesh was built from
     scene.voxel.bin          companion voxel data, when written
@@ -53,7 +53,7 @@ output/
 work folder (beside the output folder, named <output>-work by default):
   scene/images/              frames extracted from the video
   scene/sparse/0/            COLMAP sparse model (cameras, images, points)
-  model/                     Gaussian Opacity Fields model
+  model/                     FasterGS model (NeRFICG output)
 ```
 
 Phase 1 `metadata.json` fields, verified in the code: `input`,
@@ -63,7 +63,7 @@ Phase 1 `metadata.json` fields, verified in the code: `input`,
 
 Note two gaps between the plan and Phase 1 as built. The plan's output
 spec names `high_quality_mesh.glb`; Phase 1 delivers
-`high_quality_mesh.ply`, exactly as Gaussian Opacity Fields extracts
+`high_quality_mesh.ply`, exactly as the TSDF stage fuses
 it. This harness accepts the Phase 1 layout as built. (Phase 6 later
 closed the first gap: its `mesh_to_glb` stage makes the GLB the
 primary mesh and retains the PLY beside it. See check 12.) The plan's
@@ -139,7 +139,7 @@ Added 2026-11-29 from the Phase 2b design chat (branch
 `phase2b-design`, commit 7f4bd24, design only, no pipeline code).
 
 Every criterion in this document applies to the Phase 1 path only:
-COLMAP, then Gaussian Opacity Fields training and mesh extraction,
+COLMAP, then FasterGS training and TSDF depth fusion,
 then splat-transform. Hierarchical 3D Gaussians (H3DGS) is a different
 trainer, not a stage inside that path. Per the Phase 2b design, it
 consumes per camera image folders, a hierarchical mapper COLMAP
@@ -149,7 +149,7 @@ plus a consolidated `merged.hier` file, and NO mesh.
 Two claims are therefore untested, and this harness does not assume
 either of them:
 
-1. That Gaussian Opacity Fields mesh extraction works on H3DGS
+1. That TSDF depth fusion works on H3DGS
    Gaussians.
 2. That splat-transform works on an H3DGS chunk splat.
 
@@ -180,7 +180,7 @@ rules):
    `h3dgs_chunk_train` (per chunk), `h3dgs_hierarchy_build` (per
    chunk), `h3dgs_hierarchy_optimize` (per chunk, their train_post
    at 15,000 iterations), and `h3dgs_consolidate`. There is no
-   `gof_train` and no `gof_extract_mesh` in that mode, and collision
+   `fastergs_train` and no `tsdf_mesh` in that mode, and collision
    is at best per chunk, not the single Phase 1 `collision` stage.
 2. The future profile is keyed off the mode recorded in metadata:
    a run declares its mode, and the grader applies the profile for
@@ -292,8 +292,8 @@ capture path. The trained result cannot be trusted to cover the scene.
 ### 4. Training completion
 
 Measured: `iterations` in metadata, plus the stage timings in
-`stage_durations_seconds`. The stages `colmap_mapper`, `gof_train`,
-`gof_extract_mesh`, and `collision` must each be present with a
+`stage_durations_seconds`. The stages `colmap_mapper`, `fastergs_train`,
+`tsdf_mesh`, and `collision` must each be present with a
 duration greater than zero.
 
 | Result | Condition |
@@ -413,7 +413,7 @@ ready model, so segmentation is excluded from the planned chunked
 profile (see the H3DGS section, point 4).
 
 Untested, stated by Phase 3 and repeated here: VCAR has never been
-run for real (no 4060 Ti machine is set up), and whether a GOF
+run for real (no 4060 Ti machine is set up), and whether a FasterGS
 trained model loads in VCAR's runner unchanged is unproven. A real
 run acceptance pass for segmentation is therefore not achievable on
 any current machine; this check grades the output contract only.
@@ -423,7 +423,7 @@ any current machine; this check grades the output contract only.
 Measured: the exact Phase 2 shape, confirmed by the Phase 2 chat on
 2026-11-29 (branch phase2-vram, commit 3e61d42). Metadata carries ONE
 top level key, `vram`, whose value is an object: `stage` (always
-`gof_train`, the only stage monitored), `available` (true or false),
+`fastergs_train`, the only stage monitored), `available` (true or false),
 `peak_mib` (integer or null, the largest nvidia-smi memory.used in
 mebibytes during training), `samples`, `nvidia_smi_bin`,
 `poll_interval_seconds`, and `unavailable_reason` (string or null).
@@ -555,9 +555,8 @@ the GLB counts must equal the retained PLY's header counts exactly.
 Parity rule, with Phase 6's one qualification (their decision,
 point 3, as shipped at 527db39): vertex counts must always be equal
 exactly, since the converter never welds or reorders vertices. Face
-counts must be equal for a triangle mesh, which is what GOF
-`extract_mesh.py` produces and therefore what every real pipeline
-run holds. The only exception is a PLY containing non-triangle
+counts must be equal for a triangle mesh, which is what TSDF fusion
+produces and therefore what every real pipeline run holds. The only exception is a PLY containing non-triangle
 faces: the converter fan-triangulates those in place, so the
 expected GLB triangle count is the sum over faces of (face size
 minus 2). This harness computes that expectation when the PLY is
@@ -573,7 +572,7 @@ check keeps the flat exact equality rule, so the ASCII
 non-triangle case that passes here on a computed expectation
 surfaces as a failure there, and therefore fails the run through
 check 11's gate. Both graders fail safe, neither passes a wrong
-count silently, and neither is affected on real GOF output, which
+count silently, and neither is affected on real TSDF output, which
 is triangles. Not a conflict to resolve now; a merge that ever
 feeds non-triangle meshes to the pipeline should reconcile the
 two rules deliberately.

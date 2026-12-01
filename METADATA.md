@@ -39,7 +39,7 @@ Created by `_make_output_layout` on every run, including dry runs:
 ```
 output/
   geometry/
-    high_quality_mesh.ply    faithful mesh from Gaussian Opacity Fields
+    high_quality_mesh.ply    faithful mesh from TSDF depth fusion
     collision_mesh.glb       collision mesh from splat-transform
     scene.voxel.json         voxel grid written by splat-transform
     scene.voxel.bin          voxel companion data, when splat-transform writes it
@@ -62,7 +62,7 @@ Notes against the plan's Output Specification (Section 8):
   writes it beside the voxel JSON and the orchestrator renames it to
   `collision_mesh.glb` in the same run. It must not appear in a
   finished output directory.
-- The work directory (COLMAP scene and GOF model) lives beside the
+- The work directory (COLMAP scene and trained model) lives beside the
   output directory as `<output-name>-work` by default, never inside
   the output directory. It is not part of this contract.
 
@@ -91,8 +91,12 @@ every run of that branch, real or dry, writes the key.
 | --- | --- | --- | --- |
 | `input` | string | path of the input video file or image folder, as given | always |
 | `dry_run` | boolean | true when no stage ran | always |
-| `iterations` | integer | GOF training iterations requested | always |
-| `resolution` | integer | GOF resolution downscale factor (`-r`) | always |
+| `iterations` | integer | FasterGS training iterations requested | always |
+| `trainer` | string | always `"FasterGS"`: the trainer that produced the splat | always |
+| `mesh_route` | string | how the high-quality mesh was produced: TSDF depth fusion (gsplat rendered depths, Open3D ScalableTSDFVolume) | always |
+| `image_scale_factor` | number | training image scale factor for the Colmap dataset (`0.5` = half size). Replaces the pre-FasterGS `resolution` key | always |
+| `depth_opacity_threshold` | number | TSDF stage opacity mask threshold | always |
+| `tsdf_voxel_length` | number | TSDF stage voxel length setting (`0.0` = derived from scene extent) | always |
 | `fps` | number | frames per second extracted from video inputs (ffmpeg `fps=` filter). Phase 8 fix: the base used this parameter but never recorded it before this branch | always (Phase 8 and later; absent in pre Phase 8 files) |
 | `seed_pos` | string | collision seed point, `"x,y,z"` in metres, the splat-transform `--seed-pos` value. Default `"0,1.6,0"` (eye height, for interiors). This is the plan's seed point, and it is recorded | always |
 | `voxel_size` | number | collision voxel size, metres | always |
@@ -102,13 +106,13 @@ every run of that branch, real or dry, writes the key.
 | `total_duration_seconds` | number | sum of `stage_durations_seconds`. Phase 8 fix | always (Phase 8 and later) |
 | `gaussian_count` | integer or null | number of Gaussians: the vertex count of `visuals/scene.ply`, read from its PLY header after export. Phase 8 fix: before this branch the base wrote no Gaussian count at any level | null on dry runs; absent in pre Phase 8 files |
 | `mesh_vertex_count` | integer or null | vertex count of `geometry/high_quality_mesh.ply`, from its PLY header. Phase 8 fix | null on dry runs; absent in pre Phase 8 files |
-| `mesh_triangle_count` | integer or null | the plan's mesh triangle count: the face count of `geometry/high_quality_mesh.ply`. Each PLY face in the GOF mesh is one triangle. Phase 8 fix | null on dry runs; absent in pre Phase 8 files |
+| `mesh_triangle_count` | integer or null | the plan's mesh triangle count: the face count of `geometry/high_quality_mesh.ply`. Each PLY face in the TSDF mesh is one triangle. Phase 8 fix | null on dry runs; absent in pre Phase 8 files |
 | `mesh_face_count` | integer or null | the same number as `mesh_triangle_count`, under the name Phase 4's summary and Phase 5's grader already use. Both names are always written together with equal values | null on dry runs; absent in pre Phase 8 files |
 | `outputs` | object | short name to absolute path string. Base keys: `high_quality_mesh`, `collision_mesh`, `scene_splat`, `voxel_json`, `metadata` | always |
 | `output_dir` | string | absolute path of the output directory | always |
 
 Not recorded by any branch, by design: the work directory path, the
-GOF checkout path, and the tool binary names (except
+NeRFICG checkout path, and the tool binary names (except
 `vram.nvidia_smi_bin`). These are machine environment, not run
 parameters. If a future phase needs them recorded, it adds them as new
 keys; it does not repurpose existing ones.
@@ -122,8 +126,9 @@ Stage names inside `stage_durations_seconds`:
 | `colmap_feature_extractor` | always |
 | `colmap_sequential_matcher` or `colmap_exhaustive_matcher` | always, per `matcher` |
 | `colmap_mapper` | always |
-| `gof_train` | always |
-| `gof_extract_mesh` | always |
+| `fastergs_train` | always |
+| `tsdf_mesh` | always |
+| `colmap_image_undistorter` | always |
 | `vcar_segmentation` | Phase 3 branch, only when segmentation is enabled |
 | `collision` | always |
 | `mesh_to_glb` | Phase 6 branch, real and dry runs (0.0 on dry runs) |
@@ -149,9 +154,9 @@ branch and is deliberately not bundled into the Phase 8 fix.
 
 | Subkey | Type | Unit / meaning |
 | --- | --- | --- |
-| `stage` | string | always `"gof_train"`: the only monitored stage |
+| `stage` | string | always `"fastergs_train"`: the only monitored stage |
 | `available` | boolean | true when at least one sample succeeded |
-| `peak_mib` | integer or null | peak graphics card memory used during `gof_train`, in mebibytes (MiB, 1 MiB = 1,048,576 bytes). The largest `memory.used` across graphics cards, polled with nvidia-smi. This is total card memory in use, not per-process memory. This is the plan's VRAM peak |
+| `peak_mib` | integer or null | peak graphics card memory used during `fastergs_train`, in mebibytes (MiB, 1 MiB = 1,048,576 bytes). The largest `memory.used` across graphics cards, polled with nvidia-smi. This is total card memory in use, not per-process memory. This is the plan's VRAM peak |
 | `samples` | integer | number of successful samples |
 | `nvidia_smi_bin` | string | the nvidia-smi binary name or path used |
 | `poll_interval_seconds` | number | polling interval, seconds |
@@ -165,8 +170,8 @@ branch does not include Phase 2. On a dry run it is present with
 nvidia-smi missing, failed, or reporting no values, and monitoring
 not run. Monitoring failure never fails the pipeline; it records
 `available` false and a reason, and the pipeline still succeeds.
-Only `gof_train` is monitored: there is no VRAM record for COLMAP,
-mesh extraction, segmentation, or collision on any branch, so
+Only `fastergs_train` is monitored: there is no VRAM record for COLMAP,
+the TSDF mesh stage, segmentation, or collision on any branch, so
 "VRAM peaks" in the plan is satisfied for the training stage only.
 That is a recorded limitation, owned by Phase 2's charter. The
 `vram` object carries no thresholds and no iteration, Gaussian
@@ -290,7 +295,7 @@ Its whole metadata footprint is:
 The converter computes vertex, face, and triangle counts but records
 none of them in metadata; they are printed to the run log only. The
 GLB counts are recoverable from the GLB itself (Phase 5's grader
-reads them from the accessors) and, for a triangulated GOF mesh,
+reads them from the accessors) and, for a triangulated TSDF mesh,
 equal the PLY counts. Note the converter triangulates: a PLY face
 with more than three vertices becomes more than one GLB triangle,
 so GLB triangle count can exceed PLY face count for polygon faces.
@@ -349,8 +354,8 @@ post-cleanup too.
 ## What Phase 5's grader reads (reader contract)
 
 `validate.py` reads, by exact name: `dry_run`, `iterations`,
-`stage_durations_seconds` (requiring `colmap_mapper`, `gof_train`,
-`gof_extract_mesh`, and `collision` to be present and above zero),
+`stage_durations_seconds` (requiring `colmap_mapper`, `fastergs_train`,
+`tsdf_mesh`, and `collision` to be present and above zero),
 `vram` (exact Phase 2 shape), `segmentation` (`enabled`, `outputs`),
 `quality_checks` (`passed`, `skipped`, `reason`, `checks`), and
 `outputs.high_quality_mesh_glb`. It also searches recursively, at any

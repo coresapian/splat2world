@@ -16,9 +16,9 @@ model, the two PLY files, and the collision GLB) plus `metadata.json`.
 
 - NVIDIA RTX 4060 Ti 16 GB graphics card. The pipeline is built and tuned
   around that 16 GB video memory limit.
-- A current NVIDIA driver and CUDA, working on Windows or Linux. Gaussian
-  Opacity Fields training runs on the graphics card, so a working CUDA
-  install is not optional.
+- A current NVIDIA driver and CUDA, working on Windows or Linux. FasterGS
+  training runs on the graphics card, so a working CUDA install is not
+  optional.
 - 32 GB of system memory recommended.
 - Python 3, to run `orchestrator.py`. The orchestrator itself uses only the
   Python standard library, so there is nothing to install for it.
@@ -29,7 +29,10 @@ model, the two PLY files, and the collision GLB) plus `metadata.json`.
 
 What it does here: structure from motion. It works out where the camera was
 for every frame and builds the sparse point cloud and camera poses that
-Gaussian Opacity Fields trains from.
+the trainer works from. The orchestrator also runs COLMAP's
+`image_undistorter` after the mapper: the undistorted images and PINHOLE
+cameras it writes are what the FasterGS trainer consumes, and what the
+TSDF mesh stage reads its cameras from.
 
 Install: the standard COLMAP install for your operating system, from the
 COLMAP site or your package manager. The command line program must be on
@@ -64,47 +67,86 @@ ffmpeg -version
 
 This should print the ffmpeg version and build information as the first line.
 
-## 3. Gaussian Opacity Fields (GOF)
+## 3. FasterGS in the NeRFICG framework (training)
 
-What it does here: training and mesh extraction. GOF trains the Gaussian
-splat from the COLMAP scene, with geometry regularization, and then extracts
-the high-quality mesh directly from the trained model. This mesh is the
-geometry source of truth for the whole pipeline.
+What it does here: training. FasterGS is a method plugin for the NeRFICG
+framework; it trains the Gaussian splat from the undistorted COLMAP
+scene. It replaced the previous trainer because it trains the same
+30,000 iterations in minutes instead of hours on the 16 GB card (the
+live run on the target machine: about 21 minutes for the full run, whole
+card peak about 6 GB).
 
-Repository: https://github.com/autonomousvision/gaussian-opacity-fields
+Repositories: the NeRFICG framework (https://github.com/nerficg-project/NeRFICG)
+with FasterGS placed inside it as a method plugin, at
+`src/Methods/FasterGS` in the framework clone.
 
-Install summary, following the GOF repository's own instructions:
+Install summary, following the framework's own instructions:
 
-1. Clone the repository to a location you will keep. The orchestrator needs
-   that path later, passed in as `--gof-dir`.
-2. Create the environment the GOF README specifies. Its pinned stack is a
-   conda environment with Python 3.8 and PyTorch 1.12.1 with CUDA 11.3
-   (`torch==1.12.1+cu113`). Use their pinned versions, not newer ones, for
-   Phase 1.
-3. Install the rest of the GOF requirements as their README describes,
-   including its submodules.
+1. Clone the NeRFICG framework to a location you will keep, and place
+   FasterGS at `src/Methods/FasterGS` inside it, as the framework's
+   method layout expects. The orchestrator needs the framework path
+   later, passed in as `--nerficg-dir`.
+2. Create the framework's environment and build its CUDA backend with
+   its own install script, as its README describes. The live run used
+   Python 3.11 with PyTorch 2.8.0 and CUDA toolkit 12.8, built for the
+   target card.
+3. The Python that runs the orchestrator's subprocesses (`--python-bin`)
+   must be the framework environment's Python: it runs both the
+   framework's `train.py` and the TSDF stage script in section 4.
 
-The two commands the orchestrator runs inside that clone are:
+How the orchestrator drives it: before the training stage, the
+orchestrator writes a config file (`fastergs_config.yaml` in the work
+folder) recording the settings the live run used: the framework's
+Colmap dataset on the undistorted scene, `IMAGE_SCALE_FACTOR 0.5`
+(half-scale training images), `APPLY_PCA false` (the splat stays in the
+COLMAP coordinate frame the mesh stage needs), the iteration count, and
+checkpoint saving on (final checkpoint plus training state, so a long
+run is resumable). It then runs, inside the framework clone:
 
 ```
-python train.py -s <scene> -m <model>
-python extract_mesh.py -m <model> --iteration 30000
+python train.py --config <work-dir>/fastergs_config.yaml
 ```
 
-After mesh extraction, the mesh is at
-`<model>/test/ours_30000/fusion/mesh_binary_search_7.ply` (the `30000` is the
-training iteration count).
+After training, the exported splat is at `<model>/final.ply`, and the
+checkpoints are in the run's checkpoints folder.
 
-Verify the clone is complete by checking both entry points exist:
+Verify the clone is complete by checking the entry point and the method
+plugin exist:
 
 ```
-ls <path-to-GOF-clone>/train.py <path-to-GOF-clone>/extract_mesh.py
+ls <path-to-NeRFICG-clone>/train.py <path-to-NeRFICG-clone>/src/Methods/FasterGS
 ```
 
-Both files should be listed. If one is missing, the clone is incomplete and
-the orchestrator will stop rather than run a partial pipeline.
+If either is missing, the clone is incomplete and the orchestrator will
+stop rather than run a partial pipeline.
 
-## 4. splat-transform
+## 4. TSDF mesh stage (gsplat, Open3D, pycolmap)
+
+What it does here: the mesh. Depths are rendered from the trained splat
+itself with gsplat (its rasterizer returns expected depth and
+accumulated opacity per pixel; the framework's own renderer returns
+only colour, which is why the depths do not come from it), pixels with
+accumulated opacity below 0.5 are masked out as unreliable, and the
+depths are fused with Open3D's scalable TSDF volume into the
+high-quality mesh. The stage script is `tsdf_mesh.py` in this
+repository; it writes `<model>/tsdf/mesh.ply`, which the orchestrator
+exports as `geometry/high_quality_mesh.ply`. Voxel length and
+truncation are derived from the measured scene extent (extent / 512,
+truncation 4x) unless `--tsdf-voxel-length` pins them, and the values
+used are recorded in a JSON file beside the mesh.
+
+Install: gsplat, Open3D and pycolmap go into the same framework
+environment as section 3 (the live run's environment), with the package
+manager that environment uses. Verify by importing all three in that
+environment's Python:
+
+```
+python -c "import gsplat, open3d, pycolmap; print(gsplat.__version__, open3d.__version__)"
+```
+
+This should print the two version strings without an import error.
+
+## 5. splat-transform
 
 What it does here: collision. It takes the trained splat, voxelizes it,
 seals the outside, carves out the space a person can walk through from the
@@ -133,10 +175,10 @@ A collision run produces three files together: a `.voxel.json` and
 collision mesh). The orchestrator renames and places these into the output
 folder described in USAGE.md.
 
-## 5. nvidia-smi (VRAM monitoring only, not a required tool)
+## 6. nvidia-smi (VRAM monitoring only, not a required tool)
 
-What it does here: video memory monitoring only. While Gaussian Opacity
-Fields training runs, the orchestrator polls `nvidia-smi` for the graphics
+What it does here: video memory monitoring only. While FasterGS
+training runs, the orchestrator polls `nvidia-smi` for the graphics
 card memory in use and records the peak in `metadata.json` under `vram`.
 
 `nvidia-smi` normally ships with the NVIDIA driver, so on a machine with a
@@ -155,7 +197,7 @@ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
 This should print one integer per graphics card: memory used, in
 mebibytes.
 
-## 6. VCAR (only for segmentation runs, with `--segment`)
+## 7. VCAR (only for segmentation runs, with `--segment`)
 
 What it does here: segmentation. VCAR splits a trained Gaussian splat into
 per-object Gaussian subsets, with no extra training. It is only checked and
@@ -187,8 +229,8 @@ Install summary, following VCAR's own `Install.md`:
    needs that path later, passed in as `--vcar-dir`.
 2. Create its environment. VCAR's reference environment is Linux with
    Python 3.12, CUDA toolkit 11.8, and PyTorch 2.7.0 with CUDA 11.8.
-   Note this is a different, newer stack than the Gaussian Opacity
-   Fields environment in section 3; plan for two environments.
+   Note this is a different, newer stack than the FasterGS framework
+   environment in section 3; plan for two environments.
 3. Clone SAM3 and the upstream Gaussian Splatting repository into the
    VCAR root, under the folder names `sam3` and `gaussiansplatting`, at
    the revisions VCAR's `Install.md` pins, and install them and
@@ -232,10 +274,10 @@ A segmentation run also needs two inputs prepared in VCAR's own formats:
   `<object>_frame_<number>_mask.jpg`, which the runner evaluates
   against).
 
-Not yet proven: whether a model trained by Gaussian Opacity Fields loads
-in VCAR's runner unchanged. Both are built on the same Gaussian
-Splatting data format, but no run on the target graphics card machine
-has tested this yet. Treat the first real segmentation run as that test.
+Not yet proven: whether a model trained by FasterGS loads in VCAR's
+runner unchanged. Both are built on the same Gaussian Splatting data
+format, but no run on the target graphics card machine has tested this
+yet. Treat the first real segmentation run as that test.
 ## Mesh cleanup (Phase 7)
 
 Nothing to install. The automated mesh cleanup stage (outlier
@@ -251,10 +293,10 @@ for it. Its settings are the three `--cleanup-...` options and
 
 With the Phase 1 tools in place (and VCAR too, for a segmentation run), first run the orchestrator in dry-run mode.
 
-## 7. Mesh to GLB conversion (no install)
+## 8. Mesh to GLB conversion (no install)
 
 What it does here: the plan's primary faithful mesh is a GLB file, but
-Gaussian Opacity Fields extracts a PLY file. After the export step, the
+the TSDF mesh stage produces a PLY file. After the export step, the
 orchestrator converts that PLY to `geometry/high_quality_mesh.glb` itself,
 in a stage named `mesh_to_glb`.
 
@@ -271,7 +313,7 @@ Two external routes were evaluated and rejected for this project:
   scene pipeline of their own, and headless Blender is a separate
   runtime that can fail independently of this pipeline.
 
-The converter reads ASCII and binary PLY (the GOF mesh is binary little
+The converter reads ASCII and binary PLY (the TSDF mesh is binary little
 endian), preserves vertex and face counts exactly, keeps per-vertex
 normals, colours, and texture coordinates when the PLY carries them,
 computes normals from the faces when it does not, and writes a glTF 2.0
@@ -298,7 +340,7 @@ It prints the full command for every stage and runs nothing, so you can
 check the paths and settings:
 
 ```
-python orchestrator.py --input <video-or-image-folder> --output-dir <dir> --gof-dir <path-to-GOF-clone> --dry-run
+python orchestrator.py --input <video-or-image-folder> --output-dir <dir> --nerficg-dir <path-to-NeRFICG-clone> --dry-run
 ```
 
 A dry run does not check that the tools are installed. The tool check
@@ -342,11 +384,11 @@ records itself as not run and changes nothing.
 | Problem | What it means | What to do |
 | --- | --- | --- |
 | Orchestrator stops with a "tool not found" error naming `colmap`, `ffmpeg`, or `splat-transform` | That program is not installed, or it is installed but not on your path | Install it as described above, confirm its verify command works in the same terminal, then run again |
-| Orchestrator stops because `train.py` or `extract_mesh.py` is missing | The path passed as `--gof-dir` is wrong, or the GOF clone is incomplete | Check the path points at the root of the GOF clone, and re-clone or complete the clone if a file is missing |
+| Orchestrator stops because `train.py` or the FasterGS method plugin is missing | The path passed as `--nerficg-dir` is wrong, or the framework clone is incomplete | Check the path points at the root of the NeRFICG clone, that FasterGS sits at `src/Methods/FasterGS` inside it, and re-clone or complete the clone if a file is missing |
 | A segmentation run stops because a VCAR file, the configuration file, or the data root is missing | The path passed as `--vcar-dir` is wrong, the VCAR clone is incomplete, or the `--vcar-config` / `--vcar-data-root` inputs were not prepared | Check the paths, complete the clone, and prepare the configuration and data root in VCAR's formats as section 6 describes |
 | A segmentation run stops with a segmentation error naming `--segment` and a missing option | `--segment` was passed without all three VCAR inputs | Add `--vcar-dir`, `--vcar-config`, and `--vcar-data-root`; all three are required for a segmentation run |
 | The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 6 |
-| CUDA out of memory during GOF training on the 16 GB card | The scene at the current image resolution does not fit in 16 GB of video memory | Run again with a higher `--resolution` value, for example `--resolution 4` instead of the default `2`. A higher value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
+| CUDA out of memory during FasterGS training on the 16 GB card | The scene at the current image scale does not fit in 16 GB of video memory | Run again with a smaller `--image-scale-factor` value, for example `0.25` instead of the default `0.5`. A smaller value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
 | The delivered mesh is missing pieces that were in the raw extraction, or stray fragments are still present | The mesh cleanup thresholds do not fit the scene | Check the `mesh_cleanup` key in `metadata.json` first: it records exactly what each rule removed and the thresholds used. Raise `--cleanup-outlier-sigma` or lower the component floors to keep more, tighten them to remove more, or use `--no-cleanup` to deliver the mesh exactly as extracted |

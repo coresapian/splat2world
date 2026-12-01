@@ -1,3 +1,12 @@
+> **Superseded record, kept as history (2026-11-30).** This design
+> document was written when the pipeline's trainer and mesh stage were
+> Gaussian Opacity Fields. That tool has since been removed from the
+> pipeline entirely on David's order: training is now FasterGS in the
+> NeRFICG framework, and the mesh comes from TSDF depth fusion. The
+> comparison below is retained unchanged as the historical record of
+> the Hierarchical 3D Gaussians design question; it does not describe
+> the current pipeline. See SETUP.md and USAGE.md for the current one.
+
 # Phase 2b Design Proposal: Hierarchical 3D Gaussians for Large Scenes
 
 **Project:** splat2world

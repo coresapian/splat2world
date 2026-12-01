@@ -2,7 +2,7 @@
 
 Standard library ``unittest`` only. These tests pin the command-building
 interface and the dry-run behaviour of ``orchestrator``; they never run
-COLMAP, GOF, ffmpeg, or splat-transform for real.
+COLMAP, the NeRFICG framework, ffmpeg, or splat-transform for real.
 
 Run from the repo root with:  python -m unittest discover -s tests
 """
@@ -29,13 +29,18 @@ from orchestrator import (  # noqa: E402
     build_collision_command,
     build_colmap_commands,
     build_frame_extract_command,
-    build_gof_commands,
+    build_train_command,
+    build_tsdf_command,
+    build_undistort_command,
+    fastergs_config_text,
+    fastergs_config_path,
+    undistorted_dir,
     build_nvidia_smi_command,
     build_vcar_command,
     check_tools,
     copy_segmentation_outputs,
     expected_segmentation_outputs,
-    gof_mesh_path,
+    tsdf_mesh_path,
     model_dir,
     parse_nvidia_smi_memory_used,
     read_vcar_targets,
@@ -76,7 +81,7 @@ def make_cfg(root: Path, **overrides) -> Config:
         input_path=root / "input",
         output_dir=root / "output",
         work_dir=root / "work",
-        gof_dir=root / "gof",
+        nerficg_dir=root / "nerficg",
     )
     values.update(overrides)
     return Config(**values)
@@ -96,7 +101,9 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cfg.ffmpeg_bin, "ffmpeg")
             self.assertEqual(cfg.splat_transform_bin, "splat-transform")
             self.assertEqual(cfg.iterations, 30000)
-            self.assertEqual(cfg.resolution, 2)
+            self.assertEqual(cfg.image_scale_factor, 0.5)
+            self.assertEqual(cfg.depth_opacity_threshold, 0.5)
+            self.assertEqual(cfg.tsdf_voxel_length, 0.0)
             self.assertEqual(cfg.fps, 2.0)
             self.assertEqual(cfg.seed_pos, "0,1.6,0")
             self.assertEqual(cfg.voxel_size, 0.05)
@@ -179,28 +186,55 @@ class ColmapCommandTests(unittest.TestCase):
             self.assertTrue(arg_value(mapper, "--output_path"))
 
 
-class GofCommandTests(unittest.TestCase):
-    def test_gof_returns_exactly_two_commands(self):
+class TrainerCommandTests(unittest.TestCase):
+    def test_undistort_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(Path(tmp))
-            commands = build_gof_commands(cfg)
-            self.assertEqual(len(commands), 2)
+            command = build_undistort_command(cfg)
+            self.assertEqual(command[0], cfg.colmap_bin)
+            self.assertIn("image_undistorter", command)
+            self.assertEqual(
+                arg_value(command, "--output_path"), str(undistorted_dir(cfg))
+            )
+            self.assertEqual(arg_value(command, "--output_type"), "COLMAP")
 
-    def test_gof_train_command(self):
+    def test_train_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(Path(tmp))
-            train = build_gof_commands(cfg)[0]
+            train = build_train_command(cfg)
             self.assertTrue(any(part.endswith("train.py") for part in train))
-            self.assertEqual(arg_value(train, "-s"), str(scene_dir(cfg)))
-            self.assertEqual(arg_value(train, "-m"), str(model_dir(cfg)))
-            self.assertEqual(arg_value(train, "--iterations"), "30000")
+            self.assertEqual(
+                arg_value(train, "--config"), str(fastergs_config_path(cfg))
+            )
 
-    def test_gof_extract_mesh_command(self):
+    def test_fastergs_config_text_records_the_live_run_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(Path(tmp))
-            extract = build_gof_commands(cfg)[1]
-            self.assertTrue(any(part.endswith("extract_mesh.py") for part in extract))
-            self.assertEqual(arg_value(extract, "--iteration"), "30000")
+            text = fastergs_config_text(cfg)
+            self.assertIn("TYPE: Colmap", text)
+            self.assertIn(f"PATH: {undistorted_dir(cfg)}", text)
+            self.assertIn("IMAGE_SCALE_FACTOR: 0.5", text)
+            self.assertIn("TYPE: FasterGS", text)
+            self.assertIn("ITERATIONS: 30000", text)
+            self.assertIn("APPLY_PCA: false", text)
+            self.assertIn("SAVE_FINAL_CHECKPOINT: true", text)
+            self.assertIn("SAVE_TRAINING_STATE: true", text)
+            self.assertIn(f"PATH: {model_dir(cfg)}", text)
+
+    def test_tsdf_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            command = build_tsdf_command(cfg)
+            self.assertTrue(any(part.endswith("tsdf_mesh.py") for part in command))
+            self.assertEqual(arg_value(command, "--splat"), str(splat_path(cfg)))
+            self.assertEqual(
+                arg_value(command, "--scene"), str(undistorted_dir(cfg))
+            )
+            self.assertEqual(
+                arg_value(command, "--output"), str(tsdf_mesh_path(cfg))
+            )
+            self.assertEqual(arg_value(command, "--opacity-threshold"), "0.5")
+            self.assertEqual(arg_value(command, "--image-scale-factor"), "0.5")
 
 
 class CollisionCommandTests(unittest.TestCase):
@@ -243,20 +277,12 @@ class PathHelperTests(unittest.TestCase):
             self.assertIsInstance(model_dir(cfg), Path)
             self.assertNotEqual(scene_dir(cfg), model_dir(cfg))
 
-            mesh_path = gof_mesh_path(cfg)
-            self.assertTrue(
-                str(mesh_path).endswith(
-                    "test/ours_30000/fusion/mesh_binary_search_7.ply"
-                )
-            )
+            mesh_path = tsdf_mesh_path(cfg)
+            self.assertTrue(str(mesh_path).endswith("tsdf/mesh.ply"))
             self.assertTrue(str(mesh_path).startswith(str(model_dir(cfg))))
 
             point_cloud = splat_path(cfg)
-            self.assertTrue(
-                str(point_cloud).endswith(
-                    "point_cloud/iteration_30000/point_cloud.ply"
-                )
-            )
+            self.assertTrue(str(point_cloud).endswith("final.ply"))
             self.assertTrue(str(point_cloud).startswith(str(model_dir(cfg))))
 
 
@@ -297,7 +323,7 @@ class VramMonitorTests(unittest.TestCase):
         self.assertEqual(monitor.peak_mib, 900)
         self.assertEqual(monitor.sample_count, 4)
         data = monitor.to_dict()
-        self.assertEqual(data["stage"], "gof_train")
+        self.assertEqual(data["stage"], "fastergs_train")
         self.assertEqual(data["peak_mib"], 900)
         self.assertEqual(data["samples"], 4)
         self.assertIs(data["available"], True)
@@ -358,7 +384,7 @@ class RunPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = self._cfg_with_image_input(root)
-            cfg.gof_dir.mkdir(parents=True)
+            cfg.nerficg_dir.mkdir(parents=True)
 
             result = run_pipeline(cfg, dry_run=True)
 
@@ -378,12 +404,12 @@ class RunPipelineTests(unittest.TestCase):
             self.assertIs(metadata["vram"]["available"], False)
             self.assertIsNone(metadata["vram"]["peak_mib"])
             self.assertEqual(metadata["vram"]["samples"], 0)
-            self.assertEqual(metadata["vram"]["stage"], "gof_train")
+            self.assertEqual(metadata["vram"]["stage"], "fastergs_train")
             self.assertIn("dry_run", metadata["vram"]["unavailable_reason"])
             self.assertEqual(result["vram"], metadata["vram"])
 
             # A dry run must not touch the tools or produce stage outputs.
-            self.assertEqual(list(cfg.gof_dir.iterdir()), [])
+            self.assertEqual(list(cfg.nerficg_dir.iterdir()), [])
 
     def test_run_pipeline_missing_input_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -392,11 +418,11 @@ class RunPipelineTests(unittest.TestCase):
             with self.assertRaises((ValueError, FileNotFoundError)):
                 run_pipeline(cfg, dry_run=True)
 
-    def test_run_pipeline_missing_gof_tools_raises_file_not_found(self):
+    def test_run_pipeline_missing_trainer_tools_raises_file_not_found(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = self._cfg_with_image_input(root)
-            cfg.gof_dir.mkdir(parents=True)  # empty: no train.py inside
+            cfg.nerficg_dir.mkdir(parents=True)  # empty: no train.py inside
             with self.assertRaises(FileNotFoundError):
                 run_pipeline(cfg, dry_run=False)
 
@@ -536,16 +562,17 @@ class VcarCopyTests(unittest.TestCase):
 
 
 class VcarCheckToolsTests(unittest.TestCase):
-    def _cfg_with_gof(self, root: Path) -> Config:
+    def _cfg_with_trainer(self, root: Path) -> Config:
         cfg = make_vcar_cfg(root)
-        cfg.gof_dir.mkdir(parents=True, exist_ok=True)
-        (cfg.gof_dir / "train.py").write_text("")
-        (cfg.gof_dir / "extract_mesh.py").write_text("")
+        cfg.nerficg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.nerficg_dir / "train.py").write_text("")
+        fastergs_method = cfg.nerficg_dir / "src" / "Methods" / "FasterGS"
+        fastergs_method.mkdir(parents=True, exist_ok=True)
         return cfg
 
     def test_check_tools_missing_vcar_raises_file_not_found(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = self._cfg_with_gof(Path(tmp))
+            cfg = self._cfg_with_trainer(Path(tmp))
             cfg.vcar_dir.mkdir(parents=True)  # empty: no VCAR scripts inside
             with mock.patch.object(
                 orchestrator.shutil, "which", return_value="/usr/bin/tool"
@@ -556,7 +583,7 @@ class VcarCheckToolsTests(unittest.TestCase):
 
     def test_check_tools_missing_vcar_config_raises_file_not_found(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = self._cfg_with_gof(Path(tmp))
+            cfg = self._cfg_with_trainer(Path(tmp))
             runner = cfg.vcar_dir / "eval_utils" / "run_lerf_ovs.py"
             runner.parent.mkdir(parents=True)
             runner.write_text("")
@@ -593,7 +620,7 @@ class VcarDryRunTests(unittest.TestCase):
             stages = list(result["stage_durations_seconds"])
             self.assertIn("vcar_segmentation", stages)
             self.assertLess(
-                stages.index("gof_extract_mesh"), stages.index("vcar_segmentation")
+                stages.index("tsdf_mesh"), stages.index("vcar_segmentation")
             )
             self.assertLess(stages.index("vcar_segmentation"), stages.index("collision"))
             # A dry run runs nothing: no VCAR staging output is produced.
@@ -989,7 +1016,7 @@ class QualityCheckTests(unittest.TestCase):
             input_dir.mkdir(parents=True)
             (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
             cfg = make_cfg(root, input_path=input_dir)
-            cfg.gof_dir.mkdir(parents=True)
+            cfg.nerficg_dir.mkdir(parents=True)
             result = run_pipeline(cfg, dry_run=True)
             quality = result["quality_checks"]
             self.assertIs(quality["skipped"], True)
@@ -1604,7 +1631,7 @@ class MeshCleanupTests(unittest.TestCase):
             self.assertEqual(clean.read_bytes(), before)
 
     def test_binary_ply_cleanup_roundtrip(self):
-        # GOF delivers a binary PLY, so the file path must work in
+        # The TSDF stage delivers a binary PLY, so the file path must work in
         # binary_little_endian as well as ascii, preserving the
         # vertex property shape.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1707,8 +1734,11 @@ class MetadataContractTests(unittest.TestCase):
                 "mesh_face_count": 39000,
             }
             metadata = _base_metadata(
-                cfg, False, {"gof_train": 10.0, "collision": 2.5}, counts=counts
+                cfg, False, {"fastergs_train": 10.0, "collision": 2.5}, counts=counts
             )
+            self.assertEqual(metadata["trainer"], "FasterGS")
+            self.assertIn("TSDF", metadata["mesh_route"])
+            self.assertEqual(metadata["image_scale_factor"], 0.5)
             self.assertEqual(metadata["fps"], 3.5)
             self.assertEqual(metadata["total_duration_seconds"], 12.5)
             self.assertEqual(metadata["gaussian_count"], 50000)
@@ -1721,7 +1751,7 @@ class MetadataContractTests(unittest.TestCase):
     def test_base_metadata_counts_default_to_null(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(Path(tmp))
-            metadata = _base_metadata(cfg, True, {"gof_train": 0.0})
+            metadata = _base_metadata(cfg, True, {"fastergs_train": 0.0})
             for key in (
                 "gaussian_count",
                 "mesh_vertex_count",

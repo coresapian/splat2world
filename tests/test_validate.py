@@ -105,8 +105,8 @@ def good_metadata(**overrides) -> dict:
             "colmap_feature_extractor": 60.0,
             "colmap_sequential_matcher": 60.0,
             "colmap_mapper": 120.0,
-            "gof_train": 3600.0,
-            "gof_extract_mesh": 300.0,
+            "fastergs_train": 3600.0,
+            "tsdf_mesh": 300.0,
             "collision": 60.0,
         },
         "outputs": {
@@ -334,7 +334,7 @@ class PassingFixtureTests(unittest.TestCase):
     def test_full_pass_with_phase2_vram_object(self):
         """Phase 2's exact shape: top level vram object, peak_mib."""
         vram = {
-            "stage": "gof_train",
+            "stage": "fastergs_train",
             "available": True,
             "peak_mib": 12000,
             "samples": 3600,
@@ -353,7 +353,7 @@ class PassingFixtureTests(unittest.TestCase):
     def test_phase2_vram_unavailable_warns_not_fails(self):
         """available=false is monitoring unavailable, not a pipeline fail."""
         vram = {
-            "stage": "gof_train",
+            "stage": "fastergs_train",
             "available": False,
             "peak_mib": None,
             "samples": 0,
@@ -658,7 +658,7 @@ class FailingFixtureTests(unittest.TestCase):
     def test_missing_stage_timing_fails_training(self):
         with tempfile.TemporaryDirectory() as tmp:
             durations = good_metadata()["stage_durations_seconds"]
-            del durations["gof_train"]
+            del durations["fastergs_train"]
             output_dir, work_dir = build_run(
                 Path(tmp), metadata=good_metadata(stage_durations_seconds=durations)
             )
@@ -688,7 +688,7 @@ class FailingFixtureTests(unittest.TestCase):
 
     def test_phase2_vram_peak_over_card_fails(self):
         vram = {
-            "stage": "gof_train",
+            "stage": "fastergs_train",
             "available": True,
             "peak_mib": 20000,
             "samples": 10,

@@ -5,11 +5,20 @@ Pipeline (one input, end to end):
     iPhone video or image folder
       -> frame extraction          (ffmpeg, video inputs only)
       -> SfM                       (COLMAP: feature_extractor, matcher, mapper)
-      -> training + mesh           (Gaussian Opacity Fields: train.py,
-                                    extract_mesh.py)
-      -> export                    (trained splat and GOF mesh copied into
-                                    the output layout)
-          -> mesh to GLB               (the exported GOF mesh, converted from
+      -> image undistortion        (COLMAP image_undistorter: PINHOLE
+                                    cameras and undistorted images, the
+                                    scene form the trainer consumes)
+      -> training                  (FasterGS, a method plugin for the
+                                    NeRFICG framework: train.py with a
+                                    generated config, Colmap dataset on
+                                    the undistorted scene)
+      -> mesh                      (TSDF depth fusion: depths rendered
+                                    from the trained splat with gsplat,
+                                    fused with Open3D's scalable TSDF
+                                    volume by tsdf_mesh.py)
+      -> export                    (trained splat and TSDF mesh copied
+                                    into the output layout)
+          -> mesh to GLB               (the exported TSDF mesh, converted from
                                          PLY to GLB in-process, standard library
                                          only)
       -> segmentation              (VCAR, only with --segment: its own
@@ -21,7 +30,7 @@ Pipeline (one input, end to end):
                                     fails the whole run, after metadata
                                     has been written with the failure)
 
-    While the Gaussian Opacity Fields training stage runs, video memory
+    While the FasterGS training stage runs, video memory
     (VRAM) use is polled with nvidia-smi and the peak is recorded in
     metadata.json (Phase 2, part 1). Monitoring is instrumentation only:
     it never kills or fails the training run, and if nvidia-smi is absent
@@ -48,7 +57,7 @@ the runner talks to it at --vcar-api-url and fails if it is not there.
 
 Output layout (under --output-dir):
 
-    geometry/high_quality_mesh.ply   faithful mesh from GOF
+    geometry/high_quality_mesh.ply   faithful mesh from TSDF depth fusion
     geometry/collision_mesh.glb     collision mesh from splat-transform
     geometry/scene.voxel.json/.bin  voxel grid written by splat-transform
     visuals/scene.ply                trained Gaussian splat
@@ -73,8 +82,10 @@ A stage that exits non-zero, or an expected output file that does not
 appear, raises RuntimeError immediately. Nothing is substituted, skipped,
 or retried with a different tool.
 
-Standard library only. The external tools (COLMAP, ffmpeg, a Gaussian
-Opacity Fields checkout, VCAR when segmentation is requested, and
+Standard library only. The external tools (COLMAP, ffmpeg, a NeRFICG
+framework checkout with the FasterGS method plugin, the TSDF mesh script
+tsdf_mesh.py beside this file (which needs gsplat, Open3D and pycolmap in
+the Python that runs it), VCAR when segmentation is requested, and
 splat-transform) are invoked as subprocesses
 and must already be installed on the machine that runs this script
 (the target machine is an RTX 4060 Ti 16 GB box; this file itself is
@@ -113,13 +124,24 @@ class Config:
     input_path: Path
     output_dir: Path
     work_dir: Path
-    gof_dir: Path
+    nerficg_dir: Path
     python_bin: str = "python"
     colmap_bin: str = "colmap"
     ffmpeg_bin: str = "ffmpeg"
     splat_transform_bin: str = "splat-transform"
     iterations: int = 30000
-    resolution: int = 2
+    image_scale_factor: float = 0.5
+    # TSDF mesh stage settings. depth_opacity_threshold = 0.5: a rendered
+    # pixel whose accumulated opacity is below this is treated as
+    # unreliable and masked out of the fusion, the rule the live FasterGS
+    # run's TSDF route was built with. tsdf_voxel_length = 0.0 means the
+    # TSDF script derives the voxel length from the measured scene extent
+    # (extent / 512, truncation 4x the voxel length) and records the
+    # values it used; a positive value pins the voxel length in scene
+    # units.
+    depth_opacity_threshold: float = 0.5
+    tsdf_voxel_length: float = 0.0
+    tsdf_script: Path | None = None
     fps: float = 2.0
     seed_pos: str = "0,1.6,0"
     voxel_size: float = 0.05
@@ -148,16 +170,16 @@ class Config:
     # camera path, so the outputs cannot be trusted.
     quality_min_registered_fraction: float = 0.5
     # quality_min_mesh_vertices = 1000 and quality_min_mesh_faces = 1000:
-    # a room-scale mesh extracted by marching tetrahedra from a trained
-    # opacity field has many thousands of vertices and faces. A count
-    # under 1000 can only be a degenerate or nearly empty extraction,
-    # not a usable geometry source of truth.
+    # a room-scale mesh fused by TSDF depth fusion from a trained splat
+    # has many thousands of vertices and faces. A count under 1000 can
+    # only be a degenerate or nearly empty fusion, not a usable geometry
+    # source of truth.
     quality_min_mesh_vertices: int = 1000
     quality_min_mesh_faces: int = 1000
-    # quality_min_gaussians = 10000: Gaussian Opacity Fields training for
-    # 30000 iterations on a room-scale scene produces hundreds of
-    # thousands of Gaussians. Under 10000 means training was truncated
-    # or the scene collapsed, and the splat will not be photoreal.
+    # quality_min_gaussians = 10000: FasterGS training for 30000
+    # iterations on a room-scale scene produces hundreds of thousands of
+    # Gaussians. Under 10000 means training was truncated or the scene
+    # collapsed, and the splat will not be photoreal.
     quality_min_gaussians: int = 10000
     # quality_min_collision_mesh_bytes = 1024: a binary glTF (GLB) file
     # carrying real collision geometry is at least several kilobytes
@@ -176,7 +198,26 @@ class Config:
         self.input_path = Path(self.input_path)
         self.output_dir = Path(self.output_dir)
         self.work_dir = Path(self.work_dir)
-        self.gof_dir = Path(self.gof_dir)
+        self.nerficg_dir = Path(self.nerficg_dir)
+        if self.tsdf_script is None:
+            self.tsdf_script = Path(__file__).with_name("tsdf_mesh.py")
+        else:
+            self.tsdf_script = Path(self.tsdf_script)
+        if not 0.0 < self.image_scale_factor <= 1.0:
+            raise ValueError(
+                "image_scale_factor must be in (0, 1], "
+                f"got {self.image_scale_factor!r}"
+            )
+        if not 0.0 <= self.depth_opacity_threshold <= 1.0:
+            raise ValueError(
+                "depth_opacity_threshold must be between 0 and 1, "
+                f"got {self.depth_opacity_threshold!r}"
+            )
+        if self.tsdf_voxel_length < 0.0:
+            raise ValueError(
+                "tsdf_voxel_length must be zero (derive from scene extent) "
+                f"or positive, got {self.tsdf_voxel_length!r}"
+            )
         if self.cleanup_outlier_sigma <= 0:
             raise ValueError("cleanup_outlier_sigma must be greater than zero")
         if self.cleanup_min_component_vertices < 1:
@@ -240,34 +281,46 @@ def sparse_model_dir(cfg: Config) -> Path:
     return sparse_dir(cfg) / "0"
 
 
+def undistorted_dir(cfg: Config) -> Path:
+    """Undistorted scene written by COLMAP image_undistorter.
+
+    Holds undistorted images and a sparse model with PINHOLE cameras.
+    The FasterGS trainer consumes this scene (its Colmap dataset reads
+    the undistorted images), and the TSDF stage reads its cameras, for
+    the same reason the live run undistorted before training: the
+    trainer's loader expects PINHOLE cameras, and rendered depths must
+    match the cameras the splat was trained with.
+    """
+    return cfg.work_dir / "scene_undistorted"
+
+
+def undistorted_sparse_dir(cfg: Config) -> Path:
+    """Sparse model inside the undistorted scene (sparse/ under it)."""
+    return undistorted_dir(cfg) / "sparse" / "0"
+
+
 def model_dir(cfg: Config) -> Path:
-    """GOF model directory (train.py -m)."""
+    """Trainer output directory (the NeRFICG run's output path)."""
     return cfg.work_dir / "model"
 
 
-def gof_mesh_path(cfg: Config) -> Path:
-    """Mesh written by GOF extract_mesh.py for the configured iteration."""
-    return (
-        model_dir(cfg)
-        / "test"
-        / f"ours_{cfg.iterations}"
-        / "fusion"
-        / "mesh_binary_search_7.ply"
-    )
+def fastergs_config_path(cfg: Config) -> Path:
+    """Generated NeRFICG config for the FasterGS training run."""
+    return cfg.work_dir / "fastergs_config.yaml"
+
+
+def tsdf_mesh_path(cfg: Config) -> Path:
+    """Mesh written by the TSDF fusion stage (tsdf_mesh.py)."""
+    return model_dir(cfg) / "tsdf" / "mesh.ply"
 
 
 def splat_path(cfg: Config) -> Path:
-    """Trained Gaussian splat written by GOF train.py."""
-    return (
-        model_dir(cfg)
-        / "point_cloud"
-        / f"iteration_{cfg.iterations}"
-        / "point_cloud.ply"
-    )
+    """Trained Gaussian splat exported by the FasterGS run (final.ply)."""
+    return model_dir(cfg) / "final.ply"
 
 
 def mesh_out_path(cfg: Config) -> Path:
-    """The retained PLY: the GOF mesh exactly as extracted.
+    """The retained PLY: the TSDF mesh exactly as fused.
 
     Kept beside the GLB because it is the lossless source the GLB is
     converted from and Blender edits PLY natively. The plan's primary
@@ -312,7 +365,7 @@ def _read_ply(path: Path):
     tuples (not yet triangulated). normals, colours, and uvs are either
     lists aligned with positions or None when the file does not carry
     them. Supports ascii, binary_little_endian, and binary_big_endian
-    PLY 1.0, which covers what GOF extract_mesh.py writes
+    PLY 1.0, which covers what Open3D's TSDF extraction writes
     (binary_little_endian, positions and a face vertex_indices list).
     Anything else raises ValueError naming the problem; nothing is
     guessed or substituted.
@@ -489,8 +542,9 @@ def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
 
     Returns (vertex_count, face_count, triangle_count). face_count is the
     number of faces in the PLY; triangle_count is the number of triangles
-    in the GLB. The two are equal for a triangle mesh, which is what GOF
-    extracts; a polygon face is fan-triangulated in place, so vertices
+    in the GLB. The two are equal for a triangle mesh, which is what
+    TSDF fusion produces; a polygon face is fan-triangulated in place,
+    so vertices
     are never added, removed, or reordered either way.
     Raises FileNotFoundError naming the source when it does not exist,
     and ValueError naming the defect when the PLY cannot be converted.
@@ -699,8 +753,8 @@ def build_frame_extract_command(cfg: Config) -> list[str]:
 def build_colmap_commands(cfg: Config) -> list[list[str]]:
     """COLMAP: feature_extractor, matcher (per cfg.matcher), mapper.
 
-    The mapper writes the sparse model to <sparse_dir>/0/..., which is the
-    layout GOF (3DGS data format) expects under scene_dir.
+    The mapper writes the sparse model to <sparse_dir>/0/..., the layout
+    the COLMAP image undistortion stage below consumes.
     """
     db = str(database_path(cfg))
     images = str(images_dir(cfg))
@@ -737,29 +791,97 @@ def build_colmap_commands(cfg: Config) -> list[list[str]]:
     ]
 
 
-def build_gof_commands(cfg: Config) -> list[list[str]]:
-    """GOF: train, then extract_mesh. Both run with cwd=cfg.gof_dir."""
+def build_undistort_command(cfg: Config) -> list[str]:
+    """COLMAP image_undistorter: PINHOLE cameras + undistorted images.
+
+    Writes the undistorted scene (images plus sparse model) that the
+    FasterGS trainer and the TSDF stage consume.
+    """
     return [
-        [
-            cfg.python_bin,
-            "train.py",
-            "-s",
-            str(scene_dir(cfg)),
-            "-m",
-            str(model_dir(cfg)),
-            "-r",
-            str(cfg.resolution),
-            "--iterations",
-            str(cfg.iterations),
-        ],
-        [
-            cfg.python_bin,
-            "extract_mesh.py",
-            "-m",
-            str(model_dir(cfg)),
-            "--iteration",
-            str(cfg.iterations),
-        ],
+        cfg.colmap_bin,
+        "image_undistorter",
+        "--image_path",
+        str(images_dir(cfg)),
+        "--input_path",
+        str(sparse_model_dir(cfg)),
+        "--output_path",
+        str(undistorted_dir(cfg)),
+        "--output_type",
+        "COLMAP",
+    ]
+
+
+def fastergs_config_text(cfg: Config) -> str:
+    """The NeRFICG config for one FasterGS training run, as text.
+
+    The settings are the ones the live FasterGS run on the 4060 Ti box
+    actually used: the framework's Colmap dataset on the undistorted
+    scene, IMAGE_SCALE_FACTOR 0.5 (half-scale training images), APPLY_PCA
+    false so the splat stays in the COLMAP coordinate frame the mesh
+    stage needs, and checkpoint saving on (final checkpoint plus
+    training state, so a long run is resumable). Every other setting
+    takes the framework's own default, exactly as in the live run, whose
+    config started from the authors' example config.
+    """
+    return (
+        "DATASET:\n"
+        "  TYPE: Colmap\n"
+        f"  PATH: {undistorted_dir(cfg)}\n"
+        f"  IMAGE_SCALE_FACTOR: {cfg.image_scale_factor}\n"
+        "METHOD:\n"
+        "  TYPE: FasterGS\n"
+        "TRAINING:\n"
+        f"  ITERATIONS: {cfg.iterations}\n"
+        "  APPLY_PCA: false\n"
+        "  CHECKPOINT:\n"
+        "    SAVE_FINAL_CHECKPOINT: true\n"
+        "    SAVE_TRAINING_STATE: true\n"
+        "OUTPUT:\n"
+        f"  PATH: {model_dir(cfg)}\n"
+    )
+
+
+def build_train_command(cfg: Config) -> list[str]:
+    """FasterGS training through the NeRFICG framework's train.py.
+
+    Runs with cwd=cfg.nerficg_dir; the config is the generated file at
+    fastergs_config_path(cfg), written by run_pipeline before the stage
+    runs (and by the dry-run path never: a dry run writes no config and
+    the printed command names the path it would use).
+    """
+    return [
+        cfg.python_bin,
+        "train.py",
+        "--config",
+        str(fastergs_config_path(cfg)),
+    ]
+
+
+def build_tsdf_command(cfg: Config) -> list[str]:
+    """TSDF mesh stage: tsdf_mesh.py renders depths and fuses them.
+
+    The script renders every training view's depth and accumulated
+    opacity from the trained splat with gsplat, masks pixels below
+    cfg.depth_opacity_threshold, and fuses the depths with Open3D's
+    scalable TSDF volume, writing tsdf_mesh_path(cfg). It runs with the
+    caller's Python (cfg.python_bin), which must have gsplat, Open3D
+    and pycolmap installed; see SETUP.md.
+    """
+    return [
+        cfg.python_bin,
+        str(cfg.tsdf_script),
+        "--splat",
+        str(splat_path(cfg)),
+        "--scene",
+        str(undistorted_dir(cfg)),
+        "--output",
+        str(tsdf_mesh_path(cfg)),
+        "--image-scale-factor",
+        str(cfg.image_scale_factor),
+        "--opacity-threshold",
+        str(cfg.depth_opacity_threshold),
+        "--voxel-length",
+        str(cfg.tsdf_voxel_length),
     ]
 
 
@@ -940,7 +1062,7 @@ def check_tools(cfg: Config, input_kind: str) -> None:
     binaries = [
         ("COLMAP", cfg.colmap_bin),
         ("splat-transform", cfg.splat_transform_bin),
-        ("Python (for GOF)", cfg.python_bin),
+        ("Python (for the NeRFICG framework and the TSDF stage)", cfg.python_bin),
     ]
     if input_kind == "video":
         binaries.append(("ffmpeg", cfg.ffmpeg_bin))
@@ -949,13 +1071,23 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             raise FileNotFoundError(
                 f"required tool not found: {name} (looked for {binary!r} on PATH)"
             )
-    for script in ("train.py", "extract_mesh.py"):
-        candidate = cfg.gof_dir / script
-        if not candidate.is_file():
-            raise FileNotFoundError(
-                f"required tool not found: Gaussian Opacity Fields {script} "
-                f"(looked for {candidate})"
-            )
+    candidate = cfg.nerficg_dir / "train.py"
+    if not candidate.is_file():
+        raise FileNotFoundError(
+            f"required tool not found: NeRFICG framework train.py "
+            f"(looked for {candidate})"
+        )
+    candidate = cfg.nerficg_dir / "src" / "Methods" / "FasterGS"
+    if not candidate.is_dir():
+        raise FileNotFoundError(
+            f"required tool not found: FasterGS method plugin "
+            f"(looked for {candidate})"
+        )
+    if not cfg.tsdf_script.is_file():
+        raise FileNotFoundError(
+            f"required tool not found: TSDF mesh script "
+            f"(looked for {cfg.tsdf_script})"
+        )
     if cfg.segment:
         _require_vcar_settings(cfg)
         for script in ("eval_utils/run_lerf_ovs.py", "sam3_segment_api.py"):
@@ -1127,7 +1259,7 @@ class VramMonitor:
     def to_dict(self) -> dict:
         """The metadata.json ``vram`` entry for the training stage."""
         return {
-            "stage": "gof_train",
+            "stage": "fastergs_train",
             "available": self.available,
             "peak_mib": self.peak_mib,
             "samples": self.sample_count,
@@ -1541,7 +1673,7 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
     # Cross-check: the GLB vertex count must equal the PLY vertex count
     # exactly, and the GLB triangle count must equal the PLY face count
     # exactly. The Phase 6 converter never adds, removes, or reorders
-    # vertices, and a GOF mesh is a triangle mesh, so any divergence
+    # vertices, and a TSDF mesh is a triangle mesh, so any divergence
     # means the GLB was not converted from the retained PLY of this run.
     glb_path = mesh_glb_out_path(cfg)
     glb_measured: dict = {"path": str(glb_path), "size_bytes": None,
@@ -1883,9 +2015,11 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
         stages.append(("frame_extract", build_frame_extract_command(cfg), None))
     for command in build_colmap_commands(cfg):
         stages.append((f"colmap_{command[1]}", command, None))
-    train_cmd, extract_cmd = build_gof_commands(cfg)
-    stages.append(("gof_train", train_cmd, cfg.gof_dir))
-    stages.append(("gof_extract_mesh", extract_cmd, cfg.gof_dir))
+    stages.append(
+        ("colmap_image_undistorter", build_undistort_command(cfg), None)
+    )
+    stages.append(("fastergs_train", build_train_command(cfg), cfg.nerficg_dir))
+    stages.append(("tsdf_mesh", build_tsdf_command(cfg), None))
     if cfg.segment:
         stages.append(("vcar_segmentation", build_vcar_command(cfg), cfg.vcar_dir))
     stages.append(("collision", build_collision_command(cfg), None))
@@ -1923,8 +2057,8 @@ def _segmentation_metadata(
 def read_ply_counts(path: Path) -> tuple[int, int]:
     """(vertex count, face count) from a PLY file header.
 
-    In a trained splat PLY each vertex is one Gaussian; in the Gaussian
-    Opacity Fields mesh PLY each face is one triangle. Only the header
+    In a trained splat PLY each vertex is one Gaussian; in the TSDF
+    mesh PLY each face is one triangle. Only the header
     is read (the element lines sit before end_header, near the top of
     the file). Raises ValueError when the file does not start with the
     PLY magic, has no end_header within the first 64 KB, or declares
@@ -2003,7 +2137,14 @@ def _base_metadata(
         "input": str(cfg.input_path),
         "dry_run": dry_run,
         "iterations": cfg.iterations,
-        "resolution": cfg.resolution,
+        "trainer": "FasterGS",
+        "mesh_route": (
+            "TSDF depth fusion (gsplat rendered depths, Open3D "
+            "ScalableTSDFVolume)"
+        ),
+        "image_scale_factor": cfg.image_scale_factor,
+        "depth_opacity_threshold": cfg.depth_opacity_threshold,
+        "tsdf_voxel_length": cfg.tsdf_voxel_length,
         "fps": cfg.fps,
         "seed_pos": cfg.seed_pos,
         "voxel_size": cfg.voxel_size,
@@ -2539,6 +2680,13 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         poll_interval_seconds=cfg.vram_poll_interval_seconds,
     )
 
+    # The FasterGS config is generated before the training stage runs:
+    # the framework reads its dataset, method and checkpoint settings
+    # from this one file.
+    fastergs_config_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+    fastergs_config_path(cfg).write_text(fastergs_config_text(cfg), encoding="utf-8")
+    print(f"[fastergs_train] config written to {fastergs_config_path(cfg)}", flush=True)
+
     # Every planned stage except collision and segmentation runs first:
     # the collision command reads the exported splat
     # (output/visuals/scene.ply), which only exists after the export copy
@@ -2551,13 +2699,13 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             stage,
             command,
             cwd=cwd,
-            vram_monitor=vram_monitor if stage == "gof_train" else None,
+            vram_monitor=vram_monitor if stage == "fastergs_train" else None,
         )
 
-    # Export: the trained splat and the GOF mesh move into the output layout.
+    # Export: the trained splat and the TSDF mesh move into the output layout.
     for source, target, label in (
-        (splat_path(cfg), splat_out_path(cfg), "trained splat (point_cloud.ply)"),
-        (gof_mesh_path(cfg), mesh_out_path(cfg), "GOF mesh (mesh_binary_search_7.ply)"),
+        (splat_path(cfg), splat_out_path(cfg), "trained splat (final.ply)"),
+        (tsdf_mesh_path(cfg), mesh_out_path(cfg), "TSDF mesh (mesh.ply)"),
     ):
         if not source.is_file():
             raise RuntimeError(f"expected output missing after training: {label}: {source}")
@@ -2652,7 +2800,8 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         prog="orchestrator",
         description=(
             "splat2world: video or image folder -> COLMAP -> "
-            "Gaussian Opacity Fields (with VRAM monitoring) -> "
+            "FasterGS training in the NeRFICG framework (with VRAM "
+            "monitoring) -> TSDF depth fusion mesh -> "
             "VCAR segmentation (with --segment) -> "
             "PLY to GLB conversion -> splat-transform collision mesh -> "
                 "Phase 4 quality checks."
@@ -2661,13 +2810,15 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--input-path", "--input", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--work-dir", type=Path, default=None)
-    parser.add_argument("--gof-dir", required=True, type=Path)
+    parser.add_argument("--nerficg-dir", required=True, type=Path)
     parser.add_argument("--python-bin", default="python")
     parser.add_argument("--colmap-bin", default="colmap")
     parser.add_argument("--ffmpeg-bin", default="ffmpeg")
     parser.add_argument("--splat-transform-bin", default="splat-transform")
     parser.add_argument("--iterations", type=int, default=30000)
-    parser.add_argument("--resolution", type=int, default=2)
+    parser.add_argument("--image-scale-factor", type=float, default=0.5)
+    parser.add_argument("--depth-opacity-threshold", type=float, default=0.5)
+    parser.add_argument("--tsdf-voxel-length", type=float, default=0.0)
     parser.add_argument("--fps", type=float, default=2.0)
     parser.add_argument("--seed-pos", default="0,1.6,0")
     parser.add_argument("--voxel-size", type=float, default=0.05)
@@ -2694,7 +2845,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     args = parser.parse_args(argv)
     work_dir = args.work_dir
     if work_dir is None:
-        # Scratch space (COLMAP scene + GOF model) lives beside the output
+        # Scratch space (COLMAP scene + trainer model) lives beside the output
         # folder, never inside it, so the output layout stays clean.
         name = args.output_dir.name or "output"
         work_dir = args.output_dir.parent / f"{name}-work"
@@ -2702,13 +2853,15 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         input_path=args.input_path,
         output_dir=args.output_dir,
         work_dir=work_dir,
-        gof_dir=args.gof_dir,
+        nerficg_dir=args.nerficg_dir,
         python_bin=args.python_bin,
         colmap_bin=args.colmap_bin,
         ffmpeg_bin=args.ffmpeg_bin,
         splat_transform_bin=args.splat_transform_bin,
         iterations=args.iterations,
-        resolution=args.resolution,
+        image_scale_factor=args.image_scale_factor,
+        depth_opacity_threshold=args.depth_opacity_threshold,
+        tsdf_voxel_length=args.tsdf_voxel_length,
         fps=args.fps,
         seed_pos=args.seed_pos,
         voxel_size=args.voxel_size,

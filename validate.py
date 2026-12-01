@@ -68,7 +68,7 @@ COLLISION_PASS_BYTES = 1024
 VRAM_PASS_MIB = 15000
 VRAM_CARD_MIB = 16384
 
-REQUIRED_STAGES = ("colmap_mapper", "gof_train", "gof_extract_mesh", "collision")
+REQUIRED_STAGES = ("colmap_mapper", "fastergs_train", "tsdf_mesh", "collision")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 
@@ -154,7 +154,7 @@ def ply_expected_triangle_count(path: Path, header: dict) -> int | None:
     can be read, return the expected triangle count; for any other
     file (binary body, unreadable, face lines not matching the
     header's face count) return None, meaning parity must be judged
-    by direct equality. GOF extract_mesh produces triangle meshes,
+    by direct equality. TSDF fusion produces triangle meshes,
     so this path exists for completeness, not for real pipeline runs.
     """
     if header.get("format") != "ascii":
@@ -272,7 +272,7 @@ def get_vram_info(metadata: dict) -> tuple[float | None, str | None]:
     Phase 2 (branch phase2-vram, commit 3e61d42) writes ONE top level
     key, "vram", whose value is an object with: stage, available,
     peak_mib (integer or null, mebibytes, largest nvidia-smi
-    memory.used during gof_train), samples, nvidia_smi_bin,
+    memory.used during fastergs_train), samples, nvidia_smi_bin,
     poll_interval_seconds, unavailable_reason (string or null).
 
     Semantics from Phase 2: available=false means monitoring did not
@@ -680,7 +680,7 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
     elif vram > VRAM_PASS_MIB:
         checks.append(Check("vram_peak", WARN, f"peak VRAM {vram:.0f} MiB (pass is {VRAM_PASS_MIB} MiB or less)"))
     else:
-        checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MiB (vram.peak_mib, gof_train)"))
+        checks.append(Check("vram_peak", PASS, f"peak VRAM {vram:.0f} MiB (vram.peak_mib, fastergs_train)"))
 
     # 11. Phase 4 quality gate (exact layout, branch phase4-quality,
     # commits 30a6ad2 and 8d568a1, verified against its orchestrator.py).
