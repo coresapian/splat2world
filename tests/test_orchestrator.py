@@ -888,6 +888,78 @@ class InstanceReconColoringTests(unittest.TestCase):
         self.assertNotEqual(volumes[2], volumes[1])
         self.assertEqual(conflicts, [])
 
+    def test_robust_extent_ignores_a_floater_gaussian(self):
+        import random
+
+        import numpy
+
+        import instance_recon
+
+        if getattr(numpy, "array", None) is None:
+            # The Mac's numpy is a broken namespace package (no
+            # array attribute); the helper needs a working numpy.
+            # The same test runs for real on ai-gpu.
+            self.skipTest("numpy is broken in this environment")
+
+        # Plain lists in and floats out: robust_extent converts
+        # internally, and this test must not depend on the test
+        # runner's own numpy being healthy.
+        centres = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]
+        rng = random.Random(7)
+        means = [
+            [rng.uniform(0.0, 10.0), rng.uniform(0.0, 10.0),
+             rng.uniform(0.0, 10.0)]
+            for _ in range(500)
+        ]
+        robust, raw = instance_recon.robust_extent(centres, means)
+        self.assertLess(robust, 11.0)
+        self.assertGreater(raw, 9.0)
+        self.assertLess(raw, 11.0)
+        floater = means + [[1000.0, 0.0, 0.0]]
+        robust2, raw2 = instance_recon.robust_extent(centres, floater)
+        self.assertEqual(raw2, 1000.0)
+        # One floater in 501 means sits outside the 1st-99th
+        # percentile range, so the robust extent barely moves.
+        self.assertLess(robust2, robust + 1.0)
+
+    def test_association_merges_same_object_across_views(self):
+        import instance_recon
+
+        # Records 0 and 1 are the same object in views 0 and 1;
+        # records 2 and 3 are another object in views 0 and 1.
+        groups = instance_recon.greedy_view_disjoint_groups(
+            [0, 1, 0, 1],
+            [(0.9, 0, 1), (0.8, 2, 3)],
+        )
+        self.assertEqual(groups, [[0, 1], [2, 3]])
+
+    def test_association_refuses_a_second_mask_from_the_same_view(self):
+        import instance_recon
+
+        # Pair (1, 2) scores lower than (0, 1) and would put two
+        # view-0 masks (0 and 2) in one group through record 1;
+        # the view-disjoint rule refuses it, so record 2 instead
+        # merges with its own match in view 1 (record 3).
+        groups = instance_recon.greedy_view_disjoint_groups(
+            [0, 1, 0, 1],
+            [(0.9, 0, 1), (0.85, 1, 2), (0.8, 2, 3)],
+        )
+        self.assertEqual(groups, [[0, 1], [2, 3]])
+
+    def test_association_takes_the_best_scoring_pair_first(self):
+        import instance_recon
+
+        # Record 1 can merge with record 0 (score 0.5) or record 2
+        # (score 0.9); the better pair wins, and record 0 is then
+        # blocked from joining by the shared view 1... record 0 is
+        # in view 0 and the group {1, 2} holds views {1, 0}, so the
+        # (0, 1) merge is refused and 0 stays alone.
+        groups = instance_recon.greedy_view_disjoint_groups(
+            [0, 1, 0],
+            [(0.5, 0, 1), (0.9, 1, 2)],
+        )
+        self.assertEqual(groups, [[0], [1, 2]])
+
     def test_coloring_records_soft_conflict_when_volumes_run_out(self):
         import instance_recon
 

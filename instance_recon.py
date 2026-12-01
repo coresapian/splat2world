@@ -21,8 +21,17 @@ with existing libraries:
          this pipeline already has measured geometry, so it uses it)
       -> mask lifting: each mask's valid depth pixels are
          back-projected to world points; masks from different views
-         whose point sets share enough voxels are merged into one
-         global instance (cross-view association)
+         are merged into global instances by greedy view-disjoint
+         association (cross-view association): candidate pairs are
+         scored by shared association voxels as a fraction of the
+         smaller mask's voxel count, taken best first, and a pair
+         merges only when the two groups do not already contain a
+         mask from the same view (one object appears once per view).
+         Plain transitive merging was measured to chain nearly the
+         whole scene into the terrain group through bridge masks;
+         the view-disjoint rule is what keeps instances separate.
+         Pixels no mask covers are not an instance; they fuse with
+         the background instance's volume
       -> proximity graph over global instances (an edge joins two
          instances whose point sets come within the proximity
          distance; the edge weight grows as they get closer)
@@ -110,11 +119,87 @@ def voxel_keys(points, cell_size: float):
     return np.floor(np.asarray(points, dtype=np.float64) / cell_size).astype(np.int64)
 
 
+def robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
+    """(robust_extent, raw_extent) from camera centres and splat means.
+
+    Same derivation as tsdf_mesh.py. Raw extent is the plain
+    max-minus-min spread over centres and all means: one floater
+    Gaussian at 100x the scene distance makes it 100x too large,
+    which is why the voxel length must not come from it. The robust
+    extent keeps the camera centres exactly (they are measured,
+    never outliers) and bounds the means by their 1st-99th
+    percentile range per axis, restricted to means whose opacity
+    reaches the fusion threshold when opacities are given.
+    """
+    import numpy as np
+
+    centres = np.asarray(centres, dtype=np.float64)
+    means = np.asarray(means, dtype=np.float64)
+    all_points = np.concatenate([centres, means], axis=0)
+    raw = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    usable = means
+    if opacities is not None:
+        mask = np.asarray(opacities, dtype=np.float64) >= opacity_threshold
+        if bool(mask.any()):
+            usable = means[mask]
+    finite = usable[np.isfinite(usable).all(axis=1)]
+    if len(finite):
+        low = np.percentile(finite, 1.0, axis=0)
+        high = np.percentile(finite, 99.0, axis=0)
+        robust_min = np.minimum(centres.min(axis=0), low)
+        robust_max = np.maximum(centres.max(axis=0), high)
+        robust = float((robust_max - robust_min).max())
+    else:
+        robust = float((centres.max(axis=0) - centres.min(axis=0)).max())
+    return robust, raw
+
+
 def shared_voxel_counts(keys_a, keys_b) -> int:
     """Number of distinct voxels occupied by both key sets."""
     set_a = {tuple(row) for row in keys_a.tolist()}
     set_b = {tuple(row) for row in keys_b.tolist()}
     return len(set_a & set_b)
+
+
+def greedy_view_disjoint_groups(record_views, scored_pairs):
+    """Merge mask records into global instances, greedily.
+
+    ``record_views`` holds the view index of each mask record.
+    ``scored_pairs`` holds (score, a, b) candidate merges between
+    records of different views, in any order. Pairs are taken best
+    score first (ties broken by record index, so the result is
+    deterministic); a pair merges only when the two groups it would
+    join do not already contain a mask from the same view, because
+    one physical object appears at most once in any single view.
+    Without that rule, transitive merging chains through bridge
+    masks (a roof mask sharing voxels with the terrain, the terrain
+    sharing voxels with a road) and collapses most of the scene
+    into one group, which is what a plain shared-voxel union does
+    on real Segment Anything masks (measured on the DJI village
+    scene: 765 passing pairs, 1 multi-view instance).
+
+    Returns the groups as a list of record-index lists, ordered by
+    each group's smallest record index.
+    """
+    union_find = UnionFind()
+    group_views: dict[int, set] = {
+        index: {view} for index, view in enumerate(record_views)
+    }
+    for _score, a, b in sorted(
+        scored_pairs, key=lambda pair: (-pair[0], pair[1], pair[2])
+    ):
+        ra, rb = union_find.find(a), union_find.find(b)
+        if ra == rb:
+            continue
+        if group_views[ra] & group_views[rb]:
+            continue
+        union_find.union(a, b)
+        root = union_find.find(a)
+        group_views[root] = group_views.pop(ra) | group_views.pop(rb)
+    groups: dict[int, list[int]] = {}
+    for index in range(len(record_views)):
+        groups.setdefault(union_find.find(index), []).append(index)
+    return [groups[root] for root in sorted(groups)]
 
 
 def proximity_edges(instances, proximity_distance: float):
@@ -318,31 +403,36 @@ def _render_depths(splat, views, opacity_threshold: float):
     from gsplat.rendering import rasterization
 
     rendered = []
-    for index, view in enumerate(views):
-        K_torch = torch.tensor(
-            view["K"], dtype=torch.float32, device="cuda").unsqueeze(0)
-        viewmat = torch.tensor(
-            view["world_to_cam"], dtype=torch.float32,
-            device="cuda").unsqueeze(0)
-        colours, alphas, _meta = rasterization(
-            means=splat["means"],
-            quats=splat["quats"],
-            scales=splat["scales"],
-            opacities=splat["opacities"],
-            colors=splat["colours"],
-            viewmats=viewmat,
-            Ks=K_torch,
-            width=view["width"],
-            height=view["height"],
-            render_mode="ED",
-            packed=False,
-        )
-        depth = colours[0, ..., 0].detach().cpu().numpy()
-        opacity = alphas[0, ..., 0].detach().cpu().numpy()
-        valid = (opacity >= opacity_threshold) & (depth > 0.0)
-        rendered.append((depth.astype(np.float32), valid))
-        print(f"[instance_recon] rendered depth {index + 1}/{len(views)} "
-              f"({view['name']})", flush=True)
+    # No gradients are ever used: without no_grad, autograd keeps
+    # every view's rasterization graph alive and a long scene
+    # exhausts a 16 GB card (same note as tsdf_mesh.py).
+    with torch.no_grad():
+        for index, view in enumerate(views):
+            K_torch = torch.tensor(
+                view["K"], dtype=torch.float32, device="cuda").unsqueeze(0)
+            viewmat = torch.tensor(
+                view["world_to_cam"], dtype=torch.float32,
+                device="cuda").unsqueeze(0)
+            colours, alphas, _meta = rasterization(
+                means=splat["means"],
+                quats=splat["quats"],
+                scales=splat["scales"],
+                opacities=splat["opacities"],
+                colors=splat["colours"],
+                viewmats=viewmat,
+                Ks=K_torch,
+                width=view["width"],
+                height=view["height"],
+                render_mode="ED",
+                packed=False,
+            )
+            depth = colours[0, ..., 0].detach().cpu().numpy()
+            opacity = alphas[0, ..., 0].detach().cpu().numpy()
+            valid = (opacity >= opacity_threshold) & (depth > 0.0)
+            rendered.append((depth.astype(np.float32), valid))
+            print(f"[instance_recon] rendered depth "
+                  f"{index + 1}/{len(views)} ({view['name']})",
+                  flush=True)
     return rendered
 
 
@@ -445,8 +535,11 @@ def main(argv: list[str] | None = None) -> int:
                         default=8)
     parser.add_argument("--association-min-overlap-fraction", type=float,
                         default=0.02,
-                        help="shared voxels as a fraction of the smaller "
-                             "mask's voxel count")
+                        help="a cross-view mask pair becomes a merge "
+                             "candidate when its shared voxels reach this "
+                             "fraction of the smaller mask's voxel count; "
+                             "candidates merge greedily, best first, and "
+                             "only between groups with no view in common")
     parser.add_argument("--min-instance-points", type=int, default=200,
                         help="lifted sample points an instance needs "
                              "to survive")
@@ -497,8 +590,11 @@ def main(argv: list[str] | None = None) -> int:
         centres.append(-rotation.T @ translation)
     centres_np = np.stack(centres)
     means_np = splat["means"].detach().cpu().numpy()
-    all_points = np.concatenate([centres_np, means_np], axis=0)
-    extent = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    opacities_np = splat["opacities"].detach().cpu().numpy()
+    extent, raw_extent = robust_extent(
+        centres_np, means_np, opacities_np,
+        opacity_threshold=args.opacity_threshold,
+    )
     if not math.isfinite(extent) or extent <= 0.0:
         raise ValueError(f"scene extent is not usable: {extent}")
     voxel_length = args.voxel_length if args.voxel_length > 0.0 else extent / 512.0
@@ -509,7 +605,8 @@ def main(argv: list[str] | None = None) -> int:
         else 10.0 * voxel_length
     )
     association_cell = voxel_length * args.association_cell_multiplier
-    print(f"[instance_recon] scene extent {extent:.3f}, voxel length "
+    print(f"[instance_recon] scene extent {extent:.3f} (raw "
+          f"{raw_extent:.3f}), voxel length "
           f"{voxel_length:.5f}, truncation {sdf_trunc:.5f}, proximity "
           f"distance {proximity_distance:.3f}, association cell "
           f"{association_cell:.3f}", flush=True)
@@ -534,7 +631,6 @@ def main(argv: list[str] | None = None) -> int:
 
     # Pass 1: segment every view, lift every mask to world points,
     # and associate masks across views by shared association voxels.
-    union_find = UnionFind()
     mask_records: list[dict] = []  # one per (view, mask), in order
     id_maps: list = []
     for view_index, view in enumerate(views):
@@ -543,11 +639,23 @@ def main(argv: list[str] | None = None) -> int:
             generator,
         )
         id_maps.append(id_map)
+        # Mask generation leaves the allocator holding large freed
+        # blocks; return them between views or the reserved pool
+        # grows until a later view runs out of memory (seen at view
+        # 7 of 24 on the 16 GB card without this).
+        torch.cuda.empty_cache()
         depth, valid = rendered[view_index]
         grouped = _back_project(
             depth, valid, id_map, view, args.lift_stride
         )
         for mask_id in sorted(grouped):
+            if mask_id < 0:
+                # Pixels no mask covers are not an instance. They
+                # still fuse, with the background instance's volume
+                # (pass 2), but they take no part in association:
+                # as a record they would bridge every mask in the
+                # view into one group.
+                continue
             record_index = len(mask_records)
             points = grouped[mask_id]
             keys = voxel_keys(points, association_cell)
@@ -582,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
                 if mask_records[a]["view"] == mask_records[b]["view"]:
                     continue
                 shared_counts[(a, b)] += 1
+    scored_pairs = []
     for (a, b), shared in shared_counts.items():
         if shared < args.association_min_shared_voxels:
             continue
@@ -589,21 +698,19 @@ def main(argv: list[str] | None = None) -> int:
             len(mask_records[a]["voxel_set"]),
             len(mask_records[b]["voxel_set"]),
         )
-        if smaller and shared / smaller >= (
-            args.association_min_overlap_fraction
-        ):
-            union_find.union(a, b)
+        if not smaller:
+            continue
+        fraction = shared / smaller
+        if fraction >= args.association_min_overlap_fraction:
+            scored_pairs.append((fraction, a, b))
+    merged_groups = greedy_view_disjoint_groups(
+        [record["view"] for record in mask_records], scored_pairs
+    )
 
     # Global instances: merged mask groups at or over the point floor.
-    groups: dict[int, list[int]] = {}
-    for record in mask_records:
-        groups.setdefault(union_find.find(record["index"]), []).append(
-            record["index"]
-        )
     instances: list[dict] = []
     dropped_groups = []
-    for root in sorted(groups):
-        members = groups[root]
+    for members in merged_groups:
         points = np.concatenate(
             [mask_records[m]["points"] for m in members], axis=0
         )
@@ -728,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             depth_image = o3d.geometry.Image(masked_depth)
             extrinsic = np.eye(4)
-            extrinsic[:3, :4] = view["world_to_cam"]
+            extrinsic[:3, :4] = view["world_to_cam"][:3, :4]
             intrinsic = o3d.camera.PinholeCameraIntrinsic(
                 view["width"], view["height"],
                 view["K"][0, 0], view["K"][1, 1],
@@ -863,6 +970,7 @@ def main(argv: list[str] | None = None) -> int:
         "image_scale_factor": args.image_scale_factor,
         "opacity_threshold": args.opacity_threshold,
         "scene_extent": extent,
+        "raw_extent": raw_extent,
         "voxel_length": voxel_length,
         "sdf_trunc": sdf_trunc,
         "num_volumes": args.num_volumes,
