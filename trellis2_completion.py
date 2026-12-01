@@ -387,6 +387,24 @@ def _mesh_depths(mesh, view):
     return np.where(np.isfinite(t_hit), t_hit, 0.0).astype(np.float32)
 
 
+def _resolve_views(views_seen, views):
+    """Map a record's views_seen entries onto loaded view dicts.
+
+    Step one records views_seen as integer view indices (the
+    position of the view in the loaded scene); accept image names
+    too, so a hand-written or older record still resolves.
+    """
+    by_index = {i: view for i, view in enumerate(views)}
+    by_name = {view["name"]: view for view in views}
+    resolved = []
+    for entry in views_seen:
+        view = (by_name.get(entry) if isinstance(entry, str)
+                else by_index.get(entry))
+        if view is not None:
+            resolved.append(view)
+    return resolved
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -476,7 +494,6 @@ def main(argv: list[str] | None = None) -> int:
     import instance_recon
 
     views = instance_recon._cameras(args.scene, args.image_scale_factor)
-    views_by_name = {view["name"]: view for view in views}
     images_dir = args.scene / "images"
 
     pipeline = _load_pipeline(args.trellis2_repo, args.trellis2_model)
@@ -505,10 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             # Conditioning view: the observed view where the measured
             # mesh projects largest.
             best_view, best_area, best_box = None, -1, None
-            for name in entry["views_seen"]:
-                view = views_by_name.get(name)
-                if view is None:
-                    continue
+            for view in _resolve_views(entry["views_seen"], views):
                 depth = _mesh_depths(measured, view)
                 ys, xs = np.nonzero(depth > 0)
                 if len(xs) == 0:
@@ -566,16 +580,13 @@ def main(argv: list[str] | None = None) -> int:
 
             # Verification: depth agreement from every observed view.
             agreements = []
-            for name in entry["views_seen"]:
-                view = views_by_name.get(name)
-                if view is None:
-                    continue
+            for view in _resolve_views(entry["views_seen"], views):
                 measured_depth = _mesh_depths(measured, view)
                 completed_depth = _mesh_depths(completed, view)
                 agreement = depth_agreement(
                     measured_depth, completed_depth, tolerance)
                 if agreement is not None:
-                    agreement["view"] = name
+                    agreement["view"] = view["name"]
                     agreements.append(agreement)
             if agreements:
                 all_pixels = sum(a["pixels"] for a in agreements)

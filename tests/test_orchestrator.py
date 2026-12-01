@@ -1292,6 +1292,18 @@ class CompletionHelperTests(unittest.TestCase):
                 "object_027_part2.ply"),
             "object_027_completed.ply")
 
+    def test_resolve_views_accepts_indices_and_names(self):
+        import trellis2_completion
+
+        views = [{"name": "a.jpg"}, {"name": "b.jpg"}, {"name": "c.jpg"}]
+        by_index = trellis2_completion._resolve_views([2, 0], views)
+        self.assertEqual(
+            [v["name"] for v in by_index], ["c.jpg", "a.jpg"])
+        by_name = trellis2_completion._resolve_views(["b.jpg"], views)
+        self.assertEqual([v["name"] for v in by_name], ["b.jpg"])
+        missing = trellis2_completion._resolve_views([9, "z.jpg"], views)
+        self.assertEqual(missing, [])
+
     def test_depth_agreement(self):
         import numpy
 
