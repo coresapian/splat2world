@@ -278,6 +278,59 @@ def _generate(pipeline, image, seed: int, tier: str):
     return vertices, faces
 
 
+# How many ranked conditioning views generation may try, largest
+# projection first, before the object is recorded as failed.
+_MAX_CONDITIONING_CANDIDATES = 5
+
+
+def _is_empty_foreground_error(error) -> bool:
+    """True for the vendor pipeline's empty-foreground failure.
+
+    TRELLIS.2's image preprocessing removes the background and then
+    takes the minimum and maximum of the remaining foreground pixel
+    coordinates; when the removal finds no foreground at all (a crop
+    that is only a sliver of the object at a frame edge can do this),
+    that reduction runs on an empty array and raises ``ValueError:
+    zero-size array to reduction operation minimum which has no
+    identity``. That failure is a property of the crop, not of the
+    object, so it is the one generation failure worth retrying from
+    another view.
+    """
+    return isinstance(error, ValueError) and "zero-size array" in str(error)
+
+
+def _generate_with_fallback(generate, crops):
+    """Generate from the first crop that yields a mesh.
+
+    ``generate`` is called with each crop in order (the caller ranks
+    the crops, largest measured-mesh projection first) and only the
+    vendor empty-foreground failure moves on to the next crop; any
+    other error propagates immediately, because it would fail the
+    same way from every view. Returns ``(index, vertices, faces,
+    attempts)`` where ``attempts`` names each crop that failed with
+    the empty-foreground error before the successful one. When every
+    crop fails that way, raises a ``ValueError`` saying so, chained
+    from the last vendor error.
+    """
+    attempts = []
+    last_error = None
+    for index, crop in enumerate(crops):
+        try:
+            vertices, faces = generate(crop)
+            return index, vertices, faces, attempts
+        except Exception as error:
+            if not _is_empty_foreground_error(error):
+                raise
+            attempts.append({
+                "crop_index": index,
+                "error": f"{type(error).__name__}: {error}",
+            })
+            last_error = error
+    raise ValueError(
+        "TRELLIS.2 found no foreground in any of the "
+        f"{len(crops)} conditioning crops") from last_error
+
+
 # ---------------------------------------------------------------------------
 # Registration and verification (Open3D)
 # ---------------------------------------------------------------------------
@@ -552,41 +605,55 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("measured mesh is empty")
             measured_vertices = np.asarray(measured.vertices)
 
-            # Conditioning view: the observed view where the measured
-            # mesh projects largest.
-            best_view, best_area, best_box = None, -1, None
+            # Conditioning candidates: the observed views where the
+            # measured mesh projects largest, ranked by projected
+            # area. Generation normally uses the first; the rest are
+            # fallbacks for the case where the vendor pipeline finds
+            # no foreground in the best view's crop.
+            candidates = []
             measured_scene = _raycasting_scene(measured)
             for view in _resolve_views(entry["views_seen"], views):
                 depth = _mesh_depths(measured_scene, view)
                 ys, xs = np.nonzero(depth > 0)
                 if len(xs) == 0:
                     continue
-                area = len(xs)
-                if area > best_area:
-                    best_view, best_area = view, area
-                    best_box = (xs.min(), ys.min(), xs.max(), ys.max())
-            if best_view is None:
+                candidates.append(
+                    (len(xs), view,
+                     (xs.min(), ys.min(), xs.max(), ys.max())))
+            if not candidates:
                 raise ValueError(
                     "measured mesh projects into none of its views")
+            candidates.sort(key=lambda candidate: candidate[0],
+                            reverse=True)
+            candidates = candidates[:_MAX_CONDITIONING_CANDIDATES]
 
             from PIL import Image
 
-            image = Image.open(images_dir / best_view["name"]).convert(
-                "RGB")
             scale = args.image_scale_factor
-            box = [int(v / scale) for v in best_box]
-            margin = int(0.15 * max(box[2] - box[0], box[3] - box[1]))
-            crop_box = (
-                max(0, box[0] - margin), max(0, box[1] - margin),
-                min(image.width, box[2] + margin),
-                min(image.height, box[3] + margin),
-            )
-            crop = image.crop(crop_box)
-            item["conditioning_view"] = best_view["name"]
-            item["conditioning_crop_box"] = list(crop_box)
+            crops = []
+            for _area, view, view_box in candidates:
+                image = Image.open(images_dir / view["name"]).convert(
+                    "RGB")
+                box = [int(v / scale) for v in view_box]
+                margin = int(0.15 * max(box[2] - box[0],
+                                        box[3] - box[1]))
+                crop_box = (
+                    max(0, box[0] - margin), max(0, box[1] - margin),
+                    min(image.width, box[2] + margin),
+                    min(image.height, box[3] + margin),
+                )
+                crops.append((view, crop_box, image.crop(crop_box)))
 
-            gen_vertices, gen_faces = _generate(
-                pipeline, crop, args.seed, args.pipeline_tier)
+            chosen, gen_vertices, gen_faces, attempts = \
+                _generate_with_fallback(
+                    lambda crop: _generate(
+                        pipeline, crop, args.seed, args.pipeline_tier),
+                    [crop for _view, _box, crop in crops])
+            chosen_view, chosen_box, _crop = crops[chosen]
+            item["conditioning_view"] = chosen_view["name"]
+            item["conditioning_crop_box"] = list(chosen_box)
+            if attempts:
+                item["conditioning_fallbacks"] = attempts
             scale_factor, matrix, mean_res, median_res = _align(
                 gen_vertices, measured_vertices)
             matrix_np = np.asarray(matrix)

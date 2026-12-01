@@ -1323,6 +1323,56 @@ class CompletionHelperTests(unittest.TestCase):
             numpy.zeros((2, 2)), numpy.zeros((2, 2)), 0.3))
 
 
+    def test_generate_with_fallback_uses_first_working_crop(self):
+        import trellis2_completion
+
+        empty = ValueError(
+            "zero-size array to reduction operation minimum which "
+            "has no identity")
+        calls = []
+
+        def generate(crop):
+            calls.append(crop)
+            if crop == "edge-sliver":
+                raise empty
+            return (f"vertices-{crop}", f"faces-{crop}")
+
+        index, vertices, faces, attempts = \
+            trellis2_completion._generate_with_fallback(
+                generate, ["edge-sliver", "full-view", "unused"])
+        self.assertEqual(index, 1)
+        self.assertEqual(vertices, "vertices-full-view")
+        self.assertEqual(faces, "faces-full-view")
+        self.assertEqual(calls, ["edge-sliver", "full-view"])
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["crop_index"], 0)
+        self.assertIn("zero-size array", attempts[0]["error"])
+
+    def test_generate_with_fallback_propagates_other_errors(self):
+        import trellis2_completion
+
+        def generate(crop):
+            raise RuntimeError("out of memory")
+
+        with self.assertRaises(RuntimeError):
+            trellis2_completion._generate_with_fallback(
+                generate, ["a", "b"])
+
+    def test_generate_with_fallback_all_crops_empty(self):
+        import trellis2_completion
+
+        def generate(crop):
+            raise ValueError(
+                "zero-size array to reduction operation minimum "
+                "which has no identity")
+
+        with self.assertRaises(ValueError) as caught:
+            trellis2_completion._generate_with_fallback(
+                generate, ["a", "b"])
+        self.assertIn("no foreground in any of the 2",
+                      str(caught.exception))
+
+
 # ---------------------------------------------------------------------------
 # Phase 4 tests (added by the union merge with the phase4-quality branch)
 # ---------------------------------------------------------------------------
