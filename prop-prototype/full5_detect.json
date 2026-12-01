@@ -1,0 +1,1125 @@
+{
+  "nv": 629341,
+  "nf": 1209731,
+  "unique_edges": 1849573,
+  "interior_edges": 1779620,
+  "mean_edge": 0.01414315098644926,
+  "smooth_k": 25,
+  "components_in_crop": 160,
+  "component_sizes_top8": [
+    339056,
+    270556,
+    19729,
+    808,
+    212,
+    158,
+    140,
+    126
+  ],
+  "target_rule": {
+    "name": "component-keeping (bbox chaining)",
+    "size_floor_verts": 500,
+    "gap_units": 0.1,
+    "kept": [
+      {
+        "label": 47,
+        "verts": 339056,
+        "bbox_min": [
+          -3.397,
+          -3.386,
+          -0.428
+        ],
+        "bbox_max": [
+          3.395,
+          2.896,
+          1.093
+        ],
+        "reason": "largest component"
+      },
+      {
+        "label": 0,
+        "verts": 270556,
+        "bbox_min": [
+          -3.399,
+          -2.429,
+          -0.309
+        ],
+        "bbox_max": [
+          3.223,
+          2.982,
+          0.947
+        ],
+        "reason": "bbox intersects kept-set bbox expanded by GAP=0.1"
+      },
+      {
+        "label": 46,
+        "verts": 19729,
+        "bbox_min": [
+          -0.432,
+          1.073,
+          0.081
+        ],
+        "bbox_max": [
+          1.654,
+          2.121,
+          0.436
+        ],
+        "reason": "bbox intersects kept-set bbox expanded by GAP=0.1"
+      }
+    ],
+    "target_verts": 629341,
+    "target_faces": 1209731
+  },
+  "frac_smoothed_ge_10": 0.04168474168642744,
+  "n_smoothed_ge_10": 74183,
+  "frac_smoothed_ge_15": 0.012224519841314438,
+  "n_smoothed_ge_15": 21755,
+  "frac_smoothed_ge_20": 0.004279565300457401,
+  "n_smoothed_ge_20": 7616,
+  "frac_smoothed_ge_25": 0.0016655241006507007,
+  "n_smoothed_ge_25": 2964,
+  "frac_smoothed_ge_30": 0.0006872253627178836,
+  "n_smoothed_ge_30": 1223,
+  "frac_smoothed_ge_35": 0.0003332172036726942,
+  "n_smoothed_ge_35": 593,
+  "frac_raw_ge_20": 0.40854733032894663,
+  "frac_raw_ge_35": 0.2372101909396388,
+  "threshold_amendment": {
+    "formula": "threshold = max(floor, round(base * S_target / S_smoke))",
+    "S_smoke": 58858,
+    "S_target": 21755,
+    "ratio": 0.3696184036154813,
+    "peak_bin": {
+      "old": 300,
+      "new": 111,
+      "floor": 20
+    },
+    "cluster_support": {
+      "old": 800,
+      "new": 296,
+      "floor": 50
+    },
+    "circle_points": {
+      "old": 600,
+      "new": 222,
+      "floor": 50
+    },
+    "residual_median_max": 0.04
+  },
+  "clustering_old_thresholds": {
+    "peak_bins": 1,
+    "peak_components": 1,
+    "accepted": []
+  },
+  "clustering_amended_thresholds": {
+    "peak_bins": 38,
+    "peak_components": 8,
+    "accepted": [
+      {
+        "component": 2,
+        "support": 1024,
+        "r_range": [
+          2.2,
+          2.4
+        ],
+        "z_range": [
+          0.25,
+          0.35
+        ],
+        "peak_bin_count": 254
+      },
+      {
+        "component": 3,
+        "support": 401,
+        "r_range": [
+          2.45,
+          2.55
+        ],
+        "z_range": [
+          0.25,
+          0.35
+        ],
+        "peak_bin_count": 144
+      },
+      {
+        "component": 4,
+        "support": 703,
+        "r_range": [
+          1.95,
+          2.15
+        ],
+        "z_range": [
+          0.3,
+          0.35
+        ],
+        "peak_bin_count": 203
+      },
+      {
+        "component": 5,
+        "support": 1853,
+        "r_range": [
+          2.5,
+          2.85
+        ],
+        "z_range": [
+          0.35,
+          0.55
+        ],
+        "peak_bin_count": 230
+      },
+      {
+        "component": 6,
+        "support": 1972,
+        "r_range": [
+          2.85,
+          3.15
+        ],
+        "z_range": [
+          0.35,
+          0.5
+        ],
+        "peak_bin_count": 424
+      }
+    ]
+  },
+  "cluster_threshold_deg": 15.0,
+  "sharp_edges": 21755,
+  "circles_fitted": [
+    {
+      "radius": 2.6634,
+      "height_z": 0.4158,
+      "n_points": 1234,
+      "residual_median": 0.0535,
+      "residual_p90": 0.0788,
+      "cluster_support": 1853,
+      "cluster_peak_bin": 230,
+      "accepted": false
+    },
+    {
+      "radius": 3.0729,
+      "height_z": 0.4032,
+      "n_points": 1181,
+      "residual_median": 0.0402,
+      "residual_p90": 0.076,
+      "cluster_support": 1972,
+      "cluster_peak_bin": 424,
+      "accepted": false
+    },
+    {
+      "radius": 2.3306,
+      "height_z": 0.3142,
+      "n_points": 1020,
+      "residual_median": 0.0457,
+      "residual_p90": 0.0723,
+      "cluster_support": 1024,
+      "cluster_peak_bin": 254,
+      "accepted": false
+    },
+    {
+      "radius": 2.0602,
+      "height_z": 0.3281,
+      "n_points": 567,
+      "residual_median": 0.0384,
+      "residual_p90": 0.0724,
+      "cluster_support": 703,
+      "cluster_peak_bin": 203,
+      "accepted": true
+    },
+    {
+      "radius": 2.4973,
+      "height_z": 0.2982,
+      "n_points": 479,
+      "residual_median": 0.0298,
+      "residual_p90": 0.0522,
+      "cluster_support": 401,
+      "cluster_peak_bin": 144,
+      "accepted": true
+    }
+  ],
+  "sharp_midpoints_top_cells": [
+    {
+      "r_mid": 3.125,
+      "z_mid": 0.375,
+      "n": 424
+    },
+    {
+      "r_mid": 2.975,
+      "z_mid": 0.425,
+      "n": 266
+    },
+    {
+      "r_mid": 3.075,
+      "z_mid": 0.425,
+      "n": 260
+    },
+    {
+      "r_mid": 2.375,
+      "z_mid": 0.325,
+      "n": 254
+    },
+    {
+      "r_mid": 2.675,
+      "z_mid": 0.375,
+      "n": 230
+    },
+    {
+      "r_mid": 2.325,
+      "z_mid": 0.325,
+      "n": 217
+    },
+    {
+      "r_mid": 3.075,
+      "z_mid": 0.375,
+      "n": 213
+    },
+    {
+      "r_mid": 3.125,
+      "z_mid": 0.425,
+      "n": 204
+    },
+    {
+      "r_mid": 2.125,
+      "z_mid": 0.325,
+      "n": 203
+    },
+    {
+      "r_mid": 2.725,
+      "z_mid": 0.425,
+      "n": 195
+    }
+  ],
+  "band_amendment": {
+    "formula": "per 0.15 z-band: threshold = max(floor, round(base * S_band / S_smoke)), floors peak 20 / support 50 / circle 50; residual acceptance 0.04 unchanged",
+    "S_smoke": 58858,
+    "bands": [
+      {
+        "z_band": [
+          -0.4999999999999989,
+          -0.34999999999999876
+        ],
+        "S_band": 2,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 0,
+        "peak_components": 0,
+        "accepted_clusters": []
+      },
+      {
+        "z_band": [
+          -0.34999999999999876,
+          -0.19999999999999862
+        ],
+        "S_band": 855,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 6,
+        "peak_components": 3,
+        "accepted_clusters": [
+          {
+            "component": 1,
+            "support": 189,
+            "r_range": [
+              2.65,
+              2.8
+            ],
+            "z_range": [
+              -0.3,
+              -0.2
+            ],
+            "peak_bin_count": 93
+          },
+          {
+            "component": 2,
+            "support": 86,
+            "r_range": [
+              2.85,
+              2.95
+            ],
+            "z_range": [
+              -0.3,
+              -0.2
+            ],
+            "peak_bin_count": 43
+          }
+        ]
+      },
+      {
+        "z_band": [
+          -0.19999999999999862,
+          -0.04999999999999849
+        ],
+        "S_band": 1040,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 11,
+        "peak_components": 6,
+        "accepted_clusters": [
+          {
+            "component": 1,
+            "support": 84,
+            "r_range": [
+              2.4,
+              2.5
+            ],
+            "z_range": [
+              -0.2,
+              -0.15
+            ],
+            "peak_bin_count": 59
+          },
+          {
+            "component": 3,
+            "support": 132,
+            "r_range": [
+              0.7,
+              0.85
+            ],
+            "z_range": [
+              -0.15,
+              -0.05
+            ],
+            "peak_bin_count": 46
+          },
+          {
+            "component": 5,
+            "support": 88,
+            "r_range": [
+              1.2,
+              1.3
+            ],
+            "z_range": [
+              -0.1,
+              -0.05
+            ],
+            "peak_bin_count": 61
+          }
+        ]
+      },
+      {
+        "z_band": [
+          -0.04999999999999849,
+          0.10000000000000164
+        ],
+        "S_band": 915,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 14,
+        "peak_components": 6,
+        "accepted_clusters": [
+          {
+            "component": 2,
+            "support": 103,
+            "r_range": [
+              0.25,
+              0.4
+            ],
+            "z_range": [
+              -0.05,
+              0.05
+            ],
+            "peak_bin_count": 30
+          },
+          {
+            "component": 3,
+            "support": 95,
+            "r_range": [
+              1.35,
+              1.5
+            ],
+            "z_range": [
+              -0.05,
+              0.05
+            ],
+            "peak_bin_count": 31
+          },
+          {
+            "component": 4,
+            "support": 131,
+            "r_range": [
+              3.0,
+              3.15
+            ],
+            "z_range": [
+              0.0,
+              0.1
+            ],
+            "peak_bin_count": 78
+          },
+          {
+            "component": 5,
+            "support": 67,
+            "r_range": [
+              2.45,
+              2.5
+            ],
+            "z_range": [
+              0.05,
+              0.1
+            ],
+            "peak_bin_count": 67
+          }
+        ]
+      },
+      {
+        "z_band": [
+          0.10000000000000164,
+          0.2500000000000018
+        ],
+        "S_band": 2930,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 39,
+        "peak_components": 9,
+        "accepted_clusters": [
+          {
+            "component": 1,
+            "support": 79,
+            "r_range": [
+              1.85,
+              1.95
+            ],
+            "z_range": [
+              0.1,
+              0.15
+            ],
+            "peak_bin_count": 44
+          },
+          {
+            "component": 2,
+            "support": 154,
+            "r_range": [
+              2.2,
+              2.35
+            ],
+            "z_range": [
+              0.1,
+              0.25
+            ],
+            "peak_bin_count": 73
+          },
+          {
+            "component": 3,
+            "support": 1424,
+            "r_range": [
+              2.45,
+              2.95
+            ],
+            "z_range": [
+              0.1,
+              0.25
+            ],
+            "peak_bin_count": 122
+          },
+          {
+            "component": 4,
+            "support": 54,
+            "r_range": [
+              3.0,
+              3.1
+            ],
+            "z_range": [
+              0.1,
+              0.15
+            ],
+            "peak_bin_count": 30
+          },
+          {
+            "component": 7,
+            "support": 85,
+            "r_range": [
+              2.0,
+              2.05
+            ],
+            "z_range": [
+              0.15,
+              0.25
+            ],
+            "peak_bin_count": 59
+          },
+          {
+            "component": 8,
+            "support": 136,
+            "r_range": [
+              1.8,
+              1.95
+            ],
+            "z_range": [
+              0.2,
+              0.25
+            ],
+            "peak_bin_count": 76
+          },
+          {
+            "component": 9,
+            "support": 106,
+            "r_range": [
+              3.05,
+              3.15
+            ],
+            "z_range": [
+              0.2,
+              0.25
+            ],
+            "peak_bin_count": 78
+          }
+        ]
+      },
+      {
+        "z_band": [
+          0.2500000000000018,
+          0.4000000000000019
+        ],
+        "S_band": 8106,
+        "peak_bin": 41,
+        "cluster_support": 110,
+        "circle_points": 83,
+        "peak_bins": 46,
+        "peak_components": 5,
+        "accepted_clusters": [
+          {
+            "component": 3,
+            "support": 4040,
+            "r_range": [
+              1.75,
+              2.8
+            ],
+            "z_range": [
+              0.25,
+              0.4
+            ],
+            "peak_bin_count": 254
+          },
+          {
+            "component": 5,
+            "support": 840,
+            "r_range": [
+              2.9,
+              3.15
+            ],
+            "z_range": [
+              0.35,
+              0.4
+            ],
+            "peak_bin_count": 424
+          }
+        ]
+      },
+      {
+        "z_band": [
+          0.4000000000000019,
+          0.5500000000000018
+        ],
+        "S_band": 6906,
+        "peak_bin": 35,
+        "cluster_support": 94,
+        "circle_points": 70,
+        "peak_bins": 59,
+        "peak_components": 3,
+        "accepted_clusters": [
+          {
+            "component": 2,
+            "support": 1907,
+            "r_range": [
+              1.65,
+              2.45
+            ],
+            "z_range": [
+              0.4,
+              0.55
+            ],
+            "peak_bin_count": 158
+          },
+          {
+            "component": 3,
+            "support": 3879,
+            "r_range": [
+              2.45,
+              3.15
+            ],
+            "z_range": [
+              0.4,
+              0.55
+            ],
+            "peak_bin_count": 266
+          }
+        ]
+      },
+      {
+        "z_band": [
+          0.5500000000000018,
+          0.7000000000000022
+        ],
+        "S_band": 831,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 16,
+        "peak_components": 5,
+        "accepted_clusters": [
+          {
+            "component": 1,
+            "support": 59,
+            "r_range": [
+              1.55,
+              1.65
+            ],
+            "z_range": [
+              0.55,
+              0.6
+            ],
+            "peak_bin_count": 30
+          },
+          {
+            "component": 3,
+            "support": 99,
+            "r_range": [
+              2.25,
+              2.35
+            ],
+            "z_range": [
+              0.55,
+              0.6
+            ],
+            "peak_bin_count": 63
+          },
+          {
+            "component": 4,
+            "support": 361,
+            "r_range": [
+              2.3,
+              2.55
+            ],
+            "z_range": [
+              0.55,
+              0.7
+            ],
+            "peak_bin_count": 73
+          },
+          {
+            "component": 5,
+            "support": 173,
+            "r_range": [
+              2.6,
+              2.75
+            ],
+            "z_range": [
+              0.55,
+              0.6
+            ],
+            "peak_bin_count": 79
+          }
+        ]
+      },
+      {
+        "z_band": [
+          0.7000000000000022,
+          0.8500000000000025
+        ],
+        "S_band": 35,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 1,
+        "peak_components": 1,
+        "accepted_clusters": []
+      },
+      {
+        "z_band": [
+          0.8500000000000025,
+          1.0000000000000024
+        ],
+        "S_band": 132,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 2,
+        "peak_components": 1,
+        "accepted_clusters": [
+          {
+            "component": 1,
+            "support": 116,
+            "r_range": [
+              0.3,
+              0.4
+            ],
+            "z_range": [
+              0.85,
+              0.9
+            ],
+            "peak_bin_count": 66
+          }
+        ]
+      },
+      {
+        "z_band": [
+          1.0000000000000024,
+          1.1500000000000024
+        ],
+        "S_band": 3,
+        "peak_bin": 20,
+        "cluster_support": 50,
+        "circle_points": 50,
+        "peak_bins": 0,
+        "peak_components": 0,
+        "accepted_clusters": []
+      }
+    ]
+  },
+  "circles_fitted_band": [
+    {
+      "radius": 2.3326,
+      "height_z": 0.3158,
+      "n_points": 1082,
+      "residual_median": 0.0471,
+      "residual_p90": 0.0763,
+      "cluster_support": 4040,
+      "cluster_peak_bin": 254,
+      "band_z": [
+        0.2500000000000018,
+        0.4000000000000019
+      ],
+      "accepted": false
+    },
+    {
+      "radius": 2.7584,
+      "height_z": 0.4592,
+      "n_points": 758,
+      "residual_median": 0.0542,
+      "residual_p90": 0.0716,
+      "cluster_support": 3879,
+      "cluster_peak_bin": 266,
+      "band_z": [
+        0.4000000000000019,
+        0.5500000000000018
+      ],
+      "accepted": false
+    },
+    {
+      "radius": 3.1104,
+      "height_z": 0.3859,
+      "n_points": 659,
+      "residual_median": 0.0227,
+      "residual_p90": 0.0475,
+      "cluster_support": 840,
+      "cluster_peak_bin": 424,
+      "band_z": [
+        0.2500000000000018,
+        0.4000000000000019
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.666,
+      "height_z": 0.1415,
+      "n_points": 557,
+      "residual_median": 0.0458,
+      "residual_p90": 0.0784,
+      "cluster_support": 1424,
+      "cluster_peak_bin": 122,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": false
+    },
+    {
+      "radius": 2.0535,
+      "height_z": 0.4812,
+      "n_points": 436,
+      "residual_median": 0.0338,
+      "residual_p90": 0.083,
+      "cluster_support": 1907,
+      "cluster_peak_bin": 158,
+      "band_z": [
+        0.4000000000000019,
+        0.5500000000000018
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.4489,
+      "height_z": 0.6389,
+      "n_points": 236,
+      "residual_median": 0.0386,
+      "residual_p90": 0.0714,
+      "cluster_support": 361,
+      "cluster_peak_bin": 73,
+      "band_z": [
+        0.5500000000000018,
+        0.7000000000000022
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.7446,
+      "height_z": -0.2738,
+      "n_points": 202,
+      "residual_median": 0.0318,
+      "residual_p90": 0.0852,
+      "cluster_support": 189,
+      "cluster_peak_bin": 93,
+      "band_z": [
+        -0.34999999999999876,
+        -0.19999999999999862
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.6622,
+      "height_z": 0.5587,
+      "n_points": 173,
+      "residual_median": 0.0299,
+      "residual_p90": 0.0524,
+      "cluster_support": 173,
+      "cluster_peak_bin": 79,
+      "band_z": [
+        0.5500000000000018,
+        0.7000000000000022
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.2582,
+      "height_z": 0.2288,
+      "n_points": 147,
+      "residual_median": 0.0428,
+      "residual_p90": 0.0573,
+      "cluster_support": 154,
+      "cluster_peak_bin": 73,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": false
+    },
+    {
+      "radius": 1.8897,
+      "height_z": 0.2368,
+      "n_points": 129,
+      "residual_median": 0.0134,
+      "residual_p90": 0.0658,
+      "cluster_support": 136,
+      "cluster_peak_bin": 76,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 3.0329,
+      "height_z": 0.0834,
+      "n_points": 117,
+      "residual_median": 0.0201,
+      "residual_p90": 0.0611,
+      "cluster_support": 131,
+      "cluster_peak_bin": 78,
+      "band_z": [
+        -0.04999999999999849,
+        0.10000000000000164
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 0.348,
+      "height_z": 0.866,
+      "n_points": 116,
+      "residual_median": 0.0176,
+      "residual_p90": 0.0305,
+      "cluster_support": 116,
+      "cluster_peak_bin": 66,
+      "band_z": [
+        0.8500000000000025,
+        1.0000000000000024
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 0.2968,
+      "height_z": 0.0039,
+      "n_points": 112,
+      "residual_median": 0.0262,
+      "residual_p90": 0.0659,
+      "cluster_support": 103,
+      "cluster_peak_bin": 30,
+      "band_z": [
+        -0.04999999999999849,
+        0.10000000000000164
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 0.8099,
+      "height_z": -0.1144,
+      "n_points": 111,
+      "residual_median": 0.0231,
+      "residual_p90": 0.0358,
+      "cluster_support": 132,
+      "cluster_peak_bin": 46,
+      "band_z": [
+        -0.19999999999999862,
+        -0.04999999999999849
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 3.0735,
+      "height_z": 0.2245,
+      "n_points": 106,
+      "residual_median": 0.0194,
+      "residual_p90": 0.0568,
+      "cluster_support": 106,
+      "cluster_peak_bin": 78,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.9015,
+      "height_z": -0.2476,
+      "n_points": 103,
+      "residual_median": 0.0405,
+      "residual_p90": 0.0517,
+      "cluster_support": 86,
+      "cluster_peak_bin": 43,
+      "band_z": [
+        -0.34999999999999876,
+        -0.19999999999999862
+      ],
+      "accepted": false
+    },
+    {
+      "radius": 2.3046,
+      "height_z": 0.568,
+      "n_points": 99,
+      "residual_median": 0.0173,
+      "residual_p90": 0.0375,
+      "cluster_support": 99,
+      "cluster_peak_bin": 63,
+      "band_z": [
+        0.5500000000000018,
+        0.7000000000000022
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 1.3919,
+      "height_z": -0.007,
+      "n_points": 91,
+      "residual_median": 0.0261,
+      "residual_p90": 0.0687,
+      "cluster_support": 95,
+      "cluster_peak_bin": 31,
+      "band_z": [
+        -0.04999999999999849,
+        0.10000000000000164
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 1.2401,
+      "height_z": -0.0673,
+      "n_points": 88,
+      "residual_median": 0.0178,
+      "residual_p90": 0.0309,
+      "cluster_support": 88,
+      "cluster_peak_bin": 61,
+      "band_z": [
+        -0.19999999999999862,
+        -0.04999999999999849
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.0315,
+      "height_z": 0.2292,
+      "n_points": 85,
+      "residual_median": 0.0209,
+      "residual_p90": 0.072,
+      "cluster_support": 85,
+      "cluster_peak_bin": 59,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.4363,
+      "height_z": -0.1671,
+      "n_points": 84,
+      "residual_median": 0.021,
+      "residual_p90": 0.0372,
+      "cluster_support": 84,
+      "cluster_peak_bin": 59,
+      "band_z": [
+        -0.19999999999999862,
+        -0.04999999999999849
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 1.9038,
+      "height_z": 0.124,
+      "n_points": 79,
+      "residual_median": 0.0177,
+      "residual_p90": 0.0388,
+      "cluster_support": 79,
+      "cluster_peak_bin": 44,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 2.4773,
+      "height_z": 0.0896,
+      "n_points": 67,
+      "residual_median": 0.0114,
+      "residual_p90": 0.0212,
+      "cluster_support": 67,
+      "cluster_peak_bin": 67,
+      "band_z": [
+        -0.04999999999999849,
+        0.10000000000000164
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 1.6025,
+      "height_z": 0.5727,
+      "n_points": 59,
+      "residual_median": 0.0313,
+      "residual_p90": 0.0441,
+      "cluster_support": 59,
+      "cluster_peak_bin": 30,
+      "band_z": [
+        0.5500000000000018,
+        0.7000000000000022
+      ],
+      "accepted": true
+    },
+    {
+      "radius": 3.0522,
+      "height_z": 0.1215,
+      "n_points": 54,
+      "residual_median": 0.0297,
+      "residual_p90": 0.0481,
+      "cluster_support": 54,
+      "cluster_peak_bin": 30,
+      "band_z": [
+        0.10000000000000164,
+        0.2500000000000018
+      ],
+      "accepted": true
+    }
+  ]
+}

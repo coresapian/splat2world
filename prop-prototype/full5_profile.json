@@ -1,0 +1,676 @@
+{
+  "n_verts": 629341,
+  "slab_plateau_z_mode": 0.030000000000000013,
+  "slab_plateau_hist_peak_count": 20305,
+  "slab_radial_table_r2.30_3.05": [
+    {
+      "r_mid": 2.312,
+      "n": 7386,
+      "z_max": 0.697,
+      "z_p99": 0.61,
+      "n_topband": 1770
+    },
+    {
+      "r_mid": 2.337,
+      "n": 7606,
+      "z_max": 0.698,
+      "z_p99": 0.616,
+      "n_topband": 1830
+    },
+    {
+      "r_mid": 2.362,
+      "n": 7448,
+      "z_max": 0.711,
+      "z_p99": 0.652,
+      "n_topband": 1761
+    },
+    {
+      "r_mid": 2.387,
+      "n": 7445,
+      "z_max": 0.707,
+      "z_p99": 0.651,
+      "n_topband": 1741
+    },
+    {
+      "r_mid": 2.412,
+      "n": 7489,
+      "z_max": 0.711,
+      "z_p99": 0.656,
+      "n_topband": 1724
+    },
+    {
+      "r_mid": 2.437,
+      "n": 7943,
+      "z_max": 0.697,
+      "z_p99": 0.653,
+      "n_topband": 1770
+    },
+    {
+      "r_mid": 2.462,
+      "n": 8049,
+      "z_max": 0.688,
+      "z_p99": 0.64,
+      "n_topband": 1761
+    },
+    {
+      "r_mid": 2.487,
+      "n": 8406,
+      "z_max": 0.697,
+      "z_p99": 0.636,
+      "n_topband": 1739
+    },
+    {
+      "r_mid": 2.512,
+      "n": 8978,
+      "z_max": 0.696,
+      "z_p99": 0.63,
+      "n_topband": 1686
+    },
+    {
+      "r_mid": 2.537,
+      "n": 8891,
+      "z_max": 0.702,
+      "z_p99": 0.627,
+      "n_topband": 1632
+    },
+    {
+      "r_mid": 2.562,
+      "n": 8845,
+      "z_max": 0.676,
+      "z_p99": 0.584,
+      "n_topband": 1709
+    },
+    {
+      "r_mid": 2.587,
+      "n": 9250,
+      "z_max": 0.662,
+      "z_p99": 0.587,
+      "n_topband": 1726
+    },
+    {
+      "r_mid": 2.612,
+      "n": 9604,
+      "z_max": 0.658,
+      "z_p99": 0.584,
+      "n_topband": 1682
+    },
+    {
+      "r_mid": 2.637,
+      "n": 9400,
+      "z_max": 0.648,
+      "z_p99": 0.591,
+      "n_topband": 1681
+    },
+    {
+      "r_mid": 2.662,
+      "n": 9715,
+      "z_max": 0.657,
+      "z_p99": 0.585,
+      "n_topband": 1894
+    },
+    {
+      "r_mid": 2.687,
+      "n": 9734,
+      "z_max": 0.657,
+      "z_p99": 0.578,
+      "n_topband": 1800
+    },
+    {
+      "r_mid": 2.712,
+      "n": 9675,
+      "z_max": 0.623,
+      "z_p99": 0.567,
+      "n_topband": 1675
+    },
+    {
+      "r_mid": 2.737,
+      "n": 9442,
+      "z_max": 0.609,
+      "z_p99": 0.565,
+      "n_topband": 1616
+    },
+    {
+      "r_mid": 2.762,
+      "n": 9214,
+      "z_max": 0.583,
+      "z_p99": 0.556,
+      "n_topband": 1407
+    },
+    {
+      "r_mid": 2.787,
+      "n": 8711,
+      "z_max": 0.583,
+      "z_p99": 0.554,
+      "n_topband": 1329
+    },
+    {
+      "r_mid": 2.812,
+      "n": 8554,
+      "z_max": 0.577,
+      "z_p99": 0.551,
+      "n_topband": 1390
+    },
+    {
+      "r_mid": 2.837,
+      "n": 8252,
+      "z_max": 0.568,
+      "z_p99": 0.544,
+      "n_topband": 1420
+    },
+    {
+      "r_mid": 2.862,
+      "n": 8220,
+      "z_max": 0.564,
+      "z_p99": 0.538,
+      "n_topband": 1388
+    },
+    {
+      "r_mid": 2.887,
+      "n": 7930,
+      "z_max": 0.564,
+      "z_p99": 0.532,
+      "n_topband": 1324
+    },
+    {
+      "r_mid": 2.912,
+      "n": 7947,
+      "z_max": 0.552,
+      "z_p99": 0.524,
+      "n_topband": 1318
+    },
+    {
+      "r_mid": 2.937,
+      "n": 7275,
+      "z_max": 0.544,
+      "z_p99": 0.515,
+      "n_topband": 1262
+    },
+    {
+      "r_mid": 2.962,
+      "n": 6943,
+      "z_max": 0.539,
+      "z_p99": 0.502,
+      "n_topband": 1325
+    },
+    {
+      "r_mid": 2.987,
+      "n": 6973,
+      "z_max": 0.539,
+      "z_p99": 0.502,
+      "n_topband": 1178
+    },
+    {
+      "r_mid": 3.012,
+      "n": 6891,
+      "z_max": 0.53,
+      "z_p99": 0.497,
+      "n_topband": 1262
+    },
+    {
+      "r_mid": 3.037,
+      "n": 6913,
+      "z_max": 0.522,
+      "z_p99": 0.491,
+      "n_topband": 1332
+    }
+  ],
+  "slab_rim_refined": {
+    "radius": 3.05,
+    "z": 0.589,
+    "interior_median_n": 8625.5,
+    "rule": "iter3 refined: outer edge of last bin with n >= 50% interior median; z = median z_p99 r 2.40-2.75"
+  },
+  "core_top_z_mode_r045_090": 0.8100000000000003,
+  "core_top_hist_peak_count": 3387,
+  "core_radial_table_r0.45_1.30": [
+    {
+      "r_mid": 0.462,
+      "n": 2946,
+      "z_max": 0.927,
+      "z_p99": 0.909
+    },
+    {
+      "r_mid": 0.488,
+      "n": 3552,
+      "z_max": 0.928,
+      "z_p99": 0.917
+    },
+    {
+      "r_mid": 0.513,
+      "n": 4173,
+      "z_max": 0.929,
+      "z_p99": 0.919
+    },
+    {
+      "r_mid": 0.538,
+      "n": 3742,
+      "z_max": 0.932,
+      "z_p99": 0.92
+    },
+    {
+      "r_mid": 0.563,
+      "n": 3774,
+      "z_max": 0.931,
+      "z_p99": 0.918
+    },
+    {
+      "r_mid": 0.588,
+      "n": 3800,
+      "z_max": 0.93,
+      "z_p99": 0.923
+    },
+    {
+      "r_mid": 0.613,
+      "n": 3878,
+      "z_max": 0.934,
+      "z_p99": 0.925
+    },
+    {
+      "r_mid": 0.638,
+      "n": 4032,
+      "z_max": 0.934,
+      "z_p99": 0.922
+    },
+    {
+      "r_mid": 0.663,
+      "n": 4564,
+      "z_max": 0.925,
+      "z_p99": 0.917
+    },
+    {
+      "r_mid": 0.688,
+      "n": 4167,
+      "z_max": 0.923,
+      "z_p99": 0.911
+    },
+    {
+      "r_mid": 0.713,
+      "n": 4988,
+      "z_max": 0.933,
+      "z_p99": 0.905
+    },
+    {
+      "r_mid": 0.738,
+      "n": 3798,
+      "z_max": 0.91,
+      "z_p99": 0.896
+    },
+    {
+      "r_mid": 0.763,
+      "n": 3289,
+      "z_max": 0.898,
+      "z_p99": 0.876
+    },
+    {
+      "r_mid": 0.788,
+      "n": 3037,
+      "z_max": 0.882,
+      "z_p99": 0.87
+    },
+    {
+      "r_mid": 0.813,
+      "n": 2880,
+      "z_max": 0.869,
+      "z_p99": 0.864
+    },
+    {
+      "r_mid": 0.838,
+      "n": 2815,
+      "z_max": 0.866,
+      "z_p99": 0.86
+    },
+    {
+      "r_mid": 0.863,
+      "n": 2550,
+      "z_max": 0.862,
+      "z_p99": 0.858
+    },
+    {
+      "r_mid": 0.888,
+      "n": 2551,
+      "z_max": 0.856,
+      "z_p99": 0.851
+    },
+    {
+      "r_mid": 0.913,
+      "n": 2698,
+      "z_max": 0.848,
+      "z_p99": 0.84
+    },
+    {
+      "r_mid": 0.938,
+      "n": 2441,
+      "z_max": 0.835,
+      "z_p99": 0.824
+    },
+    {
+      "r_mid": 0.963,
+      "n": 1689,
+      "z_max": 0.127,
+      "z_p99": 0.119
+    },
+    {
+      "r_mid": 0.988,
+      "n": 1299,
+      "z_max": 0.127,
+      "z_p99": 0.122
+    },
+    {
+      "r_mid": 1.013,
+      "n": 1223,
+      "z_max": 0.134,
+      "z_p99": 0.125
+    },
+    {
+      "r_mid": 1.038,
+      "n": 1256,
+      "z_max": 0.188,
+      "z_p99": 0.158
+    },
+    {
+      "r_mid": 1.063,
+      "n": 1314,
+      "z_max": 0.197,
+      "z_p99": 0.18
+    },
+    {
+      "r_mid": 1.088,
+      "n": 1357,
+      "z_max": 0.211,
+      "z_p99": 0.189
+    },
+    {
+      "r_mid": 1.113,
+      "n": 1538,
+      "z_max": 0.212,
+      "z_p99": 0.184
+    },
+    {
+      "r_mid": 1.138,
+      "n": 1515,
+      "z_max": 0.204,
+      "z_p99": 0.179
+    },
+    {
+      "r_mid": 1.163,
+      "n": 1483,
+      "z_max": 0.188,
+      "z_p99": 0.158
+    },
+    {
+      "r_mid": 1.188,
+      "n": 1511,
+      "z_max": 0.176,
+      "z_p99": 0.149
+    },
+    {
+      "r_mid": 1.213,
+      "n": 1547,
+      "z_max": 0.116,
+      "z_p99": 0.11
+    },
+    {
+      "r_mid": 1.238,
+      "n": 1592,
+      "z_max": 0.357,
+      "z_p99": 0.112
+    },
+    {
+      "r_mid": 1.263,
+      "n": 1640,
+      "z_max": 0.351,
+      "z_p99": 0.339
+    },
+    {
+      "r_mid": 1.288,
+      "n": 1704,
+      "z_max": 0.46,
+      "z_p99": 0.388
+    }
+  ],
+  "core_rim_refined": {
+    "radius": 0.95,
+    "z": 0.824,
+    "last_inside_bin": {
+      "r_mid": 0.938,
+      "n": 2441,
+      "z_max": 0.835,
+      "z_p99": 0.824
+    },
+    "first_outside_bin": {
+      "r_mid": 0.963,
+      "n": 1689,
+      "z_max": 0.127,
+      "z_p99": 0.119
+    },
+    "rule": "iter3 refined: midpoint of z_p99 cliff across 0.5"
+  },
+  "points_above_z0.95": {
+    "n": 1762,
+    "r_max": 0.327,
+    "z_max": 1.093
+  },
+  "slab_rim_band_extent_F1": {
+    "radius": 3.2,
+    "interior_median_n_slabtop_band": 1714.0,
+    "table": [
+      {
+        "r_mid": 2.225,
+        "n_slabtop_band": 353,
+        "n_low_envelope": 6412
+      },
+      {
+        "r_mid": 2.275,
+        "n_slabtop_band": 578,
+        "n_low_envelope": 6830
+      },
+      {
+        "r_mid": 2.325,
+        "n_slabtop_band": 1020,
+        "n_low_envelope": 7776
+      },
+      {
+        "r_mid": 2.375,
+        "n_slabtop_band": 1160,
+        "n_low_envelope": 7967
+      },
+      {
+        "r_mid": 2.425,
+        "n_slabtop_band": 1207,
+        "n_low_envelope": 8687
+      },
+      {
+        "r_mid": 2.475,
+        "n_slabtop_band": 1577,
+        "n_low_envelope": 9473
+      },
+      {
+        "r_mid": 2.525,
+        "n_slabtop_band": 1851,
+        "n_low_envelope": 10146
+      },
+      {
+        "r_mid": 2.575,
+        "n_slabtop_band": 2229,
+        "n_low_envelope": 10883
+      },
+      {
+        "r_mid": 2.625,
+        "n_slabtop_band": 2665,
+        "n_low_envelope": 11655
+      },
+      {
+        "r_mid": 2.675,
+        "n_slabtop_band": 2855,
+        "n_low_envelope": 12346
+      },
+      {
+        "r_mid": 2.725,
+        "n_slabtop_band": 3055,
+        "n_low_envelope": 12344
+      },
+      {
+        "r_mid": 2.775,
+        "n_slabtop_band": 2679,
+        "n_low_envelope": 11440
+      },
+      {
+        "r_mid": 2.825,
+        "n_slabtop_band": 2359,
+        "n_low_envelope": 11006
+      },
+      {
+        "r_mid": 2.875,
+        "n_slabtop_band": 2694,
+        "n_low_envelope": 10771
+      },
+      {
+        "r_mid": 2.925,
+        "n_slabtop_band": 2251,
+        "n_low_envelope": 9961
+      },
+      {
+        "r_mid": 2.975,
+        "n_slabtop_band": 2005,
+        "n_low_envelope": 9131
+      },
+      {
+        "r_mid": 3.025,
+        "n_slabtop_band": 1840,
+        "n_low_envelope": 8788
+      },
+      {
+        "r_mid": 3.075,
+        "n_slabtop_band": 1481,
+        "n_low_envelope": 8496
+      },
+      {
+        "r_mid": 3.125,
+        "n_slabtop_band": 1221,
+        "n_low_envelope": 8095
+      },
+      {
+        "r_mid": 3.175,
+        "n_slabtop_band": 1081,
+        "n_low_envelope": 7332
+      },
+      {
+        "r_mid": 3.225,
+        "n_slabtop_band": 720,
+        "n_low_envelope": 6900
+      },
+      {
+        "r_mid": 3.275,
+        "n_slabtop_band": 581,
+        "n_low_envelope": 6371
+      }
+    ],
+    "rule": "RESULTS14 F1: outer edge of last 0.05 bin whose slab-top band (z 0.08-0.19) count >= 50% of the r 2.40-2.60 interior median"
+  },
+  "core_inner_rim_density_F2": {
+    "inner_rim": {
+      "radius": 0.2,
+      "density": 5474.9,
+      "reference_density": 7606.4
+    },
+    "reference_density_r0.55_0.70": 7606.4,
+    "table": [
+      {
+        "r_mid": 0.175,
+        "n_coretop_band": 207,
+        "density_per_unit_area": 3765.2
+      },
+      {
+        "r_mid": 0.225,
+        "n_coretop_band": 387,
+        "density_per_unit_area": 5474.9
+      },
+      {
+        "r_mid": 0.275,
+        "n_coretop_band": 497,
+        "density_per_unit_area": 5752.7
+      },
+      {
+        "r_mid": 0.325,
+        "n_coretop_band": 655,
+        "density_per_unit_area": 6415.2
+      },
+      {
+        "r_mid": 0.375,
+        "n_coretop_band": 767,
+        "density_per_unit_area": 6510.5
+      },
+      {
+        "r_mid": 0.425,
+        "n_coretop_band": 943,
+        "density_per_unit_area": 7062.7
+      },
+      {
+        "r_mid": 0.475,
+        "n_coretop_band": 893,
+        "density_per_unit_area": 5984.2
+      },
+      {
+        "r_mid": 0.525,
+        "n_coretop_band": 1552,
+        "density_per_unit_area": 9409.8
+      },
+      {
+        "r_mid": 0.575,
+        "n_coretop_band": 1271,
+        "density_per_unit_area": 7036.0
+      },
+      {
+        "r_mid": 0.625,
+        "n_coretop_band": 1521,
+        "density_per_unit_area": 7746.4
+      },
+      {
+        "r_mid": 0.675,
+        "n_coretop_band": 1613,
+        "density_per_unit_area": 7606.4
+      },
+      {
+        "r_mid": 0.725,
+        "n_coretop_band": 1650,
+        "density_per_unit_area": 7244.3
+      },
+      {
+        "r_mid": 0.775,
+        "n_coretop_band": 567,
+        "density_per_unit_area": 2328.8
+      },
+      {
+        "r_mid": 0.825,
+        "n_coretop_band": 428,
+        "density_per_unit_area": 1651.4
+      },
+      {
+        "r_mid": 0.875,
+        "n_coretop_band": 379,
+        "density_per_unit_area": 1378.7
+      },
+      {
+        "r_mid": 0.925,
+        "n_coretop_band": 194,
+        "density_per_unit_area": 667.6
+      },
+      {
+        "r_mid": 0.975,
+        "n_coretop_band": 0,
+        "density_per_unit_area": 0.0
+      },
+      {
+        "r_mid": 1.025,
+        "n_coretop_band": 0,
+        "density_per_unit_area": 0.0
+      },
+      {
+        "r_mid": 1.075,
+        "n_coretop_band": 0,
+        "density_per_unit_area": 0.0
+      }
+    ],
+    "rule": "RESULTS14 F2: first 0.05 bin (scanning outward) whose core-top band (z 0.82-0.93) density per unit annulus area >= 50% of the r 0.55-0.70 median density, sustained for 3 bins"
+  }
+}
