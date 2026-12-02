@@ -8,7 +8,8 @@ ai-gpu (NVIDIA GeForce RTX 4060 Ti, 16 GB). Companion files:
 ## What ran
 
 - Input: the step-one village decomposition (`output-full/segmentation`,
-  153 views, 331 measured object meshes over 96 instances).
+  153 views, 331 measured object meshes over 96 instances). The
+  generated total across the final batch is 22,377,210 vertices.
 - Eligibility: largest measured part at or over 1,000 vertices, largest
   first. 46 instances eligible, 50 skipped (recorded per instance).
 - Tier: 512 (the only tier expected to fit 16 GB; vendor states 24 GB
@@ -16,22 +17,35 @@ ai-gpu (NVIDIA GeForce RTX 4060 Ti, 16 GB). Companion files:
   meshes went to `output-full/segmentation/completed/` with
   `_completed` in every name (45 files, 1.6 GB, 22,112,900 generated
   vertices in total).
-- Result: **45 completed, 1 failed, 50 skipped.** Wall time about
-  41 minutes for the batch (about 1 minute per object after a
-  one-time pipeline load of about 90 seconds).
+- Result: **46 completed, 0 failed, 50 skipped** (final batch,
+  2026-12-01 afternoon, after the conditioning fallback fix in
+  `368463c`; the first batch had completed 45 with instance 193
+  failed, see below). Wall time about 41 minutes for the batch
+  (about 1 minute per object after a one-time pipeline load of
+  about 90 seconds). The re-run reproduced every other object's
+  numbers exactly; the fixed seed makes the batch deterministic.
 
-## The one failure
+## The one failure, and its fix
 
-Instance 193 (`object_193_part4.ply`): `ValueError: zero-size array to
-reduction operation minimum which has no identity`, raised inside the
-vendor pipeline's `preprocess_image`. Diagnosed separately: the
-instance's best-view projection is a thin strip at the top edge of
+The first batch's only failure was instance 193
+(`object_193_part4.ply`): `ValueError: zero-size array to reduction
+operation minimum which has no identity`, raised inside the vendor
+pipeline's `preprocess_image`. Diagnosed separately: the instance's
+best-view projection is a thin strip at the top edge of
 frame_000059.jpg (rows 0 to 95 at half scale), and the pipeline's
 background-removal step found no foreground in the resulting crop, so
-its bounding-box computation ran on an empty mask. The stage recorded
-the failure per object and continued, as designed. A conditioning
-fallback (next-best view when the vendor foreground mask is empty) is
-the obvious follow-up; it was not added during this run.
+its bounding-box computation ran on an empty mask.
+
+Fixed in `368463c` (David's fix-all order, 2026-12-01): the stage now
+ranks up to five conditioning views by projected area and retries
+generation from the next view only for that vendor empty-foreground
+failure; any other generation error still propagates at once, and the
+attempts are recorded per object as `conditioning_fallbacks`. In the
+final batch instance 193 completed from its second-ranked view
+(frame_000046.jpg): 264,310 generated vertices, median depth
+difference 0.376, within tolerance, with exactly one recorded
+fallback. It was the only object in the batch that needed the
+fallback.
 
 ## Agreement with the measured meshes (the honest headline)
 
@@ -40,17 +54,17 @@ verifies it against the step-one measured mesh by depth agreement from
 every observed view (tolerance 0.426 scene units, twice the step-one
 voxel length):
 
-- 22 of 45 completed objects agree within tolerance (median absolute
-  depth difference at or under 0.426); 23 of 45 are flagged
+- 23 of 46 completed objects agree within tolerance (median absolute
+  depth difference at or under 0.426); 23 of 46 are flagged
   `contradicts_measured`.
-- Median depth difference across objects: minimum 0.054, median 0.442,
+- Median depth difference across objects: minimum 0.054, median 0.413,
   maximum 1.195.
 - Best case: instance 8 (1,770,197 generated vertices, median depth
   difference 0.054, does not contradict the measured mesh).
 - Proof object: instance 27, the largest measured instance, generated
   748,086 vertices with median depth difference 1.009 and is flagged
   as contradicting the measured mesh.
-- **0 of 45 generated meshes are watertight** (0 of 331 measured
+- **0 of 46 generated meshes are watertight** (0 of 331 measured
   meshes' completions close either; the generated meshes are also not
   edge-manifold in the proof object). TRELLIS.2 completion at the 512
   tier on this aerial village scene produces complete-looking objects
@@ -96,3 +110,6 @@ needed beyond it, all inside the stage's own environment
   the diagnostic run, with identical depth-agreement numbers; the
   recorded alignment residuals are now sample-based, as the
   docstring states).
+- `368463c` Conditioning fallback to the next-best view when the
+  vendor pipeline finds no foreground in the best view's crop (the
+  instance 193 fix above; three new tests, 198 passing).
