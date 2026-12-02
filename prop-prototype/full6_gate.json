@@ -1,0 +1,242 @@
+{
+  "run": "full6 / RESULTS15",
+  "target": {
+    "file": "prop-prototype/full5_tower_only.ply",
+    "bytes": 23278902,
+    "md5": "08b95b083072a9c39783fd16066e3071",
+    "verts": 629341,
+    "faces": 1209731,
+    "note": "world-frame PLY as committed; local (r, z) via full_local_frame.json, identical transform to full5_detect.py; vertex array byte-identical to the full4 target per RESULTS14"
+  },
+  "mesh": {
+    "voxel": 0.0149487,
+    "truncation": 0.0597949,
+    "sharp_edges_k25_ge15": 21755
+  },
+  "gate_constants": {
+    "G1_support_min": 500,
+    "G2_ridge_min": 296,
+    "G3_side_min": 50,
+    "G3_reach_within": 0.05,
+    "box_pm": 0.1,
+    "band_r": 0.35,
+    "residual_median_max_point_fit": 0.04
+  },
+  "edges": {
+    "slab_top_rim": {
+      "expected_r": 2.8,
+      "expected_z": 0.134,
+      "support_within_0.06": 5120,
+      "support_within_0.15": 30008,
+      "sharp_midpoints_box_pm0.10_by_k": {
+        "8": 2275,
+        "15": 1175,
+        "25": 687
+      },
+      "ridge_band": {
+        "window": "|z-z0|<=0.10, |r-r0|<=0.35, k=25",
+        "n": 1943,
+        "n_inside_r0": 1322,
+        "n_outside_r0": 621,
+        "r_min": 2.4504,
+        "r_max": 3.1497,
+        "r_median": 2.7201
+      },
+      "box_midpoint_r_median": 2.7836,
+      "profile_z_p99_step_max_pm0.05": 0.0091,
+      "criteria": {
+        "G1_support>=500": true,
+        "G2_ridge_mass>=296": true,
+        "G3_reach_and_straddle": true,
+        "X1_support_alone>=500 (rejected candidate)": true,
+        "X2_ridge_mass_alone>=50 (rejected candidate)": true,
+        "X3_centroid_point_test (rejected candidate)": true,
+        "X4_profile_step_alone>=0.05 (rejected candidate)": false
+      },
+      "old_gate_pass": false,
+      "new_gate_rounded_rule_pass": true,
+      "combined_gate_pass": true
+    },
+    "slab_underside_rim": {
+      "expected_r": 2.742,
+      "expected_z": -0.021,
+      "support_within_0.06": 4777,
+      "support_within_0.15": 32905,
+      "sharp_midpoints_box_pm0.10_by_k": {
+        "8": 513,
+        "15": 111,
+        "25": 26
+      },
+      "ridge_band": {
+        "window": "|z-z0|<=0.10, |r-r0|<=0.35, k=25",
+        "n": 133,
+        "n_inside_r0": 20,
+        "n_outside_r0": 113,
+        "r_min": 2.4051,
+        "r_max": 3.0912,
+        "r_median": 3.0058
+      },
+      "box_midpoint_r_median": 2.7708,
+      "profile_z_p99_step_max_pm0.05": 0.0091,
+      "criteria": {
+        "G1_support>=500": true,
+        "G2_ridge_mass>=296": false,
+        "G3_reach_and_straddle": false,
+        "X1_support_alone>=500 (rejected candidate)": true,
+        "X2_ridge_mass_alone>=50 (rejected candidate)": false,
+        "X3_centroid_point_test (rejected candidate)": true,
+        "X4_profile_step_alone>=0.05 (rejected candidate)": false
+      },
+      "old_gate_pass": false,
+      "new_gate_rounded_rule_pass": false,
+      "combined_gate_pass": false
+    },
+    "formwork_ring": {
+      "expected_r": 2.38,
+      "expected_z": 0.29,
+      "support_within_0.06": 5808,
+      "support_within_0.15": 31446,
+      "sharp_midpoints_box_pm0.10_by_k": {
+        "8": 4826,
+        "15": 2316,
+        "25": 1219
+      },
+      "ridge_band": {
+        "window": "|z-z0|<=0.10, |r-r0|<=0.35, k=25",
+        "n": 4003,
+        "n_inside_r0": 2241,
+        "n_outside_r0": 1762,
+        "r_min": 2.0303,
+        "r_max": 2.7298,
+        "r_median": 2.3535
+      },
+      "box_midpoint_r_median": 2.3581,
+      "profile_z_p99_step_max_pm0.05": 0.0333,
+      "criteria": {
+        "G1_support>=500": true,
+        "G2_ridge_mass>=296": true,
+        "G3_reach_and_straddle": true,
+        "X1_support_alone>=500 (rejected candidate)": true,
+        "X2_ridge_mass_alone>=50 (rejected candidate)": true,
+        "X3_centroid_point_test (rejected candidate)": true,
+        "X4_profile_step_alone>=0.05 (rejected candidate)": false
+      },
+      "old_gate_pass": true,
+      "new_gate_rounded_rule_pass": true,
+      "combined_gate_pass": true
+    },
+    "core_top_inner_rim": {
+      "expected_r": 0.497,
+      "expected_z": 0.869,
+      "support_within_0.06": 2590,
+      "support_within_0.15": 9783,
+      "sharp_midpoints_box_pm0.10_by_k": {
+        "8": 26,
+        "15": 0,
+        "25": 0
+      },
+      "ridge_band": {
+        "window": "|z-z0|<=0.10, |r-r0|<=0.35, k=25",
+        "n": 152,
+        "n_inside_r0": 150,
+        "n_outside_r0": 2,
+        "r_min": 0.235,
+        "r_max": 0.6922,
+        "r_median": 0.3468
+      },
+      "box_midpoint_r_median": null,
+      "profile_z_p99_step_max_pm0.05": 0.0068,
+      "criteria": {
+        "G1_support>=500": true,
+        "G2_ridge_mass>=296": false,
+        "G3_reach_and_straddle": false,
+        "X1_support_alone>=500 (rejected candidate)": true,
+        "X2_ridge_mass_alone>=50 (rejected candidate)": false,
+        "X3_centroid_point_test (rejected candidate)": false,
+        "X4_profile_step_alone>=0.05 (rejected candidate)": false
+      },
+      "old_gate_pass": false,
+      "new_gate_rounded_rule_pass": false,
+      "combined_gate_pass": false
+    },
+    "core_top_outer_rim": {
+      "expected_r": 0.95,
+      "expected_z": 0.824,
+      "support_within_0.06": 892,
+      "support_within_0.15": 4647,
+      "sharp_midpoints_box_pm0.10_by_k": {
+        "8": 26,
+        "15": 0,
+        "25": 0
+      },
+      "ridge_band": {
+        "window": "|z-z0|<=0.10, |r-r0|<=0.35, k=25",
+        "n": 2,
+        "n_inside_r0": 2,
+        "n_outside_r0": 0,
+        "r_min": 0.6881,
+        "r_max": 0.6922,
+        "r_median": 0.6902
+      },
+      "box_midpoint_r_median": null,
+      "profile_z_p99_step_max_pm0.05": 0.6905,
+      "criteria": {
+        "G1_support>=500": true,
+        "G2_ridge_mass>=296": false,
+        "G3_reach_and_straddle": false,
+        "X1_support_alone>=500 (rejected candidate)": true,
+        "X2_ridge_mass_alone>=50 (rejected candidate)": false,
+        "X3_centroid_point_test (rejected candidate)": false,
+        "X4_profile_step_alone>=0.05 (rejected candidate)": true
+      },
+      "old_gate_pass": true,
+      "new_gate_rounded_rule_pass": false,
+      "combined_gate_pass": true
+    },
+    "base_ring_top_edge": {
+      "expected_r": 2.141,
+      "expected_z": -0.346,
+      "support_within_0.06": 0,
+      "support_within_0.15": 70,
+      "sharp_midpoints_box_pm0.10_by_k": {
+        "8": 0,
+        "15": 0,
+        "25": 0
+      },
+      "ridge_band": {
+        "window": "|z-z0|<=0.10, |r-r0|<=0.35, k=25",
+        "n": 0,
+        "n_inside_r0": 0,
+        "n_outside_r0": 0,
+        "r_min": null,
+        "r_max": null,
+        "r_median": null
+      },
+      "box_midpoint_r_median": null,
+      "profile_z_p99_step_max_pm0.05": 0.0856,
+      "criteria": {
+        "G1_support>=500": false,
+        "G2_ridge_mass>=296": false,
+        "G3_reach_and_straddle": false,
+        "X1_support_alone>=500 (rejected candidate)": false,
+        "X2_ridge_mass_alone>=50 (rejected candidate)": false,
+        "X3_centroid_point_test (rejected candidate)": false,
+        "X4_profile_step_alone>=0.05 (rejected candidate)": true
+      },
+      "old_gate_pass": false,
+      "new_gate_rounded_rule_pass": false,
+      "combined_gate_pass": false
+    }
+  },
+  "validation": {
+    "formwork_ring_combined_pass (must be True)": true,
+    "core_top_outer_rim_combined_pass (must be True)": true,
+    "base_ring_combined_pass (must be False)": false,
+    "base_ring_new_rule_pass (must be False)": false,
+    "valid": true
+  },
+  "scores": {
+    "old_gate": "2 of 6",
+    "combined_gate": "3 of 6"
+  }
+}
