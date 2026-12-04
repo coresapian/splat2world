@@ -21,6 +21,12 @@ runs/
 *.ply
 *.splat
 *.spz
+*.rad
+*.radc
+*.ksplat
+*.sog
+*.glb
+*.voxel.bin
 *.ckpt
 *.pth
 checkpoints/

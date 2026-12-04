@@ -126,9 +126,9 @@ Stage names inside `stage_durations_seconds`:
 | `colmap_feature_extractor` | always |
 | `colmap_sequential_matcher` or `colmap_exhaustive_matcher` | always, per `matcher` |
 | `colmap_mapper` | always |
+| `colmap_image_undistorter` | always |
 | `fastergs_train` | always |
 | `tsdf_mesh` | always |
-| `colmap_image_undistorter` | always |
 | `vcar_segmentation` | Phase 3 branch, only when segmentation is enabled |
 | `collision` | always |
 | `mesh_to_glb` | Phase 6 branch, real and dry runs (0.0 on dry runs) |
@@ -378,7 +378,7 @@ and VRAM peaks.
 | Gaussian count | Gap in the Phase 1 base, fixed by Phase 8; also present nested on Phase 4 | top-level `gaussian_count` (Phase 8); `quality_checks.summary.gaussian_count` (Phase 4) |
 | Mesh triangle count | Gap in the Phase 1 base, fixed by Phase 8; also present nested on Phase 4 as face count | top-level `mesh_triangle_count` and `mesh_face_count` (Phase 8); `quality_checks.summary.mesh_face_count` (Phase 4) |
 | Processing times | Present in the base for every subprocess stage; no total before Phase 8; export copies untimed; stage-failure runs write no metadata | `stage_durations_seconds`, `total_duration_seconds` (Phase 8) |
-| Seed points and parameters used | Seed point present from Phase 1 (`seed_pos`). One parameter gap: `fps` was used but not recorded, fixed by Phase 8. All other run parameters were already recorded | `seed_pos`, `iterations`, `resolution`, `fps`, `voxel_size`, `collision_mesh`, `matcher` |
+| Seed points and parameters used | Seed point present from Phase 1 (`seed_pos`). One parameter gap: `fps` was used but not recorded, fixed by Phase 8. All other run parameters were already recorded | `seed_pos`, `iterations`, `image_scale_factor`, `fps`, `voxel_size`, `collision_mesh`, `matcher` |
 | VRAM peaks | Absent from the base; supplied by Phase 2 for the training stage only | `vram.peak_mib` (Phase 2), unit mebibytes |
 
 ## Per-key absence table
@@ -393,7 +393,7 @@ the owning branch), while null is a statement about that run.
 | `input` | Phase 1 | string path | same | never, on any branch |
 | `dry_run` | Phase 1 | false | true | never |
 | `iterations` | Phase 1 | integer | same | never |
-| `resolution` | Phase 1 | integer | same | never |
+| `image_scale_factor` | Phase 1 (replaces the pre-FasterGS `resolution` key) | number | same | never |
 | `seed_pos` | Phase 1 | string `"x,y,z"`, metres | same | never |
 | `voxel_size` | Phase 1 | number, metres | same | never |
 | `collision_mesh` | Phase 1 | `"smooth"` or `"faces"` | same | never |

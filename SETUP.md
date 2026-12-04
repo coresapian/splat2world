@@ -120,7 +120,7 @@ ls <path-to-NeRFICG-clone>/train.py <path-to-NeRFICG-clone>/src/Methods/FasterGS
 If either is missing, the clone is incomplete and the orchestrator will
 stop rather than run a partial pipeline.
 
-## 4. TSDF mesh stage (gsplat, Open3D, pycolmap)
+## 4. TSDF mesh stage (gsplat, Open3D, pycolmap, torch, plyfile)
 
 What it does here: the mesh. Depths are rendered from the trained splat
 itself with gsplat (its rasterizer returns expected depth and
@@ -135,16 +135,19 @@ truncation are derived from the measured scene extent (extent / 512,
 truncation 4x) unless `--tsdf-voxel-length` pins them, and the values
 used are recorded in a JSON file beside the mesh.
 
-Install: gsplat, Open3D and pycolmap go into the same framework
-environment as section 3 (the live run's environment), with the package
-manager that environment uses. Verify by importing all three in that
-environment's Python:
+Install: gsplat, Open3D, pycolmap, torch and plyfile go into the same
+framework environment as section 3 (the live run's environment), with
+the package manager that environment uses. Verify by importing all
+five in that environment's Python:
 
 ```
-python -c "import gsplat, open3d, pycolmap; print(gsplat.__version__, open3d.__version__)"
+python -c "import gsplat, open3d, pycolmap, torch, plyfile; print(gsplat.__version__, open3d.__version__)"
 ```
 
 This should print the two version strings without an import error.
+The orchestrator also checks these five imports in the configured
+Python before any stage runs, so a missing one fails the run in
+seconds rather than after training.
 
 ## 5. splat-transform
 
@@ -315,10 +318,6 @@ progress prints state which path ran (`fast path: numpy/scipy`
 or `fallback: pure python`). Setting the environment variable
 `SPLAT2WORLD_CLEANUP_FAST=0` forces the pure-Python path.
 
-## Final check
-
-With the Phase 1 tools in place (and VCAR too, for a segmentation run), first run the orchestrator in dry-run mode.
-
 ## 8. Mesh to GLB conversion (no install)
 
 What it does here: the plan's primary faithful mesh is a GLB file, but
@@ -385,25 +384,20 @@ this; the thresholds are named settings in `orchestrator.py` and can be
 changed with the `--quality-...` command line options listed in USAGE.md.
 
 The segmentation quality check needs nothing installed either. It runs
-only on a run where segmentation was enabled (the Phase 3 stage, on its
-own branch); it reads the VCAR prompt configuration file the run used
+only on a run where segmentation was enabled; it reads the VCAR prompt configuration file the run used
 and the files in the output `segmentation/` folder. On a run without
 segmentation it records itself as skipped, and an empty `segmentation/`
 folder is not a failure.
 
 The mesh GLB quality check also needs nothing installed. It reads the
 header and JSON chunk of `geometry/high_quality_mesh.glb`, the primary
-mesh written by the Phase 6 conversion stage (on its own branch), and
-cross-checks its counts against the retained PLY. The conversion stage
-is not part of this branch, so on a Phase 4 only run this check fails
-by design; it is written for the merged pipeline, where the stage
-always runs.
+mesh written by the conversion stage, and
+cross-checks its counts against the retained PLY.
 
 The mesh cleanup cross-check needs nothing installed either. It compares
-the exported mesh's counts against the Phase 7 cleanup stage's own
-record, when the merged pipeline hands that record to the quality
-checks. This branch has no cleanup stage, so here the cross-check
-records itself as not run and changes nothing.
+the exported mesh's counts against the cleanup stage's own
+record, which the pipeline hands to the quality
+checks.
 
 ## Troubleshooting
 
@@ -411,9 +405,9 @@ records itself as not run and changes nothing.
 | --- | --- | --- |
 | Orchestrator stops with a "tool not found" error naming `colmap`, `ffmpeg`, or `splat-transform` | That program is not installed, or it is installed but not on your path | Install it as described above, confirm its verify command works in the same terminal, then run again |
 | Orchestrator stops because `train.py` or the FasterGS method plugin is missing | The path passed as `--nerficg-dir` is wrong, or the framework clone is incomplete | Check the path points at the root of the NeRFICG clone, that FasterGS sits at `src/Methods/FasterGS` inside it, and re-clone or complete the clone if a file is missing |
-| A segmentation run stops because a VCAR file, the configuration file, or the data root is missing | The path passed as `--vcar-dir` is wrong, the VCAR clone is incomplete, or the `--vcar-config` / `--vcar-data-root` inputs were not prepared | Check the paths, complete the clone, and prepare the configuration and data root in VCAR's formats as section 6 describes |
+| A segmentation run stops because a VCAR file, the configuration file, or the data root is missing | The path passed as `--vcar-dir` is wrong, the VCAR clone is incomplete, or the `--vcar-config` / `--vcar-data-root` inputs were not prepared | Check the paths, complete the clone, and prepare the configuration and data root in VCAR's formats as section 7 describes |
 | A segmentation run stops with a segmentation error naming `--segment` and a missing option | `--segment` was passed without all three VCAR inputs | Add `--vcar-dir`, `--vcar-config`, and `--vcar-data-root`; all three are required for a segmentation run |
-| The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 6 |
+| The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 7 |
 | CUDA out of memory during FasterGS training on the 16 GB card | The scene at the current image scale does not fit in 16 GB of video memory | Run again with a smaller `--image-scale-factor` value, for example `0.25` instead of the default `0.5`. A smaller value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
 | `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |

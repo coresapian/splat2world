@@ -18,11 +18,13 @@ Pipeline (one input, end to end):
                                     volume by tsdf_mesh.py)
       -> export                    (trained splat and TSDF mesh copied
                                     into the output layout)
-          -> mesh to GLB               (the exported TSDF mesh, converted from
-                                         PLY to GLB in-process, standard library
-                                         only)
       -> segmentation              (VCAR, only with --segment: its own
                                     batch runner, see below)
+      -> mesh cleanup              (Phase 7: outlier and small-component
+                                    removal on the exported mesh, in place)
+          -> mesh to GLB               (the cleaned exported mesh, converted
+                                         from PLY to GLB in-process, standard
+                                         library only)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
       -> quality checks            (Phase 4: verify the real outputs, see
@@ -111,6 +113,8 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+import shared_parsers
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -361,17 +365,11 @@ _PLY_SCALAR_TYPES = {
     "float64": ("d", 8),
 }
 
-def _read_ply(path: Path):
-    """Read a PLY mesh. Returns (positions, normals, colours, uvs, faces).
+def _ply_header(path: Path):
+    """Parse a PLY header. Returns (format, elements, body_start).
 
-    positions is a list of (x, y, z) float tuples, faces a list of index
-    tuples (not yet triangulated). normals, colours, and uvs are either
-    lists aligned with positions or None when the file does not carry
-    them. Supports ascii, binary_little_endian, and binary_big_endian
-    PLY 1.0, which covers what Open3D's TSDF extraction writes
-    (binary_little_endian, positions and a face vertex_indices list).
-    Anything else raises ValueError naming the problem; nothing is
-    guessed or substituted.
+    elements is a list of [name, count, [(kind, type, name), ...]] in
+    file order, where a list property's type is (count_type, item_type).
     """
     with open(path, "rb") as handle:
         raw_header = b""
@@ -381,14 +379,11 @@ def _read_ply(path: Path):
                 raise ValueError(f"PLY file has no end_header: {path}")
             raw_header += line
         body_start = handle.tell()
-        handle.seek(body_start)
-        body_bytes = handle.read()
-
     header_lines = raw_header.decode("ascii", errors="strict").splitlines()
     if not header_lines or header_lines[0].strip() != "ply":
         raise ValueError(f"not a PLY file (missing 'ply' magic): {path}")
     fmt = None
-    elements = []  # each: [name, count, [(kind, type, name), ...]]
+    elements = []
     current = None
     for line in header_lines[1:]:
         parts = line.split()
@@ -406,55 +401,36 @@ def _read_ply(path: Path):
                 current[2].append(("scalar", parts[1], parts[2]))
     if fmt not in ("ascii", "binary_little_endian", "binary_big_endian"):
         raise ValueError(f"unsupported PLY format {fmt!r} in {path}")
+    return fmt, elements, body_start
+
+
+def _read_ply(path: Path):
+    """Read a PLY mesh into flat, compact arrays.
+
+    Returns a dict with:
+      positions: flat xyz values, array('f') or a numpy float32 array
+      normals / colours: flat arrays like positions, or None
+      uvs: flat uv array, or None
+      triangles: flat fan-triangulated indices, array('I') or numpy
+      vertex_count, face_count, triangle_count: ints
+      numpy: the numpy module when the numpy binary fast path was
+        used, else None
+
+    The old implementation built nested Python lists of tuples: on a
+    20M-vertex / 40M-face mesh that is tens of gigabytes of Python
+    objects. Arrays (and numpy where it is installed, the same
+    optional dependency the mesh cleanup fast path already uses)
+    keep the same data at its binary size. Supports ascii,
+    binary_little_endian, and binary_big_endian PLY 1.0. Anything
+    else raises ValueError naming the problem.
+    """
+    fmt, elements, body_start = _ply_header(path)
     endian = "<" if fmt != "binary_big_endian" else ">"
-
-    # Generic row reader: every element is consumed in header order, so
-    # binary offsets stay correct even for elements this converter does
-    # not use. Each row is a list of values; a list property's value is a
-    # Python list.
-    rows_by_element = {}
-    if fmt == "ascii":
-        tokens = iter(body_bytes.decode("ascii", errors="strict").split())
-        for name, count, props in elements:
-            rows = []
-            for _ in range(count):
-                row = []
-                for kind, ptype, _pname in props:
-                    if kind == "scalar":
-                        row.append(float(next(tokens)) if ptype in ("float", "float32", "double", "float64") else int(float(next(tokens))))
-                    else:
-                        n = int(float(next(tokens)))
-                        row.append([int(float(next(tokens))) if ptype[1] not in ("float", "float32", "double", "float64") else float(next(tokens)) for _ in range(n)])
-                rows.append(row)
-            rows_by_element[name] = rows
-    else:
-        offset = 0
-        for name, count, props in elements:
-            rows = []
-            for _ in range(count):
-                row = []
-                for kind, ptype, _pname in props:
-                    if kind == "scalar":
-                        code, size = _PLY_SCALAR_TYPES[ptype]
-                        row.append(struct.unpack_from(endian + code, body_bytes, offset)[0])
-                        offset += size
-                    else:
-                        count_code, count_size = _PLY_SCALAR_TYPES[ptype[0]]
-                        item_code, item_size = _PLY_SCALAR_TYPES[ptype[1]]
-                        n = struct.unpack_from(endian + count_code, body_bytes, offset)[0]
-                        offset += count_size
-                        items = []
-                        for _ in range(n):
-                            items.append(struct.unpack_from(endian + item_code, body_bytes, offset)[0])
-                            offset += item_size
-                        row.append(items)
-                rows.append(row)
-            rows_by_element[name] = rows
-
-    if "vertex" not in rows_by_element or "face" not in rows_by_element:
+    by_name = {e[0]: e for e in elements}
+    if "vertex" not in by_name or "face" not in by_name:
         raise ValueError(f"PLY file must contain vertex and face elements: {path}")
-    vertex_props = [p[2] for p in next(e for e in elements if e[0] == "vertex")[2]]
-    face_props = [p[2] for p in next(e for e in elements if e[0] == "face")[2]]
+    vertex_props = [p[2] for p in by_name["vertex"][2]]
+    face_props = [p[2] for p in by_name["face"][2]]
     for axis in ("x", "y", "z"):
         if axis not in vertex_props:
             raise ValueError(f"PLY vertex element has no {axis!r} property: {path}")
@@ -465,92 +441,341 @@ def _read_ply(path: Path):
         raise ValueError(
             f"PLY face element has no vertex_indices list property: {path}"
         )
+    vertex_count = by_name["vertex"][1]
+    face_count = by_name["face"][1]
+    if fmt != "ascii":
+        fast = _read_ply_binary_numpy(
+            path, fmt, endian, elements, body_start,
+            face_list_name, vertex_count, face_count)
+        if fast is not None:
+            return fast
+    return _read_ply_arrays(
+        path, fmt, endian, elements, body_start,
+        face_list_name, vertex_count, face_count)
 
-    def column(rows, props, name):
-        idx = props.index(name)
-        return [row[idx] for row in rows]
 
-    vertex_rows = rows_by_element["vertex"]
-    positions = list(zip(
-        [float(v) for v in column(vertex_rows, vertex_props, "x")],
-        [float(v) for v in column(vertex_rows, vertex_props, "y")],
-        [float(v) for v in column(vertex_rows, vertex_props, "z")],
-    ))
-    normals = None
-    if all(n in vertex_props for n in ("nx", "ny", "nz")):
-        normals = list(zip(
-            [float(v) for v in column(vertex_rows, vertex_props, "nx")],
-            [float(v) for v in column(vertex_rows, vertex_props, "ny")],
-            [float(v) for v in column(vertex_rows, vertex_props, "nz")],
-        ))
-    colours = None
-    if all(n in vertex_props for n in ("red", "green", "blue")):
-        def _colour(name):
-            values = column(vertex_rows, vertex_props, name)
-            prop_type = next(p[1] for p in next(e for e in elements if e[0] == "vertex")[2] if p[2] == name)
-            if prop_type in ("uchar", "uint8"):
-                return [float(v) / 255.0 for v in values]
-            return [float(v) for v in values]
-        colours = list(zip(_colour("red"), _colour("green"), _colour("blue")))
-    uvs = None
+def _read_ply_binary_numpy(path, fmt, endian, elements, body_start,
+                           face_list_name, vertex_count, face_count):
+    """Numpy binary PLY reader; None means the generic reader must run.
+
+    Only layouts numpy can map directly are handled here: every
+    element before the face element, and the vertex element itself,
+    must be scalar-only, and the face element (which must be last)
+    must carry exactly one list property whose per-face item count
+    is uniform across the file.
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return None
+    if not hasattr(np, "dtype") or not hasattr(np, "frombuffer"):
+        return None  # a namespace-package shadow, not a working numpy
+    np_codes = {"b": "i1", "B": "u1", "h": "i2", "H": "u2",
+                "i": "i4", "I": "u4", "f": "f4", "d": "f8"}
+    by_name = {e[0]: e for e in elements}
+    # Element offsets, in header order.
+    offsets = {}
+    offset = body_start
+    for name, count, props in elements:
+        offsets[name] = offset
+        if all(kind == "scalar" for kind, _t, _n in props):
+            offset += count * sum(_PLY_SCALAR_TYPES[t][1]
+                                  for _k, t, _n in props)
+        elif name == "face" and len(props) == 1 and props[0][0] == "list":
+            offset = None  # resolved by the uniform-stride check below
+        else:
+            return None
+    if elements[-1][0] != "face":
+        return None
+    vertex = by_name["vertex"]
+    vertex_dtype = np.dtype([
+        (pname, endian + np_codes[_PLY_SCALAR_TYPES[ptype][0]])
+        for _k, ptype, pname in vertex[2]
+    ])
+    file_size = path.stat().st_size
+    with open(path, "rb") as handle:
+        import mmap
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            vrows = np.frombuffer(mm, dtype=vertex_dtype,
+                                  count=vertex_count,
+                                  offset=offsets["vertex"])
+            def column(name):
+                return np.asarray(vrows[name])
+            positions = np.stack(
+                [column(a).astype(np.float32) for a in ("x", "y", "z")],
+                axis=1).reshape(-1)
+            normals = None
+            _prop_names = [p[2] for p in vertex[2]]
+            if all(n in _prop_names for n in ("nx", "ny", "nz")):
+                normals = np.stack(
+                    [column(a).astype(np.float32) for a in ("nx", "ny", "nz")],
+                    axis=1).reshape(-1)
+            colours = None
+            prop_types = {p[2]: p[1] for p in vertex[2]}
+            if all(n in prop_types for n in ("red", "green", "blue")):
+                cols = []
+                for n in ("red", "green", "blue"):
+                    values = column(n).astype(np.float32)
+                    if prop_types[n] in ("uchar", "uint8"):
+                        values = values / 255.0
+                    cols.append(values)
+                colours = np.stack(cols, axis=1).reshape(-1)
+            uvs = None
+            uv_names = next(
+                ((a, b) for a, b in (("s", "t"), ("u", "v"),
+                                     ("texture_u", "texture_v"))
+                 if a in prop_types and b in prop_types), None)
+            if uv_names is not None:
+                uvs = np.stack(
+                    [column(a).astype(np.float32) for a in uv_names],
+                    axis=1).reshape(-1)
+            # Faces: one list property, uniform item count per face.
+            _kind, (count_type, item_type), _lname = by_name["face"][2][0]
+            count_code, count_size = _PLY_SCALAR_TYPES[count_type]
+            item_code, item_size = _PLY_SCALAR_TYPES[item_type]
+            face_offset = offsets["face"]
+            if face_count == 0:
+                triangles = np.zeros(0, dtype=np.uint32)
+                positions = np.array(positions)
+                normals = None if normals is None else np.array(normals)
+                colours = None if colours is None else np.array(colours)
+                uvs = None if uvs is None else np.array(uvs)
+                del vrows
+                return {
+                    "positions": positions, "normals": normals,
+                    "colours": colours, "uvs": uvs,
+                    "triangles": triangles,
+                    "vertex_count": vertex_count, "face_count": 0,
+                    "triangle_count": 0, "numpy": np,
+                }
+            (k,) = struct.unpack_from(endian + count_code, mm, face_offset)
+            if k < 3:
+                raise ValueError(
+                    f"PLY face has fewer than 3 vertices in {path}: {k}")
+            stride = count_size + k * item_size
+            if face_offset + face_count * stride != file_size:
+                return None
+            face_dtype = np.dtype([
+                ("n", endian + np_codes[count_code]),
+                ("idx", endian + np_codes[item_code], (k,)),
+            ])
+            frows = np.frombuffer(mm, dtype=face_dtype, count=face_count,
+                                  offset=face_offset)
+            if int((frows["n"] != k).sum()) != 0:
+                return None
+            indices = frows["idx"].astype(np.uint32)
+            if indices.size:
+                if int(indices.min()) < 0 or int(indices.max()) >= vertex_count:
+                    raise ValueError(
+                        f"PLY face index out of range for {vertex_count} "
+                        f"vertices in {path}")
+            fan = [[0, i, i + 1] for i in range(1, k - 1)]
+            triangles = indices[:, fan].reshape(-1)
+            # Copy out of the mmap before it closes: frombuffer arrays
+            # are views on it and would dangle (and block the close).
+            positions = np.array(positions)
+            normals = None if normals is None else np.array(normals)
+            colours = None if colours is None else np.array(colours)
+            uvs = None if uvs is None else np.array(uvs)
+            triangles = np.array(triangles)
+            del vrows, frows
+    return {
+        "positions": positions, "normals": normals,
+        "colours": colours, "uvs": uvs, "triangles": triangles,
+        "vertex_count": vertex_count, "face_count": face_count,
+        "triangle_count": int(triangles.size // 3), "numpy": np,
+    }
+
+
+def _read_ply_arrays(path, fmt, endian, elements, body_start,
+                     face_list_name, vertex_count, face_count):
+    """Generic PLY reader into array('f') / array('I') storage."""
+    from array import array
+    by_name = {e[0]: e for e in elements}
+    vertex = by_name["vertex"]
+    vertex_props = [p[2] for p in vertex[2]]
+    prop_types = {p[2]: p[1] for p in vertex[2]}
+    has_normals = all(n in vertex_props for n in ("nx", "ny", "nz"))
+    has_colours = all(n in vertex_props for n in ("red", "green", "blue"))
     uv_names = next(
-        ((a, b) for a, b in (("s", "t"), ("u", "v"), ("texture_u", "texture_v")) if a in vertex_props and b in vertex_props),
-        None,
-    )
-    if uv_names is not None:
-        uvs = list(zip(
-            [float(v) for v in column(vertex_rows, vertex_props, uv_names[0])],
-            [float(v) for v in column(vertex_rows, vertex_props, uv_names[1])],
-        ))
-    face_idx = face_props.index(face_list_name)
-    faces = [tuple(int(i) for i in row[face_idx]) for row in rows_by_element["face"]]
-    for face in faces:
+        ((a, b) for a, b in (("s", "t"), ("u", "v"),
+                             ("texture_u", "texture_v"))
+         if a in vertex_props and b in vertex_props), None)
+    positions = array("f")
+    normals = array("f") if has_normals else None
+    colours = array("f") if has_colours else None
+    uvs = array("f") if uv_names is not None else None
+    triangles = array("I")
+    triangle_count = 0
+
+    def take_vertex(row):
+        idx = {name: i for i, name in enumerate(vertex_props)}
+        positions.extend((float(row[idx["x"]]), float(row[idx["y"]]),
+                          float(row[idx["z"]])))
+        if normals is not None:
+            normals.extend((float(row[idx["nx"]]), float(row[idx["ny"]]),
+                            float(row[idx["nz"]])))
+        if colours is not None:
+            for name in ("red", "green", "blue"):
+                value = float(row[idx[name]])
+                if prop_types[name] in ("uchar", "uint8"):
+                    value /= 255.0
+                colours.append(value)
+        if uvs is not None:
+            uvs.extend((float(row[idx[uv_names[0]]]),
+                        float(row[idx[uv_names[1]]])))
+
+    def take_face(face):
+        nonlocal triangle_count
         if len(face) < 3:
-            raise ValueError(f"PLY face has fewer than 3 vertices in {path}: {face}")
+            raise ValueError(
+                f"PLY face has fewer than 3 vertices in {path}: {face}")
         for index in face:
-            if index < 0 or index >= len(positions):
+            if index < 0 or index >= vertex_count:
                 raise ValueError(
                     f"PLY face index {index} out of range for "
-                    f"{len(positions)} vertices in {path}"
-                )
-    return positions, normals, colours, uvs, faces
+                    f"{vertex_count} vertices in {path}")
+        for i in range(1, len(face) - 1):
+            triangles.extend((face[0], face[i], face[i + 1]))
+            triangle_count += 1
+
+    face_list_pos = {e[0]: [p[2] for p in e[2]].index(face_list_name)
+                     for e in elements if e[0] == "face"}
+    if fmt == "ascii":
+        with open(path, "rb") as handle:
+            handle.seek(body_start)
+            tokens = iter(handle.read().decode("ascii", errors="strict").split())
+        for name, count, props in elements:
+            for _ in range(count):
+                row = []
+                for kind, ptype, _pname in props:
+                    if kind == "scalar":
+                        row.append(float(next(tokens)) if ptype in (
+                            "float", "float32", "double", "float64")
+                            else int(float(next(tokens))))
+                    else:
+                        n = int(float(next(tokens)))
+                        row.append([int(float(next(tokens))) if ptype[1] not in (
+                            "float", "float32", "double", "float64")
+                            else float(next(tokens)) for _ in range(n)])
+                if name == "vertex":
+                    take_vertex(row)
+                elif name == "face":
+                    take_face(row[face_list_pos[name]])
+    else:
+        import mmap
+        with open(path, "rb") as handle:
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                offset = body_start
+                for name, count, props in elements:
+                    for _ in range(count):
+                        row = []
+                        for kind, ptype, _pname in props:
+                            if kind == "scalar":
+                                code, size = _PLY_SCALAR_TYPES[ptype]
+                                row.append(struct.unpack_from(
+                                    endian + code, mm, offset)[0])
+                                offset += size
+                            else:
+                                count_code, count_size = _PLY_SCALAR_TYPES[ptype[0]]
+                                item_code, item_size = _PLY_SCALAR_TYPES[ptype[1]]
+                                n = struct.unpack_from(
+                                    endian + count_code, mm, offset)[0]
+                                offset += count_size
+                                items = []
+                                for _i in range(n):
+                                    items.append(struct.unpack_from(
+                                        endian + item_code, mm, offset)[0])
+                                    offset += item_size
+                                row.append(items)
+                        if name == "vertex":
+                            take_vertex(row)
+                        elif name == "face":
+                            take_face(row[face_list_pos[name]])
+    return {
+        "positions": positions, "normals": normals,
+        "colours": colours, "uvs": uvs, "triangles": triangles,
+        "vertex_count": vertex_count, "face_count": face_count,
+        "triangle_count": triangle_count, "numpy": None,
+    }
 
 
-def _compute_vertex_normals(positions, triangles):
-    """Area-weighted per-vertex normals from the triangles themselves."""
-    normals = [[0.0, 0.0, 0.0] for _ in positions]
-    for a, b, c in triangles:
-        ax, ay, az = positions[a]
-        bx, by, bz = positions[b]
-        cx, cy, cz = positions[c]
+def _compute_vertex_normals(mesh):
+    """Area-weighted per-vertex normals, in the mesh's array type.
+
+    With numpy, accumulation runs in 1M-triangle chunks so no
+    intermediate exceeds a bounded size on a 40M-triangle mesh.
+    Without numpy, accumulation uses array('d') storage, never
+    per-vertex Python lists.
+    """
+    from array import array
+    np = mesh["numpy"]
+    positions = mesh["positions"]
+    triangles = mesh["triangles"]
+    vertex_count = mesh["vertex_count"]
+    if np is not None:
+        pos = positions.reshape(-1, 3)
+        tris = triangles.reshape(-1, 3)
+        acc = np.zeros((vertex_count, 3), dtype=np.float64)
+        for start in range(0, len(tris), 1_000_000):
+            chunk = tris[start:start + 1_000_000].astype(np.int64)
+            a = pos[chunk[:, 0]].astype(np.float64)
+            b = pos[chunk[:, 1]].astype(np.float64)
+            c = pos[chunk[:, 2]].astype(np.float64)
+            cross = np.cross(b - a, c - a)
+            for corner in range(3):
+                np.add.at(acc, chunk[:, corner], cross)
+        lengths = np.sqrt((acc * acc).sum(axis=1))
+        normals = np.zeros((vertex_count, 3), dtype=np.float32)
+        nonzero = lengths > 0.0
+        normals[nonzero] = (acc[nonzero] / lengths[nonzero, None]).astype(np.float32)
+        normals[~nonzero] = (0.0, 1.0, 0.0)
+        return normals.reshape(-1)
+    acc = array("d", bytes(8 * 3 * vertex_count))
+    for t in range(0, len(triangles), 3):
+        a, b, c = triangles[t], triangles[t + 1], triangles[t + 2]
+        ax, ay, az = positions[3 * a], positions[3 * a + 1], positions[3 * a + 2]
+        bx, by, bz = positions[3 * b], positions[3 * b + 1], positions[3 * b + 2]
+        cx, cy, cz = positions[3 * c], positions[3 * c + 1], positions[3 * c + 2]
         ux, uy, uz = bx - ax, by - ay, bz - az
         vx, vy, vz = cx - ax, cy - ay, cz - az
         nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
         for index in (a, b, c):
-            normals[index][0] += nx
-            normals[index][1] += ny
-            normals[index][2] += nz
-    result = []
-    for nx, ny, nz in normals:
+            acc[3 * index] += nx
+            acc[3 * index + 1] += ny
+            acc[3 * index + 2] += nz
+    normals = array("f", bytes(4 * 3 * vertex_count))
+    for i in range(vertex_count):
+        nx, ny, nz = acc[3 * i], acc[3 * i + 1], acc[3 * i + 2]
         length = math.sqrt(nx * nx + ny * ny + nz * nz)
         if length == 0.0:
-            result.append((0.0, 1.0, 0.0))
+            normals[3 * i + 1] = 1.0
         else:
-            result.append((nx / length, ny / length, nz / length))
-    return result
+            normals[3 * i] = nx / length
+            normals[3 * i + 1] = ny / length
+            normals[3 * i + 2] = nz / length
+    return normals
 
 
 def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
-    """Convert one PLY mesh file to a GLB file. Standard library only.
+    """Convert one PLY mesh file to a GLB file. Standard library only,
+    plus numpy when it is installed (the binary fast path).
 
-    Returns (vertex_count, face_count, triangle_count). face_count is the
-    number of faces in the PLY; triangle_count is the number of triangles
-    in the GLB. The two are equal for a triangle mesh, which is what
-    TSDF fusion produces; a polygon face is fan-triangulated in place,
-    so vertices
-    are never added, removed, or reordered either way.
-    Raises FileNotFoundError naming the source when it does not exist,
-    and ValueError naming the defect when the PLY cannot be converted.
+    Returns (vertex_count, face_count, triangle_count). face_count is
+    the number of faces in the PLY; triangle_count is the number of
+    triangles in the GLB. The two are equal for a triangle mesh, which
+    is what TSDF fusion produces; a polygon face is fan-triangulated
+    in place, so vertices are never added, removed, or reordered.
+
+    The conversion streams: accessor payloads are held as compact
+    arrays (never nested Python lists, never a struct.pack call with
+    one argument per value) and written to the GLB one accessor at a
+    time, so memory stays near the binary size of the mesh instead of
+    a multiple of it. A mesh whose GLB would reach the glTF 4 GiB
+    total-length limit raises ValueError before anything is written.
+    Raises FileNotFoundError naming the source when it does not
+    exist, and ValueError naming the defect when the PLY cannot be
+    converted.
     """
     source = Path(source)
     target = Path(target)
@@ -558,67 +783,67 @@ def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
         raise FileNotFoundError(
             f"required input not found: mesh PLY for GLB conversion ({source})"
         )
-    positions, normals, colours, uvs, faces = _read_ply(source)
-    if not positions:
+    mesh = _read_ply(source)
+    if mesh["vertex_count"] == 0:
         raise ValueError(f"PLY file contains no vertices: {source}")
-    if not faces:
+    if mesh["face_count"] == 0:
         raise ValueError(f"PLY file contains no faces: {source}")
-
-    triangles = []
-    for face in faces:
-        for i in range(1, len(face) - 1):
-            triangles.append((face[0], face[i], face[i + 1]))
+    normals = mesh["normals"]
     if normals is None:
-        normals = _compute_vertex_normals(positions, triangles)
+        normals = _compute_vertex_normals(mesh)
 
-    # Binary buffer, in accessor order: positions, normals, then the
-    # optional colour and texture-coordinate attributes, then indices.
-    buffer = bytearray()
+    # Accessor payloads in GLB order. Every payload is a multiple of
+    # 4 bytes (float32 / uint32 data), so views stay 4-aligned with
+    # no padding between them.
+    payloads = []  # (data, component_type, accessor_type, count, minmax)
+    np = mesh["numpy"]
+    positions = mesh["positions"]
+    if np is not None:
+        pos3 = positions.reshape(-1, 3)
+        pos_min = pos3.min(axis=0).astype(float).tolist()
+        pos_max = pos3.max(axis=0).astype(float).tolist()
+    else:
+        pos_min = [min(positions[i::3]) for i in range(3)]
+        pos_max = [max(positions[i::3]) for i in range(3)]
+    payloads.append((positions, 5126, "VEC3", mesh["vertex_count"],
+                     (pos_min, pos_max)))
+    payloads.append((normals, 5126, "VEC3", mesh["vertex_count"], None))
+    if mesh["colours"] is not None:
+        payloads.append((mesh["colours"], 5126, "VEC3",
+                         mesh["vertex_count"], None))
+    if mesh["uvs"] is not None:
+        payloads.append((mesh["uvs"], 5126, "VEC2",
+                         mesh["vertex_count"], None))
+    payloads.append((mesh["triangles"], 5125, "SCALAR",
+                     int(len(mesh["triangles"])), None))
+
     views = []
     accessors = []
-
-    def add_accessor(flat_values, fmt_code, component_type, acc_type, with_min_max=False):
-        data = struct.pack("<" + fmt_code * len(flat_values), *flat_values)
-        while len(buffer) % 4:
-            buffer.append(0)
-        offset = len(buffer)
-        buffer.extend(data)
-        views.append({
-            "buffer": 0,
-            "byteOffset": offset,
-            "byteLength": len(data),
-        })
-        accessor = {
-            "bufferView": len(views) - 1,
-            "componentType": component_type,
-            "count": len(flat_values) // (3 if acc_type == "VEC3" else 2 if acc_type == "VEC2" else 1),
-            "type": acc_type,
-        }
-        if with_min_max:
-            triples = list(zip(*[iter(flat_values)] * 3))
-            accessor["min"] = [min(t[i] for t in triples) for i in range(3)]
-            accessor["max"] = [max(t[i] for t in triples) for i in range(3)]
+    offset = 0
+    for data, component_type, acc_type, count, minmax in payloads:
+        byte_length = len(data) * (4 if component_type in (5126, 5125) else 1)
+        if hasattr(data, "nbytes"):
+            byte_length = int(data.nbytes)
+        views.append({"buffer": 0, "byteOffset": offset,
+                      "byteLength": byte_length})
+        accessor = {"bufferView": len(views) - 1,
+                    "componentType": component_type,
+                    "count": count, "type": acc_type}
+        if minmax is not None:
+            accessor["min"] = minmax[0]
+            accessor["max"] = minmax[1]
         accessors.append(accessor)
-        return len(accessors) - 1
-
-    attributes = {}
-    attributes["POSITION"] = add_accessor(
-        [v for p in positions for v in p], "f", 5126, "VEC3", with_min_max=True
-    )
-    attributes["NORMAL"] = add_accessor(
-        [v for n in normals for v in n], "f", 5126, "VEC3"
-    )
-    if colours is not None:
-        attributes["COLOR_0"] = add_accessor(
-            [v for c in colours for v in c], "f", 5126, "VEC3"
-        )
-    if uvs is not None:
-        attributes["TEXCOORD_0"] = add_accessor(
-            [v for t in uvs for v in t], "f", 5126, "VEC2"
-        )
-    indices_accessor = add_accessor(
-        [i for t in triangles for i in t], "I", 5125, "SCALAR"
-    )
+        offset += byte_length
+    bin_length = offset
+    attributes = {"POSITION": 0, "NORMAL": 1}
+    next_accessor = 2
+    if mesh["colours"] is not None:
+        attributes["COLOR_0"] = next_accessor
+        next_accessor += 1
+    if mesh["uvs"] is not None:
+        attributes["TEXCOORD_0"] = next_accessor
+        next_accessor += 1
+    indices_accessor = next_accessor
 
     gltf = {
         "asset": {
@@ -642,23 +867,38 @@ def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
             "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 1.0},
             "doubleSided": True,
         }],
-        "buffers": [{"byteLength": len(buffer)}],
+        "buffers": [{"byteLength": bin_length}],
         "bufferViews": views,
         "accessors": accessors,
     }
     json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     json_bytes += b" " * (-len(json_bytes) % 4)
-    bin_bytes = bytes(buffer)
-    bin_bytes += b"\x00" * (-len(bin_bytes) % 4)
-    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_bytes)
+    bin_padded = bin_length + (-bin_length % 4)
+    total_length = 12 + 8 + len(json_bytes) + 8 + bin_padded
+    if total_length >= 2 ** 32:
+        raise ValueError(
+            f"GLB for {source} would be {total_length} bytes, at or over "
+            "the glTF 4 GiB total-length limit; split the mesh first"
+        )
     target.parent.mkdir(parents=True, exist_ok=True)
-    with open(target, "wb") as handle:
-        handle.write(struct.pack("<4sII", b"glTF", 2, total_length))
-        handle.write(struct.pack("<I4s", len(json_bytes), b"JSON"))
-        handle.write(json_bytes)
-        handle.write(struct.pack("<I4s", len(bin_bytes), b"BIN\x00"))
-        handle.write(bin_bytes)
-    return len(positions), len(faces), len(triangles)
+    tmp_target = target.parent / (target.name + ".tmp")
+    try:
+        with open(tmp_target, "wb") as handle:
+            handle.write(struct.pack("<4sII", b"glTF", 2, total_length))
+            handle.write(struct.pack("<I4s", len(json_bytes), b"JSON"))
+            handle.write(json_bytes)
+            handle.write(struct.pack("<I4s", bin_padded, b"BIN\x00"))
+            for data, _ct, _at, _count, _mm in payloads:
+                handle.write(data.tobytes())
+            if bin_padded > bin_length:
+                handle.write(b"\x00" * (bin_padded - bin_length))
+        os.replace(tmp_target, target)
+    except BaseException:
+        tmp_target.unlink(missing_ok=True)
+        raise
+    return mesh["vertex_count"], mesh["face_count"], mesh["triangle_count"]
+
+
 
 
 def check_mesh_to_glb() -> None:
@@ -948,6 +1188,50 @@ def build_vcar_command(cfg: Config) -> list[str]:
     ]
 
 
+_VCAR_NAME_FORBIDDEN = ("/", "\\", "\x00")
+
+
+def _validate_vcar_name(name: str, kind: str, cfg: Config) -> str:
+    """Reject a VCAR scene/object name that could escape its folder.
+
+    Both names are interpolated into filesystem paths (the runner's
+    staging folder, and output/segmentation/object_<name>.ply), so a
+    name carrying a path separator, a parent reference, a null byte,
+    or a Windows drive prefix is a path traversal, not a name. The
+    CSV is an operator-supplied file, but its rows are data, and data
+    does not get to choose paths outside the run's own folders.
+    """
+    if (
+        not name
+        or name in (".", "..")
+        or any(bad in name for bad in _VCAR_NAME_FORBIDDEN)
+        or "\x00" in name
+        or (len(name) >= 2 and name[1] == ":")
+    ):
+        raise ValueError(
+            f"VCAR configuration has an unsafe {kind} {name!r}: names "
+            f"must be plain file-name components (no path separators, "
+            f"no '..', no drive prefix): {cfg.vcar_config}"
+        )
+    return name
+
+
+def _atomic_write_bytes(path, data: bytes) -> None:
+    """Write data to path via a sibling temp file and os.replace.
+
+    A crash mid-write on a multi-gigabyte output then leaves the old
+    file (or no file), never a truncated file that looks finished.
+    """
+    path = Path(path)
+    tmp = path.parent / (path.name + ".tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
     """(scene_name, object_name) for every row of the VCAR configuration.
 
@@ -967,7 +1251,10 @@ def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
                     f"VCAR configuration row {row_index + 2} is missing "
                     f"scene_name or object_name: {cfg.vcar_config}"
                 )
-            targets.append((scene, obj))
+            targets.append((
+                _validate_vcar_name(scene, "scene_name", cfg),
+                _validate_vcar_name(obj, "object_name", cfg),
+            ))
     if not targets:
         raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
     return targets
@@ -1113,6 +1400,39 @@ def check_tools(cfg: Config, input_kind: str) -> None:
     # The mesh_to_glb stage has no external tool; its up-front check
     # verifies the standard library pieces it is built from.
     check_mesh_to_glb()
+    check_tsdf_python_imports(cfg)
+
+
+TSDF_PYTHON_MODULES = ("gsplat", "open3d", "pycolmap", "torch", "plyfile")
+
+
+def check_tsdf_python_imports(cfg: Config) -> None:
+    """Verify cfg.python_bin can import every module tsdf_mesh.py needs.
+
+    Runs one short import in the configured Python, before any stage
+    starts, so a missing library fails in seconds instead of after
+    COLMAP and a full training run. The module list matches
+    tsdf_mesh.py's imports, plyfile included.
+    """
+    code = "import " + ", ".join(TSDF_PYTHON_MODULES)
+    try:
+        result = subprocess.run(
+            [cfg.python_bin, "-c", code],
+            capture_output=True, text=True, timeout=120,
+        )
+    except OSError as error:
+        raise FileNotFoundError(
+            f"required tool not found: Python for the TSDF stage "
+            f"({cfg.python_bin!r}: {error})"
+        ) from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        tail = detail[-1] if detail else "import failed"
+        raise FileNotFoundError(
+            f"required Python modules not importable by {cfg.python_bin!r} "
+            f"for the TSDF stage (needs {', '.join(TSDF_PYTHON_MODULES)}): "
+            f"{tail}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1355,50 +1675,14 @@ def parse_glb_mesh_counts(path: Path) -> dict:
     Phase 6 converter writes). Raises ValueError naming the defect when
     the container, the JSON chunk, or the mesh structure is not what a
     converted mesh must be. Only the header and JSON chunk are read;
-    the binary chunk is never decoded.
+    the binary chunk is never decoded. The container parsing itself
+    lives in shared_parsers.py, shared with validate.py.
     """
-    data = path.read_bytes()
-    if len(data) < 20:
-        raise ValueError(f"GLB file is truncated (under 20 bytes): {path}")
-    magic, version, declared = struct.unpack_from("<4sII", data, 0)
-    if magic != b"glTF":
-        raise ValueError(f"GLB file has bad magic bytes (not glTF): {path}")
-    if version != 2:
-        raise ValueError(f"GLB file is not version 2 (found {version}): {path}")
-    if declared != len(data):
-        raise ValueError(
-            f"GLB declared length {declared} does not match file size "
-            f"{len(data)}: {path}"
-        )
-    chunk_length, chunk_type = struct.unpack_from("<I4s", data, 12)
-    if chunk_type != b"JSON":
-        raise ValueError(f"GLB first chunk is not JSON: {path}")
-    if 20 + chunk_length > len(data):
-        raise ValueError(f"GLB JSON chunk overruns the file: {path}")
-    try:
-        gltf = json.loads(data[20:20 + chunk_length])
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError(f"GLB JSON chunk does not parse: {path}: {error}") from None
-    try:
-        primitive = gltf["meshes"][0]["primitives"][0]
-        accessors = gltf["accessors"]
-        vertex_count = accessors[primitive["attributes"]["POSITION"]]["count"]
-        index_count = accessors[primitive["indices"]]["count"]
-    except (KeyError, IndexError, TypeError) as error:
-        raise ValueError(
-            f"GLB has no readable first mesh primitive with POSITION and "
-            f"index accessors: {path}: {error}"
-        ) from None
-    if primitive.get("mode", 4) != 4:
-        raise ValueError(
-            f"GLB first primitive is not triangles (mode "
-            f"{primitive.get('mode')}): {path}"
-        )
-    if index_count % 3 != 0:
-        raise ValueError(
-            f"GLB index count {index_count} is not divisible by 3: {path}"
-        )
-    return {"vertex_count": vertex_count, "triangle_count": index_count // 3}
+    _file_size, _declared, document, _bin_header = \
+        shared_parsers.glb_header_json(path)
+    vertex_count, triangle_count = \
+        shared_parsers.glb_first_primitive_counts(document, path)
+    return {"vertex_count": vertex_count, "triangle_count": triangle_count}
 
 
 def count_colmap_registered_images(model_dir_path: Path) -> int:
@@ -1415,21 +1699,10 @@ def count_colmap_registered_images(model_dir_path: Path) -> int:
     """
     binary = model_dir_path / "images.bin"
     if binary.is_file():
-        with open(binary, "rb") as handle:
-            head = handle.read(8)
-        if len(head) != 8:
-            raise ValueError(f"COLMAP images.bin is truncated (under 8 bytes): {binary}")
-        return struct.unpack("<Q", head)[0]
+        return shared_parsers.images_bin_count(binary)
     text = model_dir_path / "images.txt"
     if text.is_file():
-        for line in text.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("# Number of images:"):
-                rest = stripped[len("# Number of images:"):].strip()
-                return int(rest.split(",", 1)[0].strip().split()[0])
-        raise ValueError(
-            f"COLMAP images.txt has no '# Number of images:' header line: {text}"
-        )
+        return shared_parsers.images_txt_header_count(text)
     raise FileNotFoundError(
         f"COLMAP sparse model has neither images.bin nor images.txt: {model_dir_path}"
     )
@@ -1473,7 +1746,8 @@ def configured_segmentation_objects(cfg: Config) -> list[str]:
                     f"VCAR configuration row {row_index + 2} is missing "
                     f"scene_name or object_name: {cfg.vcar_config}"
                 )
-            objects.append(obj)
+            _validate_vcar_name(scene, "scene_name", cfg)
+            objects.append(_validate_vcar_name(obj, "object_name", cfg))
     if not objects:
         raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
     return objects
@@ -2036,9 +2310,10 @@ def _make_output_layout(cfg: Config) -> None:
 
 def _write_metadata(cfg: Config, metadata: dict) -> dict:
     _make_output_layout(cfg)
-    with open(metadata_path(cfg), "w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2)
-        handle.write("\n")
+    _atomic_write_bytes(
+        metadata_path(cfg),
+        (json.dumps(metadata, indent=2) + "\n").encode("utf-8"),
+    )
     return metadata
 
 
@@ -2096,9 +2371,22 @@ def _output_counts(cfg: Config) -> dict:
     Called once, after the export copies exist, so the numbers describe
     exactly the files in the output layout (visuals/scene.ply and
     geometry/high_quality_mesh.ply), not the work folder originals.
+
+    This must never raise: run_pipeline calls it after
+    run_quality_checks and before _write_metadata, and Phase 4's whole
+    point is that a malformed, empty, or missing PLY still gets a
+    metadata.json recording the failure before ensure_quality_passed
+    raises. An unreadable file therefore records None counts (the
+    shape _base_metadata already uses for a dry run), and the quality
+    checks carry the actual diagnosis.
     """
-    gaussian_count, _splat_faces = read_ply_counts(splat_out_path(cfg))
-    mesh_vertex_count, mesh_face_count = read_ply_counts(mesh_out_path(cfg))
+    def safe_counts(path):
+        try:
+            return read_ply_counts(path)
+        except (OSError, ValueError):
+            return None, None
+    gaussian_count, _splat_faces = safe_counts(splat_out_path(cfg))
+    mesh_vertex_count, mesh_face_count = safe_counts(mesh_out_path(cfg))
     return {
         "gaussian_count": gaussian_count,
         "mesh_vertex_count": mesh_vertex_count,
@@ -2389,7 +2677,7 @@ def write_ply_mesh(path, mesh):
                     else:
                         body += _ply_struct(mesh.format, kind[1]).pack(value)
         chunks.append(bytes(body))
-    Path(path).write_bytes(b"".join(chunks))
+    _atomic_write_bytes(path, b"".join(chunks))
 
 
 def _connected_components(vertex_count, faces):
@@ -2492,6 +2780,17 @@ def _fast_libs():
     return np, coo_matrix, sp_cc
 
 
+def _cc_init(edges):
+    """Pool initializer: give every worker the edge array explicitly.
+
+    Under the fork start method children inherit _CC_CHUNK_EDGES, but
+    under spawn (Windows, and the default on macOS) they start with an
+    empty module global, so the edges must travel with the pool
+    itself, not with the parent's memory.
+    """
+    _CC_CHUNK_EDGES["edges"] = edges
+
+
 def _cc_chunk_pairs(chunk_range):
     """Pool worker: representative pair edges for one edge chunk."""
     np, coo_matrix, sp_cc = _fast_libs()
@@ -2539,14 +2838,14 @@ def _cc_labels_fast(libs, vertex_count, faces_arr, workers):
         step = (len(edges) + workers - 1) // workers
         chunks = [(s, min(len(edges), s + step))
                   for s in range(0, len(edges), step)]
-        _CC_CHUNK_EDGES["edges"] = edges
         try:
             try:
                 ctx = mp.get_context("fork")
             except ValueError:
                 ctx = mp.get_context()
             pair_blocks = []
-            with ctx.Pool(processes=min(workers, len(chunks))) as pool:
+            with ctx.Pool(processes=min(workers, len(chunks)),
+                          initializer=_cc_init, initargs=(edges,)) as pool:
                 for block in pool.map(_cc_chunk_pairs, chunks):
                     if block is not None:
                         pair_blocks.append(block)
@@ -2672,17 +2971,50 @@ def _clean_mesh_fast_arrays(libs, positions, faces_arr, outlier_sigma,
     mean = float(distances.mean())
     variance = float(((distances - mean) ** 2).mean())
     limit = mean + outlier_sigma * math.sqrt(variance)
-    radius = float(distances.max())
+    # The component threshold must not be inflated by spike vertices
+    # on the largest component itself: its own radius is computed
+    # over non-spike vertices only (distances at or under limit), so
+    # one vertex at distance 1000 cannot shield every separate
+    # outlier component. With that definition threshold == limit
+    # whenever any non-spike vertex exists, which is the point.
+    non_spike = distances[distances <= limit]
+    radius = float(non_spike.max()) if len(non_spike) else 0.0
     threshold = max(radius, limit)
     comp_dists = np.sqrt(((centroids - center) ** 2).sum(axis=1))
     eps = 1e-6 * max(1.0, abs(threshold), abs(limit))
-    if (np.any(np.abs(comp_dists - threshold) <= eps)
-            or np.any(np.abs(distances - limit) <= eps)):
-        print("[mesh_cleanup] fast path: a removal decision is within "
-              "1e-6 of its threshold; deferring to the pure-Python "
-              "implementation for exact floating-point behaviour",
-              flush=True)
-        return None
+    borderline_comps = np.flatnonzero(np.abs(comp_dists - threshold) <= eps)
+    borderline_verts = np.flatnonzero(np.abs(distances - limit) <= eps)
+    if len(borderline_comps) or len(borderline_verts):
+        # Recompute only the borderline decisions with exact
+        # math.fsum arithmetic, instead of bailing the whole mesh to
+        # the pure-Python implementation for one borderline value.
+        # The scalars are recomputed exactly from the largest
+        # component's distances; each borderline component centroid
+        # is recomputed exactly from its member positions.
+        exact_mean = math.fsum(float(d) for d in distances) / len(distances)
+        exact_var = math.fsum(
+            (float(d) - exact_mean) ** 2 for d in distances) / len(distances)
+        exact_limit = exact_mean + outlier_sigma * math.sqrt(exact_var)
+        exact_non_spike = [float(d) for d in distances if d <= exact_limit]
+        exact_radius = max(exact_non_spike) if exact_non_spike else 0.0
+        exact_threshold = max(exact_radius, exact_limit)
+        limit = exact_limit
+        threshold = exact_threshold
+        radius = exact_radius
+        for comp_pos in borderline_comps:
+            members = np.flatnonzero(labels == comp_ids[comp_pos])
+            exact_centroid = [
+                math.fsum(float(positions[m, axis]) for m in members)
+                / len(members)
+                for axis in range(3)
+            ]
+            comp_dists[comp_pos] = math.sqrt(math.fsum(
+                (exact_centroid[axis] - float(center[axis])) ** 2
+                for axis in range(3)))
+        print(f"[mesh_cleanup] fast path: {len(borderline_comps)} "
+              f"component and {len(borderline_verts)} vertex removal "
+              "decisions were within 1e-6 of their threshold and were "
+              "recomputed with exact math.fsum arithmetic", flush=True)
     outlier_group = comp_dists > threshold
     outlier_group[int(np.searchsorted(comp_ids, largest_label))] = False
     removed = outlier_group[comp_index]
@@ -2850,7 +3182,12 @@ def _clean_mesh_pure(positions, faces, outlier_sigma=5.0,
     mean = sum(distances) / len(distances)
     variance = sum((d - mean) ** 2 for d in distances) / len(distances)
     limit = mean + outlier_sigma * math.sqrt(variance)
-    radius = max(distances)
+    # Same non-spike radius rule as the fast path: spike vertices on
+    # the largest component (distance over limit, removed individually
+    # below) must not inflate the threshold other components are
+    # judged against.
+    non_spike_distances = [d for d in distances if d <= limit]
+    radius = max(non_spike_distances) if non_spike_distances else 0.0
 
     removed_vertices = set()
     dropped_outlier_components = 0
@@ -3098,7 +3435,8 @@ def _clean_mesh_file_binary_fast(path, cfg):
         new_faces["count"] = kept_face_rows["count"]
         new_faces["idx"] = remap[kept_face_rows["idx"]].astype(
             face_rows["idx"].dtype)
-        Path(path).write_bytes(
+        _atomic_write_bytes(
+            path,
             header
             + vertex_rows[np.asarray(keep_vertices, dtype=np.int64)].tobytes()
             + new_faces.tobytes())

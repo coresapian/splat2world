@@ -44,11 +44,11 @@ Scene folders also accept a compressed version with no code change: if visuals/s
 
 Measured basis, on the 1,755,181-Gaussian smoke scene in this same renderer (PSNR against the PLY render): SPZ 32.2 MB and 45.31 dB; RAD 72.8 MB, first frame in 0.137 s after about 2.0 MB transferred with paged streaming, 36.88 dB non-paged; SOG 21.0 MB but only 27.58 dB, rejected on quality despite being smallest.
 
-Our code is glue only: `index.html` (HUD), `src/main.ts` (scene loading, toggles, HUD, spawn), `src/movement.js` (fallback movement). Everything that renders is library code.
+Our code is glue only: `index.html` (HUD), `src/main.ts` (scene loading, toggles, HUD, spawn), `src/movement.js` (the movement and collision module, fly + walk). Everything that renders is library code.
 
 ## Movement interface (agreed with movement chat c1198054)
 
-App exposes `window.__worldExplorer = { THREE, scene, camera, renderer, splatViewer, highQualityMesh, collisionMesh }`.
+App exposes `window.__worldExplorer = { THREE, scene, camera, renderer, sparkRenderer, splatMesh, highQualityMesh, collisionMesh }` (the last three via getters / assignment as the assets load; there is no `splatViewer` key).
 
 Movement is imported from `src/movement.js`:
 
@@ -63,7 +63,7 @@ Movement limits, stated plainly: walk/collision code is written and builds, but 
 
 ## Sample used for testing
 
-Bonsai, from the Hugging Face dataset `dylanebert/3dgs`, file `bonsai/bonsai-7k-mini.splat` (8,734,592 bytes, about 273k splats). This is the real Mip-NeRF 360 bonsai capture trained by the INRIA Gaussian Splatting project — a real published sample, not generated test data. The full .ply of the same scene is 287 MB, so the mini .splat conversion is bundled for fast local testing; the app's scene-folder path loads .ply directly, which is the splat2world output format.
+Bonsai, from the Hugging Face dataset `dylanebert/3dgs`, file `bonsai/bonsai-7k-mini.splat` (8,734,592 bytes, about 273k splats). This is the real Mip-NeRF 360 bonsai capture trained by the INRIA Gaussian Splatting project — a real published sample, not generated test data. The full .ply of the same scene is 287 MB, so the mini .splat conversion is bundled for fast local testing; the app's scene-folder path loads the splat2world output folder directly (scene.spz first, scene.ply as fallback).
 
 Note: the library author's demo-data zip at projects.markkellogg.org was downloaded first (510 MB) but was not used — the download did not verify as a readable zip on this machine, so the Hugging Face single file above was used instead and verified byte-for-byte against the dataset listing.
 
@@ -72,3 +72,14 @@ Note: the library author's demo-data zip at projects.markkellogg.org was downloa
 - A real splat2world run output (none existed on ai-gpu at build time: no output-smoke/ or output-full/ yet). The folder layout above follows the task spec.
 - Pointer-lock movement feel and walk-mode ground following on a real collision mesh (no GLB in the sample; mesh toggles disable themselves when no mesh loads).
 - Performance on the large outdoor village scene.
+
+## Dependency note
+
+`package.json` pins `rollup` to 4.52.5 through npm `overrides`.
+The override predates this note and its original reason was not
+recorded in the repository; its effect is to force rollup 4.52.5
+for every transitive consumer instead of whatever Vite 6.4.1's
+ranges would resolve. The production build is verified with the
+override in place (`npm install` plus `npm run build`, 2026-11-30).
+Remove it only with a fresh install and build to prove the resolved
+rollup still works.

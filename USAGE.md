@@ -5,11 +5,11 @@ Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training), Phase 3 
 The orchestrator takes an iPhone video, or a folder of images, and runs
 the whole pipeline in order: frame extraction (video only), COLMAP
 (including image undistortion), FasterGS training in the NeRFICG
-framework, TSDF depth fusion for the mesh, mesh cleanup of the
+framework, TSDF depth fusion for the mesh, export of the splat and
+mesh into the output layout, VCAR segmentation
+(only when `--segment` is passed), mesh cleanup of the
 exported mesh, PLY to GLB conversion
-of that mesh, VCAR segmentation
-(only when `--segment` is passed),
-splat-transform collision generation, and a final set of quality checks
+of that mesh, splat-transform collision generation, and a final set of quality checks
 on everything the run produced. One command, no manual steps between
 stages, except starting VCAR's SAM3 service before a segmentation run
 (see SETUP.md section 7). If any stage fails, or any required tool is
@@ -108,30 +108,27 @@ Every option, with its default and what it means in plain English:
 | `--iterations` | `30000` | How many training steps FasterGS runs. More steps generally mean a cleaner splat and mesh, and a longer run. |
 | `--image-scale-factor` | `0.5` | Training image scale for the framework's Colmap dataset: `0.5` trains on images at half size in each dimension. A smaller number means smaller images, less video memory, faster training, and less fine detail. Lower this if the 16 GB card runs out of memory. The TSDF stage renders depths at the same scale. |
 | `--depth-opacity-threshold` | `0.5` | TSDF stage: rendered pixels whose accumulated opacity is below this are masked out of the fusion as unreliable. |
-| `--tsdf-voxel-length` | `0.0` | TSDF stage voxel length in scene units. `0.0` derives it from the measured scene extent (extent / 512, truncation 4x) and records the values used; a positive value pins it. |
+| `--tsdf-voxel-length` | `0.0` | TSDF stage voxel length in scene units. `0.0` derives it from the robust scene extent (camera centres plus the 1st-99th percentile range of opacity-filtered splat means, so one floater Gaussian cannot coarsen the grid; robust extent / 512, truncation 4x) and records the values used, raw extent included; a positive value pins it. |
 | `--fps` | `2.0` | Frames per second pulled from a video input. More frames give COLMAP more overlap to work with and make training slower. Ignored when the input is an image folder. |
 | `--seed-pos` | `0,1.6,0` | A point inside the walkable space, as `x,y,z`, used twice: to keep the part of the scene connected to that point, and as the starting point for carving out walkable space for the collision mesh. `1.6` is eye height, in metres, at the origin. Move it if your scene's walkable area is not near the origin. |
 | `--voxel-size` | `0.05` | Edge length of the collision voxels, in world units (metres at normal scene scale). Smaller voxels follow the geometry more closely and produce larger files and slower collision generation. |
 | `--collision-mesh` | `smooth` | The style of collision mesh. `smooth` builds a smoothed marching-cubes mesh. `faces` builds a watertight mesh whose faces match the voxel grid exactly. |
 | `--matcher` | `sequential` | How COLMAP pairs images. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. |
 | `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model), the undistorted scene, and the trained model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
-| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. A dry run does not monitor VRAM; its metadata records VRAM monitoring as unavailable because it was a dry run. |
+| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. A dry run does not monitor VRAM (its metadata records VRAM monitoring as unavailable because it was a dry run), records the quality checks as skipped because no outputs were produced, and, with `--segment` and a readable configuration file, lists in its metadata the per-object files a real run would produce. |
 | `--nvidia-smi-bin` | `nvidia-smi` | The `nvidia-smi` program to poll for video memory during FasterGS training. Only used for monitoring. If it is not found, training still runs and the metadata records monitoring as unavailable. |
 | `--vram-poll-interval` | `1.0` | Seconds between video memory polls during training. Must be greater than zero. Smaller values sample more often and add a little more overhead; larger values can miss a short peak. |
 | `--segment` | off | Turn on the VCAR segmentation stage, which runs after mesh extraction and before collision generation. Off by default: without it, no VCAR tool is checked or run and `segmentation/` is created empty. |
 | `--vcar-dir` | (required with `--segment`) | The path to your clone of the VCAR repository. The orchestrator runs its `eval_utils/run_lerf_ovs.py` from there and checks its SAM3 service program exists there. |
 | `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 7. |
 | `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 7. |
-| `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 6); the orchestrator does not start it. |
-| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. With `--segment` and a readable configuration file, the dry-run metadata lists the per-object files a real run would produce. |
+| `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 7); the orchestrator does not start it. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |
 | `--quality-min-mesh-faces` | `1000` | Phase 4: the smallest face count the high-quality mesh may have, for the same reason as the vertex floor. |
 | `--quality-min-gaussians` | `10000` | Phase 4: the smallest Gaussian count the trained splat may have. A full training run produces hundreds of thousands; under 10000 means training was truncated or the scene collapsed. |
 | `--quality-min-collision-mesh-bytes` | `1024` | Phase 4: the smallest size, in bytes, the collision mesh GLB may have. A GLB holding real geometry is at least several kilobytes; under 1024 bytes it holds no real geometry. |
 | `--quality-min-segment-gaussians` | `1` | Phase 4: the smallest Gaussian count a per-object segmentation PLY may have. A segment can legitimately be far smaller than the whole scene, so the whole-scene floor does not apply; the only floor is at least one Gaussian, because a segment with zero is an empty shell. Only used when segmentation was enabled for the run. |
-| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. Quality checks are recorded as skipped in a dry run, because no outputs were produced. |
-| `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. |
 | `--cleanup-outlier-sigma` | `5.0` | How far, in standard deviations, a vertex or a separate component must sit from the main body of the mesh before the cleanup stage removes it as an outlier. See the mesh cleanup section below for the exact rule. Higher is more conservative and removes less. |
 | `--cleanup-min-component-vertices` | `10` | The absolute floor for the small component filter: a component (a piece of mesh joined by shared vertices) with fewer vertices than this is dropped, unless it is the largest component. See below. |
 | `--cleanup-min-component-fraction` | `0.01` | The size of the largest component, as a fraction, that also sets the small component floor: a component below one percent of the largest component's vertex count is dropped. The floor used is the larger of this fraction and `--cleanup-min-component-vertices`. |
@@ -290,11 +287,8 @@ The five always-on checks are:
 The GLB cross-check is exact because the Phase 6 converter never adds,
 removes, or reorders vertices, and the fused mesh is a triangle mesh:
 a GLB whose counts differ from the retained PLY was not converted from
-this run's PLY. The conversion stage itself is Phase 6, on its own branch;
-this branch carries only the check, reading the GLB layout the converter
-writes (first mesh primitive, POSITION and index accessors). On a Phase 4
-only run there is no conversion stage, so this check fails there by
-design; it is written for the merged pipeline, where the stage always runs.
+this run's PLY. The check reads the GLB layout the converter
+writes (first mesh primitive, POSITION and index accessors).
 
 The cleanup cross-check inside `high_quality_mesh_ply` works the same
 way: the Phase 7 cleanup stage rewrites the exported PLY in place and
@@ -302,8 +296,8 @@ records the exact counts it left behind. When the merged pipeline hands
 that record to the quality checks, a mesh file whose counts disagree
 with the record fails the check, because either the cleaned file is not
 the file that was exported or something rewrote it after cleanup. When
-cleanup was disabled or skipped, or no record is handed over (as on this
-branch alone), the cross-check records itself as skipped or not run and
+cleanup was disabled or skipped, or no record is handed over, the
+cross-check records itself as skipped or not run and
 has no effect on the result. The measured data shows the outcome as
 `cleanup_cross_check` (`match`, `mismatch`, `skipped`, or `not_run`),
 and the summary carries `mesh_cleanup_counts_match` (true, false, or
@@ -319,10 +313,8 @@ When segmentation was not enabled, `segmentation_outputs` records itself
 with `passed: null` and `skipped: true`. An empty `segmentation/` folder
 on a run without segmentation is not a failure, and a skipped check counts
 toward neither the passes nor the failures in the overall result. The
-segmentation stage itself is Phase 3, on its own branch; this branch
-carries only the check, reading the same configuration rows and the same
-output names the stage uses, so in a Phase 4 only run the check is always
-skipped.
+check reads the same configuration rows and the same
+output names the segmentation stage uses.
 
 Every threshold is a named setting (see the options table above), with its
 reasoning written in `orchestrator.py` next to the setting. No threshold is
@@ -350,37 +342,12 @@ no outputs to check.
 
 ## What is NOT in this build
 
-- **No VCAR segmentation stage in this branch.**
-  Nothing is split into per-object splats by this branch.
-  The `segmentation/` output folder stays empty here.
-  The segmentation stage is Phase 3, on its own branch; this branch
-  carries only the Phase 4 check of its outputs, which is skipped on
-  any run where segmentation was not enabled.
-- **No VRAM monitoring and no hierarchical chunking in this branch.** The orchestrator
-  does not watch video memory and does not split a large scene into chunks
-  for training. If a scene runs out of memory on the 16 GB card, lower
-  `--image-scale-factor` and run again. Automatic chunked training is Phase 2, on
-  its own branch; its metadata lives under a separate key.
 - **No visual or geometric quality judgement beyond the checks.**
-  The Phase 4 checks count and parse; they do not look at the scene, do
-  not compare the mesh against the real space, do not judge whether a
+  The Phase 4 checks count and parse; they do not look at the scene,
+  do not compare the mesh against the real space, do not judge whether a
   segmentation is correct (only that the configured files exist and
   parse), and do not prove the
   collision mesh is walkable. That validation is Phase 5.
-- **No real pipeline run has been done with the Phase 4 checks yet.**
-  The checks are proven by unit tests with fixture files. They have not
-  yet run against a real capture on the 4060 Ti machine, because that
-  machine is not set up yet.
-  high-quality mesh is delivered as `high_quality_mesh.glb`, the primary
-  form in the plan's layout, converted from the TSDF
-  PLY by the orchestrator itself with no extra tool to install. The PLY
-  is retained beside it, for the reasons given in the output layout
-  section above.
-  `--image-scale-factor` and run again. Automatic chunked training is Phase 2.
-- **No .glb conversion of the high-quality mesh yet.** The high-quality
-  mesh is delivered as `high_quality_mesh.ply`, exactly as the TSDF
-  stage fuses it. Only the collision mesh is a `.glb` in
-  Phase 1.
 - **No manual mesh cleanup.** Automated cleanup is in (see the mesh
   cleanup section above); anything beyond those two rules, such as
   retopology or hole filling, still happens in Blender.

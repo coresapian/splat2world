@@ -8,7 +8,9 @@ work folder) and prints a one page verdict against VALIDATION.md.
 Exit code: 0 for PASS or WARN, 1 for FAIL, 2 when the output folder
 itself cannot be read at all.
 
-Standard library only. No fallbacks in the house sense: a missing
+Standard library only, plus shared_parsers.py beside this file
+(the GLB container and COLMAP model readers, shared with
+orchestrator.py). No fallbacks in the house sense: a missing
 required output is a FAIL naming the file, never a substituted check.
 
 What is read, and where it comes from:
@@ -22,7 +24,8 @@ What is read, and where it comes from:
     geometry/scene.voxel.json     must exist and parse as JSON
     segmentation/*.ply            per object files (Phase 3)
     <work>/scene/images/          extracted frames (count)
-    <work>/scene/sparse/0/images.txt  COLMAP registered images (count)
+    <work>/scene/sparse/0/images.bin  COLMAP registered images (count,
+                                  or images.txt for a text model)
 
 Phase 4's layout is settled (branch phase4-quality, commits 30a6ad2
 and 8d568a1, the latter adding the fifth check segmentation_outputs,
@@ -43,6 +46,8 @@ import struct
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import shared_parsers
 
 PASS = "PASS"
 WARN = "WARN"
@@ -68,7 +73,7 @@ COLLISION_PASS_BYTES = 1024
 VRAM_PASS_MIB = 15000
 VRAM_CARD_MIB = 16384
 
-REQUIRED_STAGES = ("colmap_mapper", "fastergs_train", "tsdf_mesh", "collision")
+REQUIRED_STAGES = ("colmap_mapper", "colmap_image_undistorter", "fastergs_train", "tsdf_mesh", "collision")
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png"}
 
 
@@ -192,42 +197,30 @@ def parse_glb_mesh_counts(path: Path) -> dict | None:
     invalid or no mesh primitive counts can be read. Counts come from
     the accessors named by the first mesh's first primitive: the
     POSITION accessor count is the vertex count, and the indices
-    accessor count divided by 3 is the face count.
+    accessor count divided by 3 is the face count. The container
+    parsing lives in shared_parsers.py, shared with
+    orchestrator.py; only the header and JSON chunk are read.
     """
     try:
-        raw = path.read_bytes()
-    except OSError:
+        file_size, declared_length, document, bin_header = \
+            shared_parsers.glb_header_json(path)
+    except (OSError, ValueError):
         return None
-    if len(raw) < 20 or raw[:4] != b"glTF":
+    if len(bin_header) < 8:
         return None
-    version, declared_length = struct.unpack("<II", raw[4:12])
-    if version != 2 or declared_length != len(raw):
-        return None
-    json_length, json_type = struct.unpack("<I4s", raw[12:20])
-    if json_type != b"JSON":
-        return None
-    try:
-        document = json.loads(raw[20 : 20 + json_length])
-    except (ValueError, UnicodeDecodeError):
-        return None
-    bin_offset = 20 + json_length
-    if bin_offset + 8 > len(raw):
-        return None
-    _bin_length, bin_type = struct.unpack("<I4s", raw[bin_offset : bin_offset + 8])
+    _bin_length, bin_type = struct.unpack("<I4s", bin_header)
     if bin_type != b"BIN\x00":
         return None
     try:
-        primitive = document["meshes"][0]["primitives"][0]
-        accessors = document["accessors"]
-        vertices = int(accessors[primitive["attributes"]["POSITION"]]["count"])
-        index_count = int(accessors[primitive["indices"]]["count"])
-    except (KeyError, IndexError, TypeError, ValueError):
+        vertices, faces = shared_parsers.glb_first_primitive_counts(
+            document, path)
+    except ValueError:
         return None
     return {
         "vertices": vertices,
-        "faces": index_count // 3,
+        "faces": faces,
         "declared_length": declared_length,
-        "file_size": len(raw),
+        "file_size": file_size,
     }
 
 
@@ -235,34 +228,68 @@ def count_colmap_registered_images(images_txt: Path) -> int | None:
     """Count images in a COLMAP text model images.txt, or None.
 
     Format: comment lines start with '#'; each image takes two lines
-    (the image line, then its points line, which may be empty).
+    (the image line, then its points line, which may be empty). The
+    counting itself lives in shared_parsers.py.
     """
     try:
-        lines = images_txt.read_text(encoding="utf-8", errors="replace").splitlines()
+        return shared_parsers.images_txt_entry_count(images_txt)
     except OSError:
         return None
-    count = 0
-    index = 0
-    while index < len(lines):
-        line = lines[index].strip()
-        index += 1
-        if not line or line.startswith("#"):
-            continue
-        count += 1
-        index += 1  # skip the points line for this image
-    return count
+
+
+def count_colmap_registered_images_bin(images_bin: Path) -> int | None:
+    """Count images in a COLMAP binary model images.bin, or None.
+
+    COLMAP's mapper writes binary models by default: images.bin opens
+    with the registered image count as a little-endian unsigned
+    64-bit integer, the same fact the orchestrator reads from its own
+    work folder. (VALIDATION.md used to claim a standard-library
+    script cannot read the binary model; it can, and this does.)
+    The read itself lives in shared_parsers.py.
+    """
+    try:
+        return shared_parsers.images_bin_count(images_bin)
+    except (OSError, ValueError):
+        return None
 
 
 def find_number(data: object, names: tuple[str, ...]) -> float | None:
     """First numeric value whose key is in names, searching nested dicts."""
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in names and isinstance(value, (int, float)):
+            if key in names and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool):
                 return float(value)
         for value in data.values():
             found = find_number(value, names)
             if found is not None:
                 return found
+    return None
+
+
+def summary_number(metadata: object, name: str) -> float | None:
+    """A number from quality_checks.summary only, or None.
+
+    find_number searches the whole metadata dict in key order, so a
+    top-level key with the same name (mesh_vertex_count is both a
+    top-level count and a Phase 4 summary key) shadows the summary
+    value: a cross-check written against the summary silently reads
+    the top level instead, and a divergence between the two records
+    goes undetected. Cross-checks that mean the summary must look
+    there explicitly, which is what this does. Booleans are not
+    numbers here (isinstance(True, int) is True in Python).
+    """
+    if not isinstance(metadata, dict):
+        return None
+    quality = metadata.get("quality_checks")
+    if not isinstance(quality, dict):
+        return None
+    summary = quality.get("summary")
+    if not isinstance(summary, dict):
+        return None
+    value = summary.get(name)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
     return None
 
 
@@ -390,10 +417,16 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
     rate_detail = ""
     if work_dir is not None:
         for sparse_model in sorted((work_dir / "scene" / "sparse").glob("*")):
-            images_txt = sparse_model / "images.txt"
-            if images_txt.is_file():
-                registered = count_colmap_registered_images(images_txt)
-                if registered is not None and frames:
+            registered = None
+            images_bin = sparse_model / "images.bin"
+            if images_bin.is_file():
+                registered = count_colmap_registered_images_bin(images_bin)
+            if registered is None:
+                images_txt = sparse_model / "images.txt"
+                if images_txt.is_file():
+                    registered = count_colmap_registered_images(images_txt)
+            if registered is not None:
+                if frames:
                     rate = 100.0 * registered / frames
                     rate_detail = f"{registered} of {frames} images registered"
                 break
@@ -512,16 +545,27 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             # (quality_checks.summary.mesh_vertex_count and
             # mesh_face_count). Two records of the same file that
             # disagree are a warn, never a silent pass.
-            summary_vertices = find_number(metadata, ("mesh_vertex_count",))
-            summary_faces = find_number(metadata, ("mesh_face_count",))
+            summary_vertices = summary_number(metadata, "mesh_vertex_count")
+            summary_faces = summary_number(metadata, "mesh_face_count")
+            top_vertices = metadata.get("mesh_vertex_count") if metadata else None
+            top_faces = metadata.get("mesh_face_count") if metadata else None
+            if not isinstance(top_vertices, (int, float)) or isinstance(top_vertices, bool):
+                top_vertices = None
+            if not isinstance(top_faces, (int, float)) or isinstance(top_faces, bool):
+                top_faces = None
             mismatch = (
                 (summary_vertices is not None and int(summary_vertices) != vertices)
                 or (summary_faces is not None and int(summary_faces) != faces)
+                or (top_vertices is not None and int(top_vertices) != vertices)
+                or (top_faces is not None and int(top_faces) != faces)
             )
             if mismatch:
                 detail += (
-                    f" (Phase 4 summary says {summary_vertices} vertices, "
-                    f"{summary_faces} faces: mismatch)"
+                    f" (counts disagree: Phase 4 summary says "
+                    f"{summary_vertices} vertices, {summary_faces} faces; "
+                    f"top level says {top_vertices} vertices, {top_faces} "
+                    f"faces; the PLY header says {vertices} vertices, "
+                    f"{faces} faces)"
                 )
             # Cross-check against Phase 7's mesh_cleanup record
             # (branch phase7-cleanup, commit 086bfb3): on a run where
@@ -620,13 +664,26 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                     candidate = Path(str(entry))
                     if not candidate.is_absolute():
                         candidate = output_dir / candidate
+                    elif not candidate.is_file():
+                        # An absolute path recorded on the machine that
+                        # ran the pipeline: on any other machine (or a
+                        # moved output folder) resolve it against this
+                        # output folder's segmentation directory, where
+                        # the file actually lives.
+                        portable = output_dir / "segmentation" / candidate.name
+                        if portable.is_file():
+                            candidate = portable
                     if not candidate.is_file():
                         missing_listed.append(str(entry))
             # Cross-check against Phase 4's summary counts (commit
             # 8d568a1): segmentation_expected_objects and
             # segmentation_present_objects under quality_checks.summary.
-            expected_objects = find_number(metadata, ("segmentation_expected_objects",))
-            present_objects = find_number(metadata, ("segmentation_present_objects",))
+            expected_objects = summary_number(metadata, "segmentation_expected_objects")
+            if expected_objects is None:
+                expected_objects = find_number(metadata, ("segmentation_expected_objects",))
+            present_objects = summary_number(metadata, "segmentation_present_objects")
+            if present_objects is None:
+                present_objects = find_number(metadata, ("segmentation_present_objects",))
             count_conflict = None
             if (
                 expected_objects is not None

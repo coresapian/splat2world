@@ -8,17 +8,34 @@ const params = new URLSearchParams(location.search);
 
 type SceneCfg = { splat: string | null; splatFallbacks: string[]; mesh: string | null; collision: string | null; metadataUrl: string | null; label: string; sampleNote?: string };
 
+// A URL taken from the query string may be relative or http(s).
+// Anything with another scheme (javascript:, data:, file:, ...) is
+// rejected: these parameters name scene files to fetch and render,
+// and a script-bearing scheme in a shared link must never reach a
+// loader. Returns null for a rejected value.
+function safeSceneUrl(value: string | null): string | null {
+  if (value === null || value === '') return value;
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(value.trim());
+  if (scheme && scheme[1].toLowerCase() !== 'http' && scheme[1].toLowerCase() !== 'https') {
+    console.warn('Ignoring URL with disallowed scheme:', value);
+    return null;
+  }
+  return value;
+}
+
 async function resolveScene(): Promise<SceneCfg> {
-  const scene = params.get('scene');
-  const out: SceneCfg = { splat: params.get('splat'), splatFallbacks: [], mesh: params.get('mesh'), collision: params.get('collision'), metadataUrl: null, label: '' };
+  const scene = safeSceneUrl(params.get('scene'));
+  const out: SceneCfg = { splat: safeSceneUrl(params.get('splat')), splatFallbacks: [], mesh: safeSceneUrl(params.get('mesh')), collision: safeSceneUrl(params.get('collision')), metadataUrl: null, label: '' };
   if (scene) {
     if (/\.(ply|ksplat|splat|spz|sog|rad)$/i.test(scene)) { out.splat = scene; out.label = scene; }
     else {
       const base = scene.replace(/\/?$/, '/');
-      out.splat = out.splat || base + 'visuals/scene.ply';
-      // Spark reads .spz natively: a compressed scene.spz next to the .ply is the fallback
-      // (raw .ply is ~250 MB per million splats, .spz is ~10x smaller).
-      out.splatFallbacks = [base + 'visuals/scene.spz', base + 'visuals/scene.splat', base + 'visuals/scene.ksplat'];
+      // Web delivery order (measured, hybrid): .spz first - Spark
+      // reads it natively and it is ~10x smaller than the raw .ply
+      // (~250 MB per million splats), which stays as the fallback
+      // for run folders that have no .spz copy.
+      out.splat = out.splat || base + 'visuals/scene.spz';
+      out.splatFallbacks = [base + 'visuals/scene.ply', base + 'visuals/scene.splat', base + 'visuals/scene.ksplat'];
       out.mesh = out.mesh === '' ? null : (out.mesh || base + 'geometry/high_quality_mesh.glb');
       out.collision = out.collision === '' ? null : (out.collision || base + 'geometry/collision_mesh.glb');
       out.metadataUrl = base + 'metadata.json'; out.label = scene;

@@ -1,0 +1,22 @@
+# Python environment for the splat2world stages that are not
+# standard-library only: tsdf_mesh.py (gsplat, Open3D, pycolmap,
+# torch, plyfile) and the orchestrator's mesh cleanup fast path
+# (numpy, scipy). These packages live in the FasterGS framework
+# environment on the target machine (SETUP.md sections 3 and 4);
+# this file records what that environment must provide so a new
+# machine can be built to match, and so check_tools' import
+# preflight has a written contract to point at.
+#
+# numpy and scipy are pinned to the versions verified on the
+# target machine class (ai-gpu system Python, checked 2026-11-30).
+# The remaining five are provided by the FasterGS environment
+# itself; their floors are the oldest versions the stage code is
+# written against, and the exact installed versions should be
+# recorded here at the next live environment build.
+numpy==2.5.4
+scipy==1.18.1
+gsplat>=1.4
+open3d>=0.18
+pycolmap>=3.10
+torch>=2.4
+plyfile>=1.0

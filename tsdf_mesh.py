@@ -12,14 +12,19 @@ splat was trained with, read with pycolmap, at the same image scale
 factor training used.
 
 Fusion uses Open3D's ScalableTSDFVolume. When --voxel-length is 0 (the
-default) the voxel length is derived from the measured scene extent
-(the largest spread of camera centres and splat means): extent / 512,
-with the truncation distance at 4x the voxel length. The values actually
-used are printed and written to a JSON record beside the output mesh.
+default) the voxel length is derived from a robust scene extent:
+camera centres (exact) combined with the 1st-99th percentile range
+of opacity-filtered splat means, so one distant floater Gaussian
+cannot coarsen the voxel grid for the whole scene. The voxel length
+is robust extent / 512, with the truncation distance at 4x the voxel
+length. Both the raw and robust extents are printed and written to
+a JSON record beside the output mesh.
 
 This script is NOT standard-library only: it needs gsplat, Open3D,
-pycolmap and torch in the Python that runs it (the FasterGS
-environment on the target machine has them; see SETUP.md). It is a
+pycolmap, torch and plyfile in the Python that runs it (the FasterGS
+environment on the target machine has them; see SETUP.md). The
+orchestrator's check_tools verifies all five imports in the
+configured Python before any stage runs. It is a
 pipeline stage invoked by orchestrator.py, not a fallback: any missing
 dependency, missing input, or empty fusion raises and fails the stage.
 
@@ -83,6 +88,57 @@ def _load_splat(path: Path):
     }
 
 
+def _cam_from_world_matrix(image):
+    """World-to-camera matrix for one pycolmap image, across API shapes.
+
+    pycolmap changed cam_from_world between a method and a property
+    across 3.x releases, and Rigid3d.matrix has the same variance in
+    some builds. Accept either shape at both levels instead of
+    assuming one release's spelling.
+    """
+    import numpy as np
+    transform = image.cam_from_world
+    if callable(transform):
+        transform = transform()
+    matrix = transform.matrix
+    if callable(matrix):
+        matrix = matrix()
+    return np.asarray(matrix, dtype=np.float64)
+
+
+def _robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
+    """(robust_extent, raw_extent) from camera centres and splat means.
+
+    Raw extent is the plain max-minus-min spread over centres and all
+    means: one floater Gaussian at 100x the scene distance makes it
+    100x too large, which is why the voxel length must not come from
+    it. The robust extent keeps the camera centres exactly (they are
+    measured, never outliers) and bounds the means by their
+    1st-99th percentile range per axis, restricted to means whose
+    opacity reaches the fusion threshold when opacities are given.
+    """
+    import numpy as np
+    centres = np.asarray(centres, dtype=np.float64)
+    means = np.asarray(means, dtype=np.float64)
+    all_points = np.concatenate([centres, means], axis=0)
+    raw = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    usable = means
+    if opacities is not None:
+        mask = np.asarray(opacities, dtype=np.float64) >= opacity_threshold
+        if bool(mask.any()):
+            usable = means[mask]
+    finite = usable[np.isfinite(usable).all(axis=1)]
+    if len(finite):
+        low = np.percentile(finite, 1.0, axis=0)
+        high = np.percentile(finite, 99.0, axis=0)
+        robust_min = np.minimum(centres.min(axis=0), low)
+        robust_max = np.maximum(centres.max(axis=0), high)
+        robust = float((robust_max - robust_min).max())
+    else:
+        robust = float((centres.max(axis=0) - centres.min(axis=0)).max())
+    return robust, raw
+
+
 def _cameras(scene_dir: Path, scale_factor: float):
     """Undistorted COLMAP cameras + poses from the scene's sparse model.
 
@@ -113,7 +169,7 @@ def _cameras(scene_dir: Path, scale_factor: float):
              [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
-        world_to_cam = image.cam_from_world().matrix()
+        world_to_cam = _cam_from_world_matrix(image)
         views.append(
             {
                 "name": image.name,
@@ -162,14 +218,17 @@ def main(argv: list[str] | None = None) -> int:
         centres.append(-rotation.T @ translation)
     centres_np = np.stack(centres)
     means_np = splat["means"].detach().cpu().numpy()
-    all_points = np.concatenate([centres_np, means_np], axis=0)
-    extent = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    opacities_np = splat["opacities"].detach().cpu().numpy()
+    extent, raw_extent = _robust_extent(
+        centres_np, means_np, opacities_np,
+        opacity_threshold=args.opacity_threshold)
     if not math.isfinite(extent) or extent <= 0.0:
         raise ValueError(f"scene extent is not usable: {extent}")
     voxel_length = args.voxel_length if args.voxel_length > 0.0 else extent / 512.0
     sdf_trunc = 4.0 * voxel_length
-    print(f"[tsdf_mesh] scene extent {extent:.3f}, voxel length "
-          f"{voxel_length:.5f}, truncation {sdf_trunc:.5f}", flush=True)
+    print(f"[tsdf_mesh] scene extent {extent:.3f} (raw {raw_extent:.3f}), "
+          f"voxel length {voxel_length:.5f}, truncation {sdf_trunc:.5f}",
+          flush=True)
 
     volume = o3d.pipelines.integration.ScalableTSDFVolume(
         voxel_length=voxel_length,
@@ -179,55 +238,59 @@ def main(argv: list[str] | None = None) -> int:
 
     masked_pixels = 0
     total_pixels = 0
-    for index, view in enumerate(views):
-        K_torch = torch.tensor(
-            view["K"], dtype=torch.float32, device="cuda").unsqueeze(0)
-        viewmat = torch.tensor(
-            view["world_to_cam"], dtype=torch.float32,
-            device="cuda").unsqueeze(0)
-        _colours, alphas, _meta = rasterization(
-            means=splat["means"],
-            quats=splat["quats"],
-            scales=splat["scales"],
-            opacities=splat["opacities"],
-            colors=splat["colours"],
-            viewmats=viewmat,
-            Ks=K_torch,
-            width=view["width"],
-            height=view["height"],
-            render_mode="ED",
-            packed=False,
-        )
-        # "ED" renders expected depth in the colour channels and the
-        # accumulated opacity in alphas.
-        depth = _colours[0, ..., 0].detach().cpu().numpy()
-        opacity = alphas[0, ..., 0].detach().cpu().numpy()
-        valid = (opacity >= args.opacity_threshold) & (depth > 0.0)
-        masked_pixels += int((~valid).sum())
-        total_pixels += int(valid.size)
-        depth = np.where(valid, depth, 0.0).astype(np.float32)
+    # No gradients are ever used: without no_grad, autograd keeps
+    # every view's rasterization graph alive and a long scene
+    # exhausts a 16 GB card.
+    with torch.no_grad():
+        for index, view in enumerate(views):
+            K_torch = torch.tensor(
+                view["K"], dtype=torch.float32, device="cuda").unsqueeze(0)
+            viewmat = torch.tensor(
+                view["world_to_cam"], dtype=torch.float32,
+                device="cuda").unsqueeze(0)
+            _colours, alphas, _meta = rasterization(
+                means=splat["means"],
+                quats=splat["quats"],
+                scales=splat["scales"],
+                opacities=splat["opacities"],
+                colors=splat["colours"],
+                viewmats=viewmat,
+                Ks=K_torch,
+                width=view["width"],
+                height=view["height"],
+                render_mode="ED",
+                packed=False,
+            )
+            # "ED" renders expected depth in the colour channels and the
+            # accumulated opacity in alphas.
+            depth = _colours[0, ..., 0].detach().cpu().numpy()
+            opacity = alphas[0, ..., 0].detach().cpu().numpy()
+            valid = (opacity >= args.opacity_threshold) & (depth > 0.0)
+            masked_pixels += int((~valid).sum())
+            total_pixels += int(valid.size)
+            depth = np.where(valid, depth, 0.0).astype(np.float32)
 
-        depth_image = o3d.geometry.Image(depth)
-        extrinsic = np.eye(4)
-        extrinsic[:3, :4] = view["world_to_cam"]
-        intrinsic = o3d.camera.PinholeCameraIntrinsic(
-            view["width"], view["height"],
-            view["K"][0, 0], view["K"][1, 1],
-            view["K"][0, 2], view["K"][1, 2],
-        )
-        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-            o3d.geometry.Image(
-                np.zeros(
-                    (view["height"], view["width"], 3), dtype=np.uint8)
-            ),
-            depth_image,
-            depth_scale=1.0,
-            depth_trunc=extent,
-            convert_rgb_to_intensity=False,
-        )
-        volume.integrate(rgbd, intrinsic, extrinsic)
-        print(f"[tsdf_mesh] fused view {index + 1}/{len(views)} "
-              f"({view['name']})", flush=True)
+            depth_image = o3d.geometry.Image(depth)
+            extrinsic = np.eye(4)
+            extrinsic[:3, :4] = view["world_to_cam"]
+            intrinsic = o3d.camera.PinholeCameraIntrinsic(
+                view["width"], view["height"],
+                view["K"][0, 0], view["K"][1, 1],
+                view["K"][0, 2], view["K"][1, 2],
+            )
+            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                o3d.geometry.Image(
+                    np.zeros(
+                        (view["height"], view["width"], 3), dtype=np.uint8)
+                ),
+                depth_image,
+                depth_scale=1.0,
+                depth_trunc=extent,
+                convert_rgb_to_intensity=False,
+            )
+            volume.integrate(rgbd, intrinsic, extrinsic)
+            print(f"[tsdf_mesh] fused view {index + 1}/{len(views)} "
+                  f"({view['name']})", flush=True)
 
     mesh = volume.extract_triangle_mesh()
     vertices = len(mesh.vertices)
@@ -249,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         "image_scale_factor": args.image_scale_factor,
         "opacity_threshold": args.opacity_threshold,
         "scene_extent": extent,
+        "scene_extent_raw": raw_extent,
         "voxel_length": voxel_length,
         "sdf_trunc": sdf_trunc,
         "masked_pixels": masked_pixels,

@@ -2,6 +2,26 @@
 # Private first: reachable on the LAN by IP:port, plus a named block on port 80
 # that goes live publicly only when a Cloudflare Tunnel route is added for
 # explorer.coresapian.com (gated, not done here).
+#
+# Hardening notes (2026-11-30 review remediation):
+# - gzip is ON for the app (JS/CSS/JSON compress well) and stays OFF
+#   only under /scenes/, whose payloads are already-compressed splat
+#   and mesh data.
+# - /assets/ is Vite content-hashed, so it is cached immutably.
+# - metadata.json under /scenes/ is denied: a run's metadata records
+#   the training machine's absolute paths (input, output_dir,
+#   segmentation config and data root, API URL), which are local
+#   bookkeeping, not public content. The viewer itself only fetches
+#   metadata.json for a scene folder it was given; that still works
+#   for the sample and for direct file URLs, and scene folders keep
+#   working for splat/mesh/collision files.
+# - Security headers are set per server; locations that declare
+#   their own add_header repeat them, because nginx drops inherited
+#   add_header values in a location that has any of its own.
+# - The two server blocks intentionally carry the same locations:
+#   this file is deployed on its own, with no include snippet on the
+#   target, so the shared body is written out in both. Keep them in
+#   sync when editing.
 
 server {
     listen 8090;
@@ -11,18 +31,42 @@ server {
     root /var/www/world-explorer;
     index index.html;
 
-
     access_log /var/log/nginx/world-explorer.access.log;
     error_log  /var/log/nginx/world-explorer.error.log;
+
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
 
     # Deny hidden files/dirs (.git, .env, ...)
     location ~ /\. {
         deny all;
     }
 
+    # Run metadata is not public content (see the header notes).
+    location ~ ^/scenes/(.*/)?metadata\.json$ {
+        deny all;
+    }
+
     location = /index.html {
         try_files $uri =404;
         add_header Cache-Control "no-cache, must-revalidate";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+    }
+
+    # Vite build output: content-hashed file names, immutable.
+    location /assets/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
     }
 
     # Real splat2world run outputs land here, one folder per run:
@@ -31,11 +75,13 @@ server {
         try_files $uri =404;
         gzip off;
         add_header Cache-Control "public, max-age=2592000";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
     }
 
     location / {
         try_files $uri $uri/ =404;
-        gzip off;
     }
 }
 
@@ -47,27 +93,51 @@ server {
     root /var/www/world-explorer;
     index index.html;
 
-
     access_log /var/log/nginx/world-explorer.access.log;
     error_log  /var/log/nginx/world-explorer.error.log;
 
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "same-origin" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+
     location ~ /\. {
+        deny all;
+    }
+
+    location ~ ^/scenes/(.*/)?metadata\.json$ {
         deny all;
     }
 
     location = /index.html {
         try_files $uri =404;
         add_header Cache-Control "no-cache, must-revalidate";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
+    }
+
+    location /assets/ {
+        try_files $uri =404;
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
     }
 
     location /scenes/ {
         try_files $uri =404;
         gzip off;
         add_header Cache-Control "public, max-age=2592000";
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "same-origin" always;
+        add_header X-Frame-Options "SAMEORIGIN" always;
     }
 
     location / {
         try_files $uri $uri/ =404;
-        gzip off;
     }
 }

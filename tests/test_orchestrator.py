@@ -1875,5 +1875,260 @@ class MeshCleanupFastPathTests(unittest.TestCase):
         self.assertEqual(outputs[0], outputs[1])
 
 
+
+
+class ReviewRemediationP1Tests(unittest.TestCase):
+    """Regression tests for the 2026-11-30 code review, Priority 1."""
+
+    def test_output_counts_unreadable_ply_records_none_not_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            # Neither exported PLY exists: _output_counts must record
+            # None counts, never raise, so metadata.json is written
+            # before ensure_quality_passed raises (review 2.1).
+            counts = orchestrator._output_counts(cfg)
+            self.assertIsNone(counts["gaussian_count"])
+            self.assertIsNone(counts["mesh_vertex_count"])
+            self.assertIsNone(counts["mesh_face_count"])
+            # And with a corrupt splat and a good mesh, only the
+            # corrupt side is None.
+            mesh_path = orchestrator.mesh_out_path(cfg)
+            mesh_path.parent.mkdir(parents=True, exist_ok=True)
+            write_binary_cube_ply(mesh_path)
+            splat_path = orchestrator.splat_out_path(cfg)
+            splat_path.parent.mkdir(parents=True, exist_ok=True)
+            splat_path.write_bytes(b"not a ply")
+            counts = orchestrator._output_counts(cfg)
+            self.assertIsNone(counts["gaussian_count"])
+            self.assertEqual(counts["mesh_vertex_count"], 8)
+
+    def test_check_tsdf_python_imports_missing_module_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            failed = unittest.mock.Mock(returncode=1, stderr="ModuleNotFoundError: No module named 'plyfile'", stdout="")
+            with unittest.mock.patch.object(orchestrator.subprocess, "run", return_value=failed):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    orchestrator.check_tsdf_python_imports(cfg)
+            self.assertIn("plyfile", str(caught.exception))
+
+    def test_check_tsdf_python_imports_ok_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            ok = unittest.mock.Mock(returncode=0, stderr="", stdout="")
+            with unittest.mock.patch.object(orchestrator.subprocess, "run", return_value=ok) as run:
+                orchestrator.check_tsdf_python_imports(cfg)
+            self.assertIn("plyfile", run.call_args[0][0][2])
+
+    def test_spike_on_main_body_does_not_shield_outlier_component(self):
+        # 20x20 main grid, one spike vertex 100 units out attached to
+        # it, and a separate 4x4 component 50 units away. The spike
+        # must not inflate the component threshold (review 2.4): the
+        # separate component is dropped as an outlier.
+        main = grid_mesh(size=20)
+        positions = list(main[0]) + [(100.0, 10.0, 0.0)]
+        faces = list(main[1]) + [(0, 1, len(main[0]))]
+        mid = grid_mesh(origin=(50.0, 0.0, 0.0), size=4)
+        positions, faces = combine((positions, faces), mid)
+        _keep_v, _keep_f, stats = clean_mesh(positions, faces)
+        self.assertEqual(stats["components_dropped_outlier"], 1)
+        self.assertEqual(stats["outlier_vertices_removed"], 17)
+
+
+
+
+class ReviewRemediationP2Tests(unittest.TestCase):
+    """Regression tests for the 2026-11-30 code review, Priority 2."""
+
+    def _vcar_cfg_with_csv(self, root: Path, rows: str):
+        cfg = make_vcar_cfg(root)
+        cfg.vcar_config.write_text(
+            "scene_name,object_name\n" + rows, encoding="utf-8")
+        return cfg
+
+    def test_vcar_targets_reject_path_traversal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "../evil,chair\n")
+            with self.assertRaises(ValueError):
+                orchestrator.read_vcar_targets(cfg)
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "scene,../../evil\n")
+            with self.assertRaises(ValueError):
+                orchestrator.read_vcar_targets(cfg)
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "scene,C:\\evil\n")
+            with self.assertRaises(ValueError):
+                orchestrator.read_vcar_targets(cfg)
+
+    def test_vcar_targets_accept_plain_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._vcar_cfg_with_csv(Path(tmp), "living_room,chair\n")
+            self.assertEqual(
+                orchestrator.read_vcar_targets(cfg),
+                [("living_room", "chair")])
+            self.assertEqual(
+                orchestrator.configured_segmentation_objects(cfg), ["chair"])
+
+    def test_write_metadata_is_atomic_and_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)
+            metadata = {"probe": 1}
+            result = orchestrator._write_metadata(cfg, metadata)
+            path = orchestrator.metadata_path(cfg)
+            self.assertEqual(json.loads(path.read_text()), metadata)
+            self.assertEqual(result, metadata)
+            self.assertFalse(
+                (path.parent / (path.name + ".tmp")).exists())
+
+
+
+
+class ReviewRemediationP3Tests(unittest.TestCase):
+    """Tests added for the 2026-11-30 review, section 7 gaps."""
+
+    def test_run_pipeline_phase4_failure_still_writes_metadata(self):
+        # The exact regression from review 2.1, end to end: the
+        # exported splat is corrupt, Phase 4 fails, and metadata.json
+        # must still be written (with the failure recorded) before
+        # the run raises. Stage subprocesses are faked; everything
+        # from export onward is the real code.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            # Stage outputs the export step will copy: a corrupt
+            # splat and a good mesh.
+            splat = orchestrator.splat_path(cfg)
+            splat.parent.mkdir(parents=True, exist_ok=True)
+            splat.write_bytes(b"this is not a ply file")
+            mesh = orchestrator.tsdf_mesh_path(cfg)
+            mesh.parent.mkdir(parents=True, exist_ok=True)
+            write_binary_cube_ply(mesh)
+
+            def fake_run(stage, command, cwd=None, **kwargs):
+                produced = orchestrator.collision_glb_path(cfg)
+                produced.parent.mkdir(parents=True, exist_ok=True)
+                produced.write_bytes(b"glTF fake collision")
+                return 0.0
+
+            with unittest.mock.patch.object(
+                    orchestrator, "check_tools", return_value=None), \
+                 unittest.mock.patch.object(
+                    orchestrator, "_planned_stages",
+                    return_value=[("collision", ["fake"], None)]), \
+                 unittest.mock.patch.object(
+                    orchestrator, "_run", side_effect=fake_run):
+                with self.assertRaises(Exception):
+                    orchestrator.run_pipeline(cfg, dry_run=False)
+            metadata_file = orchestrator.metadata_path(cfg)
+            self.assertTrue(metadata_file.is_file())
+            metadata = json.loads(metadata_file.read_text())
+            self.assertFalse(metadata["quality_checks"]["passed"])
+            self.assertIsNone(metadata["gaussian_count"])
+            self.assertEqual(metadata["mesh_vertex_count"], 8)
+
+    def test_parse_args_defaults_and_overrides(self):
+        cfg, dry_run = orchestrator._parse_args([
+            "--input", "in.mp4", "--output-dir", "out",
+            "--nerficg-dir", "nerficg",
+        ])
+        self.assertFalse(dry_run)
+        self.assertEqual(cfg.iterations, 30000)
+        cfg, dry_run = orchestrator._parse_args([
+            "--input", "in.mp4", "--output-dir", "out",
+            "--nerficg-dir", "nerficg", "--dry-run",
+            "--iterations", "7000",
+        ])
+        self.assertTrue(dry_run)
+        self.assertEqual(cfg.iterations, 7000)
+
+    def test_parse_args_missing_required_exits(self):
+        with self.assertRaises(SystemExit):
+            orchestrator._parse_args(["--input", "in.mp4"])
+
+    def test_convert_large_vertex_count_uses_uint32_indices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "big.ply"
+            target = root / "big.glb"
+            vertex_total = 70000  # past the uint16 range
+            header = (
+                "ply\nformat binary_little_endian 1.0\n"
+                f"element vertex {vertex_total}\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+            ).encode("ascii")
+            body = bytearray()
+            body.extend(struct.pack("<fff", 0.0, 0.0, 0.0) * vertex_total)
+            body.extend(struct.pack("<B", 3))
+            body.extend(struct.pack("<iii", 0, vertex_total - 1, 1))
+            source.write_bytes(header + bytes(body))
+            counts = convert_ply_to_glb(source, target)
+            self.assertEqual(counts, (vertex_total, 1, 1))
+            _header, gltf, bin_chunk, _jt, _bt = parse_glb(target)
+            primitive = gltf["meshes"][0]["primitives"][0]
+            index_accessor = gltf["accessors"][primitive["indices"]]
+            self.assertEqual(index_accessor["componentType"], 5125)
+            view = gltf["bufferViews"][index_accessor["bufferView"]]
+            indices = struct.unpack_from("<III", bin_chunk, view["byteOffset"])
+            self.assertEqual(indices, (0, vertex_total - 1, 1))
+
+    def test_convert_vertex_colours_become_color_accessor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "coloured.ply"
+            target = root / "coloured.glb"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "0 0 0 255 0 0\n1 0 0 0 255 0\n0 1 0 0 0 255\n"
+                "3 0 1 2\n",
+                encoding="utf-8")
+            convert_ply_to_glb(source, target)
+            _header, gltf, _bin, _jt, _bt = parse_glb(target)
+            primitive = gltf["meshes"][0]["primitives"][0]
+            self.assertIn("COLOR_0", primitive["attributes"])
+            accessor = gltf["accessors"][primitive["attributes"]["COLOR_0"]]
+            self.assertEqual(accessor["count"], 3)
+
+    def test_convert_degenerate_face_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "degenerate.ply"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "0 0 0\n1 0 0\n0 1 0\n"
+                "2 0 1\n",
+                encoding="utf-8")
+            with self.assertRaises(ValueError):
+                convert_ply_to_glb(source, root / "out.glb")
+
+    def test_convert_out_of_range_index_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "range.ply"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\nend_header\n"
+                "0 0 0\n1 0 0\n0 1 0\n"
+                "3 0 1 99\n",
+                encoding="utf-8")
+            with self.assertRaises(ValueError):
+                convert_ply_to_glb(source, root / "out.glb")
+
+
 if __name__ == "__main__":
     unittest.main()
