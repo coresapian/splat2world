@@ -1,0 +1,279 @@
+"""MVTracker adapter for splat2world scenes.
+
+Converts calibrated scene data into MVTracker's two input formats:
+
+1. A tensor bundle (.npz) matching the Hugging Face demo sample exactly:
+   rgbs [V,T,3,H,W] uint8, depths [V,T,1,H,W] float32,
+   intrs [V,T,3,3] float32, extrs [V,T,3,4] float32 (world -> camera),
+   query_points [N,4] float32 as (frame_index, x, y, z) in world space.
+   This is what EvaluationPredictor / the PyTorch Hub predictor consume.
+
+2. A scene pickle (.pkl) in GenericSceneDataset format: a dict with
+   "rgbs" / "depths" / "intrs" / "extrs", each a dict keyed by camera
+   name, values stacked over time.
+
+Sources for a splat2world run:
+  - Cameras and poses: the undistorted COLMAP sparse model
+    (PINHOLE only, same rule as tsdf_mesh.py), read with pycolmap.
+  - Images: the undistorted images belonging to that model.
+  - Depths: per-image depth maps. splat2world's TSDF stage renders
+    expected depth + opacity from the trained FasterGS splat with
+    gsplat and integrates it immediately without saving the maps, so
+    depth maps must be rendered and saved first (same renderer call,
+    render_mode="ED", opacity threshold 0.5) or supplied from another
+    source. This adapter does not invent depth: a frame with no depth
+    file is an error, not a silent zero fill, unless --allow-zero-depth
+    is passed for a dry structural check.
+
+Two scene shapes are supported, and they are not interchangeable:
+  - multiview: V synchronized cameras x T timestamps. This is what
+    MVTracker was designed and trained for. Grouping is explicit in a
+    manifest CSV: frame,view,image,depth
+  - monocular: 1 camera x T frames from a single moving camera (the
+    splat2world iPhone case). MVTracker accepts V=1, but the scene is
+    then static-camera-motion tracking, not dynamic multi-view
+    tracking. Results in this mode validate the pipeline mechanics and
+    camera-motion consistency only. This limitation is recorded in the
+    output metadata, not hidden.
+
+Scene normalization follows MVTracker's own convention
+(GenericSceneDataset "auto"): scale the scene so the camera-centre
+radius matches a target radius (default 6.3), keeping depth, extrinsic
+translations and world points consistent under the same scale, exactly
+as mvtracker.datasets.utils.transform_scene does. Rotation/translation
+alignment (ground plane parallel to XY) is left as an explicit caller
+choice because splat2world scenes are already in a COLMAP world frame
+whose up axis is not guaranteed.
+
+No training, no inference and no model code live here. This module is
+pure data conversion plus validation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import pickle
+from pathlib import Path
+
+import numpy as np
+
+
+def load_colmap_cameras(scene_dir: Path):
+    """Undistorted COLMAP cameras + poses, in image-name order.
+
+    Mirrors tsdf_mesh._cameras: PINHOLE only, returns a list of dicts
+    with K (3x3), extr (3x4 world->camera), width, height, name.
+    Requires pycolmap, which splat2world's TSDF stage already uses.
+    """
+    import pycolmap
+
+    reconstruction = pycolmap.Reconstruction(str(scene_dir))
+    out = []
+    for image in reconstruction.images.values():
+        camera = image.camera
+        if camera.model.name != "PINHOLE":
+            raise ValueError(
+                f"camera {camera.camera_id} is {camera.model.name}, "
+                "MVTracker adapter needs the undistorted PINHOLE model"
+            )
+        fx, fy, cx, cy = (float(p) for p in camera.params)
+        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
+        extr = np.zeros((3, 4), dtype=np.float32)
+        extr[:3, :3] = image.cam_from_world.rotation.matrix().astype(np.float32)
+        extr[:3, 3] = np.asarray(image.cam_from_world.translation, dtype=np.float32)
+        out.append(
+            {
+                "name": image.name,
+                "K": K,
+                "extr": extr,
+                "width": int(camera.width),
+                "height": int(camera.height),
+            }
+        )
+    out.sort(key=lambda c: c["name"])
+    return out
+
+
+def camera_centers(extrs: np.ndarray) -> np.ndarray:
+    """Camera centres in world space from [..,3,4] world->camera."""
+    R = extrs[..., :3, :3]
+    t = extrs[..., :3, 3]
+    return -np.einsum("...ji,...j->...i", R, t)
+
+
+def normalization_scale(extrs: np.ndarray, target_radius: float = 6.3) -> float:
+    """Scale that brings the camera-centre radius to target_radius."""
+    centers = camera_centers(extrs).reshape(-1, 3)
+    radius = float(np.linalg.norm(centers - centers.mean(axis=0), axis=1).max())
+    if radius <= 0:
+        raise ValueError("camera centres have zero radius; cannot normalize")
+    return target_radius / radius
+
+
+def apply_scale(depths, extrs, query_points, scale: float):
+    """Apply a uniform world scale consistently (transform_scene rules).
+
+    depth (camera z) scales, extrinsic translations scale, world points
+    scale. Rotations and pixel coordinates do not change.
+    """
+    depths = depths * np.float32(scale)
+    extrs = extrs.copy()
+    extrs[..., :3, 3] *= np.float32(scale)
+    if query_points is not None:
+        query_points = query_points.copy()
+        query_points[:, 1:] *= np.float32(scale)
+    return depths, extrs, query_points
+
+
+def sample_query_points(depths, intrs, extrs, frame=0, count=384, seed=72):
+    """Sample query points from valid depth at one frame, all views.
+
+    Same idea as demo.py --random_query_points: unproject valid depth
+    pixels to world space and sample evenly from the pool.
+    """
+    rng = np.random.default_rng(seed)
+    pool = []
+    V = depths.shape[0]
+    for v in range(V):
+        d = depths[v, frame, 0]
+        H, W = d.shape
+        ys, xs = np.nonzero(d > 0)
+        if len(xs) == 0:
+            continue
+        z = d[ys, xs].astype(np.float32)
+        Kinv = np.linalg.inv(intrs[v, frame].astype(np.float64))
+        pix = np.stack([xs, ys, np.ones_like(xs)], axis=0).astype(np.float64)
+        cam = (Kinv @ pix) * z
+        extr4 = np.eye(4, dtype=np.float64)
+        extr4[:3, :] = extrs[v, frame]
+        world = (np.linalg.inv(extr4) @ np.concatenate([cam, np.ones((1, cam.shape[1]))], axis=0))[:3].T
+        pool.append(world.astype(np.float32))
+    if not pool:
+        raise ValueError(f"no valid depth at frame {frame} in any view")
+    pool = np.concatenate(pool, axis=0)
+    idx = rng.choice(len(pool), size=min(count, len(pool)), replace=False)
+    pts = pool[idx]
+    qp = np.concatenate([np.full((len(pts), 1), float(frame), dtype=np.float32), pts], axis=1)
+    return qp.astype(np.float32)
+
+
+def read_manifest(path: Path):
+    """Manifest CSV with header: frame,view,image,depth"""
+    rows = list(csv.DictReader(open(path)))
+    for r in rows:
+        r["frame"] = int(r["frame"])
+        r["view"] = int(r["view"])
+    return rows
+
+
+def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero_depth=False):
+    """Build the [V,T,...] tensor bundle from manifest rows.
+
+    Cameras are matched to COLMAP by image file name, so intrinsics and
+    extrinsics always come from the sparse model, never from the images.
+    """
+    import cv2
+
+    views = sorted({r["view"] for r in rows})
+    frames = sorted({r["frame"] for r in rows})
+    if views != list(range(len(views))) or frames != list(range(len(frames))):
+        raise ValueError("manifest view and frame indices must be contiguous from 0")
+    V, T = len(views), len(frames)
+    first = cv2.imread(str(image_dir / rows[0]["image"]), cv2.IMREAD_COLOR)
+    if first is None:
+        raise ValueError(f"cannot read image {rows[0]['image']}")
+    H, W = first.shape[:2]
+    rgbs = np.zeros((V, T, 3, H, W), dtype=np.uint8)
+    depths = np.zeros((V, T, 1, H, W), dtype=np.float32)
+    intrs = np.zeros((V, T, 3, 3), dtype=np.float32)
+    extrs = np.zeros((V, T, 3, 4), dtype=np.float32)
+    seen = set()
+    for r in rows:
+        v, t = r["view"], r["frame"]
+        seen.add((v, t))
+        img = cv2.imread(str(image_dir / r["image"]), cv2.IMREAD_COLOR)
+        if img is None or img.shape[:2] != (H, W):
+            raise ValueError(f"bad or mismatched image {r['image']}")
+        rgbs[v, t] = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
+        cam = cameras_by_name[Path(r["image"]).name]
+        intrs[v, t] = cam["K"]
+        extrs[v, t] = cam["extr"]
+        if r["depth"]:
+            d = np.load(depth_dir / r["depth"]) if r["depth"].endswith(".npy") else cv2.imread(
+                str(depth_dir / r["depth"]), cv2.IMREAD_UNCHANGED).astype(np.float32)
+            if d.shape != (H, W):
+                raise ValueError(f"depth shape {d.shape} != image {(H, W)} for {r['depth']}")
+            depths[v, t, 0] = d
+        elif not allow_zero_depth:
+            raise ValueError(f"row frame={t} view={v} has no depth file")
+    if len(seen) != V * T:
+        raise ValueError(f"manifest is not a full V x T grid: {len(seen)} of {V*T} cells")
+    return rgbs, depths, intrs, extrs
+
+
+def validate_bundle(rgbs, depths, intrs, extrs, query_points):
+    V, T, _, H, W = rgbs.shape
+    assert depths.shape == (V, T, 1, H, W), depths.shape
+    assert intrs.shape == (V, T, 3, 3), intrs.shape
+    assert extrs.shape == (V, T, 3, 4), extrs.shape
+    assert query_points.ndim == 2 and query_points.shape[1] == 4, query_points.shape
+    valid = float((depths > 0).mean())
+    return {
+        "views": V, "frames": T, "height": H, "width": W,
+        "queries": int(len(query_points)),
+        "valid_depth_fraction": valid,
+        "finite_tracks_inputs": bool(np.isfinite(intrs).all() and np.isfinite(extrs).all()),
+    }
+
+
+def bundle_to_scene_pkl(rgbs, depths, intrs, extrs, view_names):
+    return {
+        "rgbs": {n: rgbs[v] for v, n in enumerate(view_names)},
+        "depths": {n: depths[v] for v, n in enumerate(view_names)},
+        "intrs": {n: intrs[v] for v, n in enumerate(view_names)},
+        "extrs": {n: extrs[v] for v, n in enumerate(view_names)},
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scene", type=Path, required=True, help="COLMAP sparse model dir (undistorted)")
+    ap.add_argument("--images", type=Path, required=True)
+    ap.add_argument("--depths", type=Path, default=Path("."))
+    ap.add_argument("--manifest", type=Path, required=True)
+    ap.add_argument("--out-prefix", type=Path, required=True)
+    ap.add_argument("--mode", choices=["multiview", "monocular"], required=True)
+    ap.add_argument("--target-radius", type=float, default=6.3)
+    ap.add_argument("--no-normalize", action="store_true")
+    ap.add_argument("--allow-zero-depth", action="store_true")
+    ap.add_argument("--num-queries", type=int, default=384)
+    args = ap.parse_args()
+
+    cameras = load_colmap_cameras(args.scene)
+    by_name = {c["name"]: c for c in cameras}
+    rows = read_manifest(args.manifest)
+    rgbs, depths, intrs, extrs = assemble(rows, args.images, args.depths, by_name, args.allow_zero_depth)
+
+    scale = 1.0
+    if not args.no_normalize:
+        scale = normalization_scale(extrs, args.target_radius)
+    qp = sample_query_points(depths, intrs, extrs, count=args.num_queries)
+    depths, extrs, qp = apply_scale(depths, extrs, qp, scale)
+
+    report = validate_bundle(rgbs, depths, intrs, extrs, qp)
+    report.update({"mode": args.mode, "normalization_scale": scale,
+                   "note": "monocular mode is pipeline validation only, not dynamic multi-view tracking"
+                   if args.mode == "monocular" else "synchronized multi-view scene"})
+    np.savez(args.out_prefix.with_suffix(".npz"), rgbs=rgbs, depths=depths,
+             intrs=intrs, extrs=extrs, query_points=qp)
+    view_names = [f"view{v}" for v in range(rgbs.shape[0])]
+    with open(args.out_prefix.with_suffix(".pkl"), "wb") as f:
+        pickle.dump(bundle_to_scene_pkl(rgbs, depths, intrs, extrs, view_names), f)
+    args.out_prefix.with_suffix(".json").write_text(json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

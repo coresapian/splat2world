@@ -31,6 +31,26 @@ dependency, missing input, or empty fusion raises and fails the stage.
 Output: a single triangle mesh PLY at --output (the file the
 orchestrator exports as geometry/high_quality_mesh.ply), plus a JSON
 record at <output>.json with the fusion settings and counts.
+
+Intermediates are saved as well, not discarded (David 2026-12-02):
+every per-view intermediate the fusion computes is written to the
+depth directory (default <output directory>/depths, override with
+--depth-dir), one set per view, named after the view's image:
+  <stem>.depth.npy         masked depth actually fused (float32,
+                           invalid pixels 0, exactly the array that
+                           goes into the TSDF volume)
+  <stem>.depth_raw.npy     expected depth before opacity masking
+  <stem>.opacity.npy       accumulated opacity per pixel (float32)
+  <stem>.valid.npy         boolean mask: opacity >= threshold and
+                           depth > 0
+  index.json               per-view image name, file names, image
+                           size, intrinsic matrix K, world-to-camera
+                           matrix, valid-pixel fraction, plus the
+                           fusion settings the maps were made with
+These maps are what downstream stages (for example the MVTracker
+adapter) consume, so a fusion never has to be re-rendered just to
+recover them. Saving can be turned off only explicitly, with
+--no-save-intermediates.
 """
 
 from __future__ import annotations
@@ -195,6 +215,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--opacity-threshold", type=float, default=0.5)
     parser.add_argument("--voxel-length", type=float, default=0.0,
                         help="0 = derive from measured scene extent")
+    parser.add_argument("--depth-dir", type=Path, default=None,
+                        help="where per-view intermediates are saved "
+                             "(default: <output directory>/depths)")
+    parser.add_argument("--no-save-intermediates", action="store_true",
+                        help="do not save per-view depth/opacity/mask maps")
     args = parser.parse_args(argv)
 
     import numpy as np
@@ -236,6 +261,14 @@ def main(argv: list[str] | None = None) -> int:
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.NoColor,
     )
 
+    save_intermediates = not args.no_save_intermediates
+    depth_dir = args.depth_dir or (args.output.parent / "depths")
+    if save_intermediates:
+        depth_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[tsdf_mesh] saving per-view intermediates to {depth_dir}",
+              flush=True)
+    intermediate_index = []
+
     masked_pixels = 0
     total_pixels = 0
     # No gradients are ever used: without no_grad, autograd keeps
@@ -263,12 +296,36 @@ def main(argv: list[str] | None = None) -> int:
             )
             # "ED" renders expected depth in the colour channels and the
             # accumulated opacity in alphas.
-            depth = _colours[0, ..., 0].detach().cpu().numpy()
-            opacity = alphas[0, ..., 0].detach().cpu().numpy()
-            valid = (opacity >= args.opacity_threshold) & (depth > 0.0)
+            depth_raw = _colours[0, ..., 0].detach().cpu().numpy().astype(np.float32)
+            opacity = alphas[0, ..., 0].detach().cpu().numpy().astype(np.float32)
+            valid = (opacity >= args.opacity_threshold) & (depth_raw > 0.0)
             masked_pixels += int((~valid).sum())
             total_pixels += int(valid.size)
-            depth = np.where(valid, depth, 0.0).astype(np.float32)
+            depth = np.where(valid, depth_raw, 0.0).astype(np.float32)
+
+            if save_intermediates:
+                stem = Path(view["name"]).stem
+                files = {
+                    "depth": f"{stem}.depth.npy",
+                    "depth_raw": f"{stem}.depth_raw.npy",
+                    "opacity": f"{stem}.opacity.npy",
+                    "valid": f"{stem}.valid.npy",
+                }
+                np.save(depth_dir / files["depth"], depth)
+                np.save(depth_dir / files["depth_raw"], depth_raw)
+                np.save(depth_dir / files["opacity"], opacity)
+                np.save(depth_dir / files["valid"], valid)
+                intermediate_index.append(
+                    {
+                        "image": view["name"],
+                        "files": files,
+                        "width": view["width"],
+                        "height": view["height"],
+                        "K": view["K"].tolist(),
+                        "world_to_cam": view["world_to_cam"].tolist(),
+                        "valid_fraction": float(valid.mean()),
+                    }
+                )
 
             depth_image = o3d.geometry.Image(depth)
             extrinsic = np.eye(4)
@@ -321,7 +378,29 @@ def main(argv: list[str] | None = None) -> int:
         "face_count": faces,
         "depth_renderer": "gsplat (expected depth + accumulated opacity)",
         "fusion": "Open3D ScalableTSDFVolume",
+        "intermediates_saved": save_intermediates,
+        "depth_dir": str(depth_dir) if save_intermediates else None,
+        "intermediate_views": len(intermediate_index) if save_intermediates else 0,
     }
+    if save_intermediates:
+        index_path = depth_dir / "index.json"
+        index_path.write_text(
+            json.dumps(
+                {
+                    "depth_renderer": "gsplat (expected depth + accumulated opacity)",
+                    "opacity_threshold": args.opacity_threshold,
+                    "image_scale_factor": args.image_scale_factor,
+                    "scene_extent": extent,
+                    "voxel_length": voxel_length,
+                    "views": intermediate_index,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(f"[tsdf_mesh] intermediate index written to {index_path}",
+              flush=True)
     record_path = args.output.with_suffix(args.output.suffix + ".json")
     record_path.write_text(json.dumps(record, indent=2) + "\n",
                            encoding="utf-8")
