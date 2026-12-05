@@ -30,7 +30,7 @@ from validate import (  # noqa: E402
     WARN,
     count_colmap_registered_images,
     main,
-    parse_glb_header,
+    parse_glb_mesh_counts,
     parse_ply_header,
     validate_run,
 )
@@ -54,9 +54,36 @@ def write_ply(path: Path, vertices: int, faces: int = 0, total_bytes: int = 2048
 
 
 def write_glb(path: Path, total_bytes: int = 4096, version: int = 2) -> None:
-    header = b"glTF" + struct.pack("<II", version, total_bytes)
+    """A structurally valid GLB padded to total_bytes with its BIN chunk.
+
+    Since the 2026-12-04 audit, validate.py's collision check grades
+    the full GLB structure (declared length, JSON chunk, mesh
+    counts), so a header-plus-padding file no longer passes.
+    """
+    document = {
+        "asset": {"version": "2.0"},
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "accessors": [{"count": 3}, {"count": 3}],
+    }
+    json_chunk = json.dumps(document).encode("utf-8")
+    json_chunk += b" " * (-len(json_chunk) % 4)
+    bin_len = total_bytes - (12 + 8 + len(json_chunk) + 8)
+    if bin_len < 0:
+        raise ValueError("total_bytes too small for a valid GLB fixture")
+    data = b"".join(
+        [
+            b"glTF",
+            struct.pack("<II", version, total_bytes),
+            struct.pack("<I", len(json_chunk)),
+            b"JSON",
+            json_chunk,
+            struct.pack("<I", bin_len),
+            b"BIN\x00",
+            b"\x00" * bin_len,
+        ]
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(header + b"\x00" * (total_bytes - len(header)))
+    path.write_bytes(data)
 
 
 def write_mesh_glb(path: Path, vertex_count: int, face_count: int) -> None:
@@ -258,13 +285,25 @@ class ParserTests(unittest.TestCase):
             path.write_bytes(b"not a ply file at all")
             self.assertIsNone(parse_ply_header(path))
 
-    def test_parse_glb_header(self):
+    def test_parse_glb_mesh_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "a.glb"
             write_glb(path, total_bytes=2048)
-            header = parse_glb_header(path)
-            self.assertEqual(header["version"], 2)
-            self.assertEqual(header["length"], 2048)
+            counts = parse_glb_mesh_counts(path)
+            self.assertEqual(counts["vertices"], 3)
+            self.assertEqual(counts["faces"], 1)
+            self.assertEqual(counts["declared_length"], 2048)
+            self.assertEqual(counts["file_size"], 2048)
+
+    def test_header_only_glb_is_rejected(self):
+        # The pre-audit collision check accepted any file with the
+        # glTF magic, version 2 and 1024+ bytes; a header followed
+        # by zero padding must not parse as a mesh GLB.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.glb"
+            path.write_bytes(
+                b"glTF" + struct.pack("<II", 2, 2048) + b"\x00" * 2036)
+            self.assertIsNone(parse_glb_mesh_counts(path))
 
     def test_count_colmap_registered_images(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -743,6 +782,71 @@ class CliTests(unittest.TestCase):
             self.assertTrue(payload["checks"])
 
 
+
+
+class Audit2026Tests(unittest.TestCase):
+    """Regression tests for the 2026-12-04 full code audit."""
+
+    def test_non_finite_metadata_fails_metadata_check_not_crashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            (output_dir / "metadata.json").write_text(
+                '{"iterations": NaN, "dry_run": false}')
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "metadata"), FAIL)
+
+    def test_boolean_stage_duration_does_not_satisfy_required_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = dict(good_metadata()["stage_durations_seconds"])
+            durations["fastergs_train"] = True
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(
+                    stage_durations_seconds=durations))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "training_completion"), FAIL)
+
+    def test_boolean_vram_peak_is_not_a_number(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp),
+                metadata=good_metadata(vram={"available": True, "peak_mib": True}))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "vram_peak"), WARN)
+
+    def test_registration_over_100_percent_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            sparse = work_dir / "scene" / "sparse" / "0" / "images.txt"
+            lines = []
+            for index in range(61):  # 61 registered of 60 frames = 101.7 percent
+                lines.append(f"{index + 1} 1 0 0 0 0 0 0 1 frame_{index:06d}.jpg")
+                lines.append("")
+            sparse.write_text("\n".join(lines))
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "colmap_registration"), FAIL)
+
+    def test_header_only_collision_glb_fails_check_8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            collision = output_dir / "geometry" / "collision_mesh.glb"
+            collision.write_bytes(
+                b"glTF" + struct.pack("<II", 2, 4096) + b"\x00" * 4084)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "collision_mesh"), FAIL)
+
+    def test_plywood_is_not_a_ply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.ply"
+            path.write_bytes(b"plywood\nelement vertex 5\nend_header\n")
+            self.assertIsNone(parse_ply_header(path))
+
+    def test_segmentation_object_must_parse_as_ply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp))
+            (output_dir / "segmentation" / "object_1.ply").write_bytes(
+                b"this is not a ply")
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), FAIL)
 
 
 class ReviewRemediationP2Tests(unittest.TestCase):

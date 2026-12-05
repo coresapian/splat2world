@@ -12,6 +12,15 @@
 3. 16 GB VRAM compatibility
 4. Segmented + collision-ready hybrid output (high-quality mesh + photoreal splat)
 
+> **Status note (2026-12-04 audit):** this is the design plan the
+> pipeline was built from, not a description of the shipped system.
+> One requirement was deliberately not built: the automatic fallback
+> to Hierarchical 3DGS chunking when the VRAM budget is exceeded
+> (mentioned in several places below). The shipped pipeline
+> monitors VRAM and records the peak in `metadata.json`; it does not
+> switch trainers (see USAGE.md). Where this plan and the
+> code disagree, the code and USAGE.md win.
+
 ---
 
 ## 1. Executive Summary
@@ -162,9 +171,9 @@ python tsdf_mesh.py --splat <model_path>/final.ply --scene <undistorted_scene> -
 ```bash
 splat-transform scene.ply \
   --filter-cluster --seed-pos 0,1.6,0 \
-  output.voxel.json \
   --voxel-external-fill --voxel-carve \
-  --collision-mesh smooth
+  --collision-mesh smooth \
+  output.voxel.json
 ```
 
 ### Stage 7: Hybrid Deployment

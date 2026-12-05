@@ -8,13 +8,17 @@
 #   only under /scenes/, whose payloads are already-compressed splat
 #   and mesh data.
 # - /assets/ is Vite content-hashed, so it is cached immutably.
-# - metadata.json under /scenes/ is denied: a run's metadata records
-#   the training machine's absolute paths (input, output_dir,
-#   segmentation config and data root, API URL), which are local
-#   bookkeeping, not public content. The viewer itself only fetches
-#   metadata.json for a scene folder it was given; that still works
-#   for the sample and for direct file URLs, and scene folders keep
-#   working for splat/mesh/collision files.
+# - metadata.json is denied at any path (see the location below):
+#   a run's metadata records the training machine's absolute paths
+#   (input, output_dir, segmentation config and data root, API URL),
+#   which are local bookkeeping, not public content. The cost of
+#   that choice, stated plainly: the viewer fetches metadata.json
+#   for every folder scene, so for scenes served from /scenes/ its
+#   metadata features - the seed_pos spawn and the metadata
+#   Gaussian-count fallback - never work on this deployment; the
+#   spawn falls back to the splat bounding box. That trade was
+#   accepted here; the viewer code is unchanged, and scenes served
+#   any other way keep their metadata.
 # - Security headers are set per server; locations that declare
 #   their own add_header repeat them, because nginx drops inherited
 #   add_header values in a location that has any of its own.
@@ -41,6 +45,9 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "same-origin" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    server_tokens off;
 
     # Deny hidden files/dirs (.git, .env, ...)
     location ~ /\. {
@@ -48,7 +55,9 @@ server {
     }
 
     # Run metadata is not public content (see the header notes).
-    location ~ ^/scenes/(.*/)?metadata\.json$ {
+    # Any prefix, not just /scenes/: a run folder exposed under a
+    # different prefix must not leak its metadata either.
+    location ~ /metadata\.json$ {
         deny all;
     }
 
@@ -58,6 +67,8 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
     }
 
     # Vite build output: content-hashed file names, immutable.
@@ -67,6 +78,8 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
     }
 
     # Real splat2world run outputs land here, one folder per run:
@@ -74,10 +87,15 @@ server {
     location /scenes/ {
         try_files $uri =404;
         gzip off;
-        add_header Cache-Control "public, max-age=2592000";
+        # Private and short-lived: scene files are re-generated
+        # in place under fixed names, so a 30-day public cache
+        # served the previous run's scene after a re-run.
+        add_header Cache-Control "private, max-age=3600";
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
     }
 
     location / {
@@ -103,12 +121,15 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header Referrer-Policy "same-origin" always;
     add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    server_tokens off;
 
     location ~ /\. {
         deny all;
     }
 
-    location ~ ^/scenes/(.*/)?metadata\.json$ {
+    location ~ /metadata\.json$ {
         deny all;
     }
 
@@ -118,6 +139,8 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
     }
 
     location /assets/ {
@@ -126,15 +149,22 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
     }
 
     location /scenes/ {
         try_files $uri =404;
         gzip off;
-        add_header Cache-Control "public, max-age=2592000";
+        # Private and short-lived: scene files are re-generated
+        # in place under fixed names, so a 30-day public cache
+        # served the previous run's scene after a re-run.
+        add_header Cache-Control "private, max-age=3600";
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "same-origin" always;
         add_header X-Frame-Options "SAMEORIGIN" always;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
     }
 
     location / {

@@ -1,7 +1,8 @@
-# MVTracker adapter — prep notes (2026-12-02, uncommitted, for review)
+# MVTracker adapter — notes (2026-12-02; committed 2026-12-04 in the MVTracker merge)
 
-New files, nothing else in this repo changed:
+Files added by this work, all committed:
 - `mvtracker_adapter.py` — data conversion only, no model code, no inference.
+- `mvtracker_capture.py` — multi-view capture ingest (see the capture section below).
 
 ## What it does
 Converts a calibrated splat2world scene into MVTracker's input formats:
@@ -15,14 +16,15 @@ Cameras come from the undistorted COLMAP sparse model via pycolmap
 (PINHOLE only, same rule as `tsdf_mesh.py`). Grouping of images into
 views x frames is explicit in a manifest CSV: `frame,view,image,depth`.
 
-## Depth is a required input, and this repo does not save it
+## Depth is a required input
+(Superseded by the 2026-12-02 update below: `tsdf_mesh.py` now saves
+its per-view depth maps by default, and this adapter consumes them.)
 `tsdf_mesh.py` renders expected depth + opacity from the trained splat
-with gsplat (`render_mode="ED"`, opacity threshold 0.5) and integrates
-it immediately; the maps are never written to disk. Before this adapter
-can run on a real splat2world scene, that render step must save its
-depth maps (one `.npy` per image). The adapter refuses rows with no
-depth file unless `--allow-zero-depth` is passed for a structural dry
-check — it does not invent depth.
+with gsplat (`render_mode="ED"`, opacity threshold 0.5); the maps are
+saved to the depths directory beside the mesh, with an `index.json`
+naming each view's files. The adapter refuses rows with no depth file
+unless `--allow-zero-depth` is passed for a structural dry check —
+it does not invent depth.
 
 ## Monocular limitation, stated plainly
 A splat2world iPhone capture is one moving camera, so V=1. MVTracker
@@ -93,7 +95,7 @@ motion-control rig. Two real routes, with different validity:
   use proposed for MVTracker here.
 
 ## Capture methods implemented (2026-12-02)
-mvtracker_capture.py (same repo, untracked, for review):
+mvtracker_capture.py (same repo, committed):
 - simultaneous: aligns N camera frame folders on one timeline via
   explicit offsets or a detected sync flash (largest mean-brightness
   jump per feed, series saved as brightness_view<N>.npy). Outputs

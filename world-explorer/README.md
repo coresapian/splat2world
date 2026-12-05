@@ -10,11 +10,14 @@ npm run dev      # http://localhost:5173/
 npm run build    # static production build in dist/
 ```
 
+The Vite dev and preview servers bind 0.0.0.0, so while they run the
+page is reachable from the whole local network, not just localhost.
+
 ## Open a scene
 
 - No parameter: bundled real sample (see `public/sample/manifest.json`).
 - `?scene=<folder>` — folder served next to the app / at that URL, expected layout:
-  `visuals/scene.ply`, `geometry/high_quality_mesh.glb`, `geometry/collision_mesh.glb`, `metadata.json` (mesh, collision and metadata are optional; splat is required).
+  `visuals/scene.spz` (loaded first; `visuals/scene.ply` is the fallback), `geometry/high_quality_mesh.glb`, `geometry/collision_mesh.glb`, `metadata.json` (mesh, collision and metadata are optional; splat is required).
   Example for a splat2world run copied or symlinked into `public/runs/smoke/`:
   `http://localhost:5173/?scene=runs/smoke/`
 - `?scene=<file.ply|file.ksplat|file.splat|file.spz|file.sog|file.rad>` — load that splat file directly. For a chunked RAD file, add `&paged=1` to stream it with paged level of detail (see Web delivery formats below).
@@ -22,7 +25,7 @@ npm run build    # static production build in dist/
 
 ## Controls
 
-Click the world to lock the pointer. Mouse look, W A S D move, Space / Control up/down in fly mode, Shift fast, mouse wheel changes base speed.
+Click the world to lock the pointer. Mouse look, W A S D move, Space / Control (or E / Q, PgUp / PgDn) up/down in fly mode, Shift fast, mouse wheel or + / - / R changes base speed.
 Keys/buttons: F fly/walk, M mesh overlay, N wireframe, B splat on/off.
 
 ## Stack (all prebuilt libraries, versions as installed)
@@ -34,11 +37,11 @@ Keys/buttons: F fly/walk, M mesh overlay, N wireframe, B splat on/off.
 
 Switched 2026-11-30 on the research/coordinator pick: @mkkellogg/gaussian-splats-3d was dropped (dormant, last publish January 2025, its README points users to Spark, no streamed level of detail). The first version ran on it and passed the same headless check; the Spark version is the current one.
 
-Scene folders also accept a compressed version with no code change: if visuals/scene.ply fails to load, the app tries visuals/scene.spz, then scene.splat, then scene.ksplat through the same ?scene= parameter. Raw .ply is about 250 MB per million splats; .spz is roughly 10x smaller (convert offline with the splat-transform tool).
+Scene folders load in a fixed order through the same ?scene= parameter: `visuals/scene.spz` first (Spark reads it natively and it is roughly 10x smaller), then `visuals/scene.ply`, `scene.splat`, and `scene.ksplat` as fallbacks. Raw .ply is about 250 MB per million splats; convert offline with the splat-transform tool to make the .spz web copy.
 
 ## Web delivery formats (hybrid, adopted 2026-11-30)
 
-- **Default web copy: SPZ.** Scene folders fall back to `visuals/scene.spz` automatically when the PLY fails to load (see above); convert offline with the splat-transform tool.
+- **Default web copy: SPZ.** Scene folders load `visuals/scene.spz` first and fall back to the PLY (see above); convert offline with the splat-transform tool.
 - **Large scenes (over 2,000,000 Gaussians): RAD with paged streaming.** Load the chunked RAD file directly and add `&paged=1`, e.g. `?scene=<file.rad>&paged=1`. The bundle is a small header `.rad` plus `.radc` chunk files and must be served over HTTP with range-request support (the Vite dev server does this natively). Build the RAD from the scene PLY with Spark's own `build-lod` tool (`--quality --rad-chunked`).
 - Single-file `.sog` also loads directly, but SOG is not a delivery format we generate (quality, below). Streamed SOG (`lod-meta.json` bundles) is not supported by Spark 2.4.0 at all, so the loader does not accept `.json` scene files.
 
@@ -53,7 +56,7 @@ App exposes `window.__worldExplorer = { THREE, scene, camera, renderer, sparkRen
 Movement is imported from `src/movement.js`:
 
 ```
-createMovement({ scene, camera, renderer, domElement, getCollisionMesh, getHighQualityMesh, spawn, eyeHeight })
+createMovement({ camera, domElement, getCollisionMesh, getHighQualityMesh, spawn, eyeHeight })
   -> { update(dt), setMode('fly'|'walk'), getMode(), setSpeed(m), getSpeed(), dispose(), controls }
 ```
 
@@ -72,6 +75,16 @@ Note: the library author's demo-data zip at projects.markkellogg.org was downloa
 - A real splat2world run output (none existed on ai-gpu at build time: no output-smoke/ or output-full/ yet). The folder layout above follows the task spec.
 - Pointer-lock movement feel and walk-mode ground following on a real collision mesh (no GLB in the sample; mesh toggles disable themselves when no mesh loads).
 - Performance on the large outdoor village scene.
+
+## Deployment note
+
+Behind `deploy/world-explorer.nginx`, `metadata.json` is denied at
+any path (it records the training machine's absolute paths). For
+scenes served from `/scenes/` on that deployment, the viewer's
+metadata features - the `seed_pos` spawn and the metadata
+Gaussian-count fallback - therefore never apply; the spawn falls
+back to the splat bounding box. Scenes served any other way are
+unaffected.
 
 ## Dependency note
 

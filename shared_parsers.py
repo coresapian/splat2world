@@ -24,6 +24,7 @@ to prevent.
 from __future__ import annotations
 
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -44,8 +45,11 @@ def glb_header_json(path: Path):
     read at all.
     """
     path = Path(path)
-    file_size = path.stat().st_size
     with open(path, "rb") as handle:
+        # Size from the open handle: a stat taken before the open
+        # could describe a different file if the path was replaced
+        # in between (audit S4).
+        file_size = os.fstat(handle.fileno()).st_size
         header = handle.read(20)
         if len(header) < 20:
             raise ValueError(f"GLB file is truncated (under 20 bytes): {path}")
@@ -96,6 +100,12 @@ def glb_first_primitive_counts(document, path: Path) -> tuple[int, int]:
             f"GLB has no readable first mesh primitive with POSITION and "
             f"index accessors: {path}: {error}"
         ) from None
+    for _label, _count in (("vertex", vertex_count), ("index", index_count)):
+        if isinstance(_count, bool) or not isinstance(_count, int) or _count < 0:
+            raise ValueError(
+                f"GLB {_label} accessor count is not a non-negative "
+                f"integer ({_count!r}): {path}"
+            )
     if primitive.get("mode", 4) != 4:
         raise ValueError(
             f"GLB first primitive is not triangles (mode "
@@ -135,7 +145,13 @@ def images_txt_header_count(images_txt: Path) -> int:
         stripped = line.strip()
         if stripped.startswith("# Number of images:"):
             rest = stripped[len("# Number of images:"):].strip()
-            return int(rest.split(",", 1)[0].strip().split()[0])
+            tokens = rest.split(",", 1)[0].strip().split()
+            if not tokens:
+                raise ValueError(
+                    f"COLMAP images.txt '# Number of images:' header "
+                    f"line has no count: {images_txt}"
+                )
+            return int(tokens[0])
     raise ValueError(
         f"COLMAP images.txt has no '# Number of images:' header line: "
         f"{images_txt}"
@@ -147,7 +163,9 @@ def images_txt_entry_count(images_txt: Path) -> int:
 
     Format: comment lines start with '#'; each image takes two
     lines (the image line, then its points line, which may be
-    empty). Raises OSError when the file cannot be read.
+    empty). Raises OSError when the file cannot be read, and
+    ValueError when a '# Number of images:' header count is
+    present and disagrees with the counted entries.
     """
     lines = images_txt.read_text(
         encoding="utf-8", errors="replace").splitlines()
@@ -160,4 +178,24 @@ def images_txt_entry_count(images_txt: Path) -> int:
             continue
         count += 1
         index += 1  # skip the points line for this image
+    # Cross-check against the file's own header count when one is
+    # present: the two counting rules must agree, and a disagreement
+    # means the file does not follow the two-lines-per-image format
+    # this counter assumes (audit S3).
+    header_count = None
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("# Number of images:"):
+            tokens = stripped[len("# Number of images:"):].strip().split(",", 1)[0].strip().split()
+            if tokens:
+                try:
+                    header_count = int(tokens[0])
+                except ValueError:
+                    header_count = None
+            break
+    if header_count is not None and header_count != count:
+        raise ValueError(
+            f"COLMAP images.txt entry count {count} disagrees with "
+            f"its header count {header_count}: {images_txt}"
+        )
     return count

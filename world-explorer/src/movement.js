@@ -51,6 +51,7 @@ export function createMovementController(options = {}) {
   let groundMeshes = [];
   let collisionRoot = null;
   let groundRoot = null;
+  let cachedBox = null; // combined bounds of the active meshes (B1)
   let disposed = false;
   let testMode = false;
 
@@ -76,8 +77,20 @@ export function createMovementController(options = {}) {
   function setCollisionMesh(root) {
     collisionRoot = root || null;
     collisionMeshes = prepareCollisionObject(root);
+    cachedBox = null;
   }
-  function setGroundMesh(root) { groundRoot = root || null; groundMeshes = prepareCollisionObject(root); }
+  function setGroundMesh(root) { groundRoot = root || null; groundMeshes = prepareCollisionObject(root); cachedBox = null; }
+  // The combined scene box, computed once per mesh set. groundHitAt
+  // is called up to three times per frame in walk mode; rebuilding
+  // the box with expandByObject over every mesh on every call made
+  // the BVH fast raycast pointless.
+  function sceneBox() {
+    if (cachedBox) return cachedBox;
+    const box = new THREE.Box3();
+    activeMeshes().forEach((m) => box.expandByObject(m));
+    cachedBox = box;
+    return box;
+  }
   if (collisionMesh) setCollisionMesh(collisionMesh);
   if (groundMesh) setGroundMesh(groundMesh);
   // App chat passes lazy getters (meshes finish loading in parallel with the splat).
@@ -91,8 +104,7 @@ export function createMovementController(options = {}) {
   function groundHitAt(x, z, fromY) {
     const meshes = activeMeshes();
     if (!meshes.length) return null;
-    const box = new THREE.Box3();
-    meshes.forEach((m) => box.expandByObject(m));
+    const box = sceneBox();
     const top = fromY !== undefined ? fromY : box.max.y + 1;
     raycaster.set(new THREE.Vector3(x, top, z), new THREE.Vector3(0, -1, 0));
     raycaster.far = top - box.min.y + 2;
@@ -124,8 +136,7 @@ export function createMovementController(options = {}) {
     const meshes = activeMeshes();
     camera.position.copy(spawnPos);
     if (!meshes.length) return camera.position;
-    const box = new THREE.Box3();
-    meshes.forEach((m) => box.expandByObject(m));
+    const box = sceneBox();
     const insideXZ = spawnPos.x >= box.min.x && spawnPos.x <= box.max.x && spawnPos.z >= box.min.z && spawnPos.z <= box.max.z;
     const hit = insideXZ ? groundHitAt(spawnPos.x, spawnPos.z) : null;
     if (!hit) {
@@ -134,7 +145,7 @@ export function createMovementController(options = {}) {
       const centreHit = groundHitAt(c.x, c.z);
       const size = box.getSize(new THREE.Vector3());
       camera.position.set(c.x, centreHit ? centreHit.point.y + Math.max(eye, size.y * 0.1, 5) : box.max.y + 5, c.z);
-    } else if (mode === 'walk') {
+    } else if (mode === 'walk' && hit.normalY >= minGroundNormalY) {
       camera.position.y = hit.point.y + eye;
     }
     velocity.set(0, 0, 0);
@@ -150,6 +161,10 @@ export function createMovementController(options = {}) {
   const _segPoint = new THREE.Vector3();
   const _triPoint = new THREE.Vector3();
   const _delta = new THREE.Vector3();
+  const _inv = new THREE.Matrix4();
+  const _localSeg = new THREE.Line3();
+  const _corrected = new THREE.Vector3();
+  const _original = new THREE.Vector3();
   function resolveCapsule() {
     const meshes = activeMeshes();
     if (!meshes.length) return;
@@ -160,9 +175,15 @@ export function createMovementController(options = {}) {
     for (const mesh of meshes) {
       const bvh = mesh.geometry.boundsTree;
       if (!bvh) continue;
-      // Work in the mesh's local space.
-      const inv = mesh.matrixWorld.clone().invert();
-      const localSeg = new THREE.Line3(_seg.start.clone().applyMatrix4(inv), _seg.end.clone().applyMatrix4(inv));
+      // Work in the mesh's local space. The push-out math treats the
+      // capsule radius as a local-space distance, which is exact
+      // only under uniform mesh scale; pipeline GLBs are unscaled,
+      // and a non-uniformly scaled collision mesh would need the
+      // radius scaled per axis (noted by the 2026-12-04 audit).
+      const inv = _inv.copy(mesh.matrixWorld).invert();
+      const localSeg = _localSeg;
+      localSeg.start.copy(_seg.start).applyMatrix4(inv);
+      localSeg.end.copy(_seg.end).applyMatrix4(inv);
       let depth = 0;
       _box.makeEmpty();
       _box.expandByPoint(localSeg.start); _box.expandByPoint(localSeg.end);
@@ -185,11 +206,11 @@ export function createMovementController(options = {}) {
       });
       if (depth > 0) {
         // Convert the corrected local segment start back to world and move the camera by the same offset.
-        const corrected = localSeg.start.clone().applyMatrix4(mesh.matrixWorld);
-        const original = _seg.start.clone();
+        const corrected = _corrected.copy(localSeg.start).applyMatrix4(mesh.matrixWorld);
+        const original = _original.copy(_seg.start);
         camera.position.add(corrected.sub(original));
-        _seg.start.copy(localSeg.start.clone().applyMatrix4(mesh.matrixWorld));
-        _seg.end.copy(localSeg.end.clone().applyMatrix4(mesh.matrixWorld));
+        _seg.start.copy(localSeg.start).applyMatrix4(mesh.matrixWorld);
+        _seg.end.copy(localSeg.end).applyMatrix4(mesh.matrixWorld);
       }
     }
   }
@@ -200,18 +221,25 @@ export function createMovementController(options = {}) {
     keys.add(e.code);
     // Speed keys: Equal/Minus and R — NOT KeyF: the app uses F for the fly/walk toggle
     // (coordinated app chat + movement chat, 2026-11-30). Wheel also changes speed.
-    if (e.code === 'KeyR' || e.code === 'Equal') baseSpeed = THREE.MathUtils.clamp(baseSpeed * 1.25, 0.5, 100);
-    if (e.code === 'Minus') baseSpeed = THREE.MathUtils.clamp(baseSpeed / 1.25, 0.5, 100);
+    // Like the wheel handler, they apply only while the pointer is
+    // locked (or in test mode): typing R into a form on the page
+    // must not silently change the fly speed.
+    if (controls?.isLocked || testMode) {
+      if (e.code === 'KeyR' || e.code === 'Equal') baseSpeed = THREE.MathUtils.clamp(baseSpeed * 1.25, 0.5, 100);
+      if (e.code === 'Minus') baseSpeed = THREE.MathUtils.clamp(baseSpeed / 1.25, 0.5, 100);
+    }
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault?.();
   };
   const onKeyUp = (e) => keys.delete(e.code);
+  const clearKeys = () => keys.clear();
   const onWheel = (e) => {
     if (!controls?.isLocked) return;
     baseSpeed = THREE.MathUtils.clamp(baseSpeed * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 0.5, 100);
   };
   const onClick = () => { if (controls && !controls.isLocked) controls.lock(); };
   const win = typeof window !== 'undefined' ? window : null;
-  if (win) { win.addEventListener('keydown', onKeyDown); win.addEventListener('keyup', onKeyUp); }
+  if (win) { win.addEventListener('keydown', onKeyDown); win.addEventListener('keyup', onKeyUp); win.addEventListener('blur', clearKeys); }
+  if (controls?.addEventListener) controls.addEventListener('unlock', clearKeys);
   if (domElement?.addEventListener) { domElement.addEventListener('wheel', onWheel, { passive: true }); domElement.addEventListener('click', onClick); }
 
   respawn();
@@ -223,7 +251,7 @@ export function createMovementController(options = {}) {
     const step = Math.min(dt, 0.05); // clamp tab-switch spikes
     const fwdInput = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
     const rightInput = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    const upInput = (keys.has('Space') || keys.has('KeyE') || keys.has('PageUp') ? 1 : 0) - (keys.has('KeyC') || keys.has('ControlLeft') || keys.has('KeyQ') || keys.has('PageDown') ? 1 : 0);
+    const upInput = (keys.has('Space') || keys.has('KeyE') || keys.has('PageUp') ? 1 : 0) - (keys.has('KeyC') || keys.has('ControlLeft') || keys.has('ControlRight') || keys.has('KeyQ') || keys.has('PageDown') ? 1 : 0);
     const fast = keys.has('ShiftLeft') || keys.has('ShiftRight');
     const speed = baseSpeed * (fast ? 4 : 1);
 
@@ -269,7 +297,7 @@ export function createMovementController(options = {}) {
   return {
     update,
     controls,
-    setMode(m) { mode = m === 'walk' ? 'walk' : 'fly'; if (mode === 'walk') { const h = groundHitAt(camera.position.x, camera.position.z); if (h) camera.position.y = h.point.y + eye; } },
+    setMode(m) { mode = m === 'walk' ? 'walk' : 'fly'; velocity.set(0, 0, 0); if (mode === 'walk') { const h = groundHitAt(camera.position.x, camera.position.z); if (h && h.normalY >= minGroundNormalY) camera.position.y = h.point.y + eye; } },
     getMode: () => mode,
     setCollisionMesh, setGroundMesh,
     setSpawn(pos, newEye) { spawnPos = toVec3(pos) || spawnPos; if (newEye) eye = newEye; },
@@ -283,12 +311,19 @@ export function createMovementController(options = {}) {
     getVelocity: () => velocity.clone(),
     // Test/debug hooks (also used by the headless test): simulate keys without a DOM.
     _setKeys(codes) { testMode = true; keys.clear(); codes.forEach((c) => keys.add(c)); },
+    _clearTestMode() { testMode = false; keys.clear(); },
     _groundHitAt: groundHitAt,
     dispose() {
       disposed = true;
-      if (win) { win.removeEventListener('keydown', onKeyDown); win.removeEventListener('keyup', onKeyUp); }
+      if (win) { win.removeEventListener('keydown', onKeyDown); win.removeEventListener('keyup', onKeyUp); win.removeEventListener('blur', clearKeys); }
+      if (controls?.removeEventListener) controls.removeEventListener('unlock', clearKeys);
       if (domElement?.removeEventListener) { domElement.removeEventListener('wheel', onWheel); domElement.removeEventListener('click', onClick); }
       controls?.dispose?.();
+      // Note: prepareCollisionObject's mutations (geometry.boundsTree,
+      // the accelerated raycast) are deliberately left in place: the
+      // geometries are owned by the caller's scene and are discarded
+      // with it; restoring the stock raycast here would need the
+      // original function kept per mesh.
     },
   };
 }

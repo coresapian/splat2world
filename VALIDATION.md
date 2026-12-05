@@ -23,7 +23,9 @@ dataset. Self generated test images and self generated test scenes do
 not count as validation evidence, ever.
 
 The first real capture for this harness is the published SplatScene
-sample training footage already in the repo working tree:
+sample training footage. It is not in this repository (`captures/`
+is git-ignored, and no copy is in the clone); it lives on the
+machine that runs the validation:
 
 ```
 captures/dji-mini4pro-video.mp4
@@ -656,10 +658,10 @@ and the rest of the verdict still stands.
 
 1. This document and `validate.py` are Phase 5's harness, proven by
    unit tests on fixture folders, including a failing fixture.
-2. The full pipeline has NOT been run end to end on the demo video.
-   No 4060 Ti machine is set up yet. The real end to end validation,
-   and any parameter tuning that follows from it, is still pending
-   that machine.
+2. The full pipeline has since been run end to end on the
+   4060 Ti machine (see SETUP.md's live-run record). This harness's
+   own graded run against the demo capture, and any parameter
+   tuning that follows from it, are recorded here when they happen.
 3. Dependencies settled: Phase 2's `vram` object (check 10),
    Phase 4's `quality_checks` object (check 11), and Phase 3's
    segmentation contract (check 9) are all integrated at their

@@ -15,7 +15,12 @@ type SceneCfg = { splat: string | null; splatFallbacks: string[]; mesh: string |
 // loader. Returns null for a rejected value.
 function safeSceneUrl(value: string | null): string | null {
   if (value === null || value === '') return value;
-  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(value.trim());
+  const trimmed = value.trim();
+  if (trimmed.startsWith('//') || trimmed.startsWith('\\')) {
+    console.warn('Ignoring protocol-relative URL:', value);
+    return null;
+  }
+  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
   if (scheme && scheme[1].toLowerCase() !== 'http' && scheme[1].toLowerCase() !== 'https') {
     console.warn('Ignoring URL with disallowed scheme:', value);
     return null;
@@ -27,7 +32,7 @@ async function resolveScene(): Promise<SceneCfg> {
   const scene = safeSceneUrl(params.get('scene'));
   const out: SceneCfg = { splat: safeSceneUrl(params.get('splat')), splatFallbacks: [], mesh: safeSceneUrl(params.get('mesh')), collision: safeSceneUrl(params.get('collision')), metadataUrl: null, label: '' };
   if (scene) {
-    if (/\.(ply|ksplat|splat|spz|sog|rad)$/i.test(scene)) { out.splat = scene; out.label = scene; }
+    if (/\.(ply|ksplat|splat|spz|sog|rad)$/i.test(scene.split(/[?#]/)[0])) { out.splat = scene; out.label = scene; }
     else {
       const base = scene.replace(/\/?$/, '/');
       // Web delivery order (measured, hybrid): .spz first - Spark
@@ -42,7 +47,10 @@ async function resolveScene(): Promise<SceneCfg> {
     }
   } else {
     try {
-      const m = await (await fetch('sample/manifest.json')).json();
+      const response = await fetch('sample/manifest.json');
+      if (!response.ok) throw new Error(`sample manifest: HTTP ${response.status}`);
+      const m = await response.json();
+      if (typeof m?.splat !== 'string' || !m.splat) throw new Error('sample manifest has no splat name');
       out.splat = 'sample/' + m.splat; out.label = m.label || m.splat; out.sampleNote = m.source;
     } catch { out.label = 'no scene'; }
   }
@@ -52,8 +60,44 @@ async function resolveScene(): Promise<SceneCfg> {
 const cfg = await resolveScene();
 $('h-scene').textContent = cfg.label + (cfg.sampleNote ? ` (${cfg.sampleNote})` : '');
 
-let metadata: any = null;
+interface SceneMetadata { gaussian_count?: number; seed_pos?: string | number[]; seed_position?: string | number[] }
+let metadata: SceneMetadata | null = null;
 if (cfg.metadataUrl) { try { metadata = await (await fetch(cfg.metadataUrl)).json(); } catch {} }
+
+function parseSeedPos(value: string | number[] | undefined): { x: number; y: number; z: number } | null {
+  // The pipeline writes seed_pos as an "x,y,z" string (the
+  // orchestrator's --seed-pos value); an array form is accepted too.
+  if (Array.isArray(value) && value.length >= 3) {
+    const [x, y, z] = value.map(Number);
+    return [x, y, z].every(Number.isFinite) ? { x, y, z } : null;
+  }
+  if (typeof value === 'string') {
+    const parts = value.split(',').map((p) => Number(p.trim()));
+    if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) {
+      return { x: parts[0], y: parts[1], z: parts[2] };
+    }
+  }
+  return null;
+}
+
+function isMesh(obj: THREE.Object3D): obj is THREE.Mesh {
+  return (obj as THREE.Mesh).isMesh === true;
+}
+
+function disposeObject(root: THREE.Object3D) {
+  root.traverse((o) => {
+    if (isMesh(o)) {
+      o.geometry?.dispose();
+      const material = o.material as THREE.Material | THREE.Material[];
+      if (Array.isArray(material)) material.forEach((m) => m.dispose());
+      else material?.dispose();
+    }
+  });
+}
+
+function errorMessage(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
 
 // --- three setup (glue only; rendering is three + Spark)
 const renderer = new THREE.WebGLRenderer({ antialias: false });
@@ -74,10 +118,22 @@ const setProgress = (pct: number, msg?: string) => { $('bar').style.width = pct 
 
 let highQualityMesh: THREE.Object3D | null = null, collisionMesh: THREE.Object3D | null = null;
 let splatMesh: SplatMesh | null = null;
-const api: any = { THREE, scene, camera, renderer, sparkRenderer: spark, splatMesh: null, get highQualityMesh() { return highQualityMesh; }, get collisionMesh() { return collisionMesh; },
-  setCollisionMesh(obj: THREE.Object3D | null) { if (collisionMesh && collisionMesh !== obj) scene.remove(collisionMesh); collisionMesh = obj; if (obj) { obj.visible = false; if (!obj.parent) scene.add(obj); } },
-  setHighQualityMesh(obj: THREE.Object3D | null) { if (highQualityMesh && highQualityMesh !== obj) scene.remove(highQualityMesh); highQualityMesh = obj; if (obj && !obj.parent) scene.add(obj); } };
-(window as any).__worldExplorer = api;
+interface WorldExplorerApi {
+  THREE: typeof THREE;
+  scene: THREE.Scene;
+  camera: THREE.Camera;
+  renderer: THREE.WebGLRenderer;
+  sparkRenderer: SparkRenderer;
+  splatMesh: SplatMesh | null;
+  readonly highQualityMesh: THREE.Object3D | null;
+  readonly collisionMesh: THREE.Object3D | null;
+  setCollisionMesh(obj: THREE.Object3D | null): void;
+  setHighQualityMesh(obj: THREE.Object3D | null): void;
+}
+const api: WorldExplorerApi = { THREE, scene, camera, renderer, sparkRenderer: spark, splatMesh: null, get highQualityMesh() { return highQualityMesh; }, get collisionMesh() { return collisionMesh; },
+  setCollisionMesh(obj: THREE.Object3D | null) { if (collisionMesh && collisionMesh !== obj) { scene.remove(collisionMesh); disposeObject(collisionMesh); } collisionMesh = obj; if (obj) { obj.visible = false; if (!obj.parent) scene.add(obj); } },
+  setHighQualityMesh(obj: THREE.Object3D | null) { if (highQualityMesh && highQualityMesh !== obj) { scene.remove(highQualityMesh); disposeObject(highQualityMesh); } highQualityMesh = obj; if (obj && !obj.parent) scene.add(obj); } };
+(window as unknown as { __worldExplorer: WorldExplorerApi }).__worldExplorer = api;
 
 const gltf = new GLTFLoader();
 async function loadGlb(url: string | null, isCollision: boolean): Promise<THREE.Object3D | null> {
@@ -87,11 +143,11 @@ async function loadGlb(url: string | null, isCollision: boolean): Promise<THREE.
     const obj = g.scene as THREE.Object3D;
     if (isCollision) { obj.visible = false; collisionMesh = obj; }
     else {
-      obj.traverse((o: any) => { if (o.isMesh) o.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, transparent: true, opacity: 0.35, wireframe: false }); });
+      obj.traverse((o) => { if (isMesh(o)) o.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, transparent: true, opacity: 0.35, wireframe: false }); });
       highQualityMesh = obj;
     }
     scene.add(obj); return obj;
-  } catch (e: any) { console.warn('GLB not loaded (optional):', url, e.message); return null; }
+  } catch (e) { console.warn('GLB not loaded (optional):', url, errorMessage(e)); return null; }
 }
 
 async function loadSplat(urls: string[]): Promise<SplatMesh> {
@@ -104,42 +160,75 @@ async function loadSplat(urls: string[]): Promise<SplatMesh> {
       // automatically but not .splat, so flip those 180 degrees around X to stand upright.
       if (/\.splat($|\?)/i.test(url)) mesh.rotation.x = Math.PI;
       scene.add(mesh);
-      await mesh.initialized;
+      try {
+        await mesh.initialized;
+      } catch (e) {
+        // A failed attempt must not stay in the scene: the fallback
+        // below adds a second mesh, and the failed one would keep
+        // rendering (or half-rendering) alongside it.
+        scene.remove(mesh);
+        (mesh as { dispose?: () => void }).dispose?.();
+        throw e;
+      }
       return mesh;
     } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error('no splat URL worked');
 }
 
-let movement: any;
+import type { MovementController } from './movement.js';
+
+let movement: MovementController;
+const meshButton = $('b-mesh') as HTMLButtonElement;
+const splatButton = $('b-splat') as HTMLButtonElement;
+function refreshMeshButtons() {
+  // Runs once the mesh loads have settled (and once on the failure
+  // path): before that, highQualityMesh/splatMesh do not yet say
+  // what loaded, and the buttons kept whatever state the page
+  // shipped with.
+  if (highQualityMesh) {
+    meshButton.textContent = 'Mesh (M)';
+    meshButton.disabled = false;
+    meshButton.classList.toggle('on', highQualityMesh.visible);
+  } else {
+    meshButton.textContent = 'Mesh (none loaded)';
+    meshButton.disabled = true;
+    ($('b-wire') as HTMLButtonElement).disabled = true;
+  }
+  splatButton.disabled = !splatMesh;
+  splatButton.classList.toggle('on', !!splatMesh?.visible);
+}
+
 try {
   const meshP = Promise.all([loadGlb(cfg.mesh, false), loadGlb(cfg.collision, true)]);
+  void meshP.then(refreshMeshButtons, refreshMeshButtons);
   splatMesh = await loadSplat([cfg.splat!, ...cfg.splatFallbacks].filter(Boolean));
   api.splatMesh = splatMesh;
   await meshP;
-  const count = (splatMesh.packedSplats as any)?.getNumSplats?.() || (splatMesh.splats as any)?.getNumSplats?.() || metadata?.gaussian_count;
+  const packed = splatMesh.packedSplats as { getNumSplats?: () => number } | undefined;
+  const unpacked = (splatMesh as { splats?: { getNumSplats?: () => number } }).splats;
+  const count = packed?.getNumSplats?.() || unpacked?.getNumSplats?.() || metadata?.gaussian_count;
   $('h-splats').textContent = count ? Number(count).toLocaleString() : 'unknown';
 
-  let spawn: any = null;
-  const seed = metadata?.seed_pos || metadata?.seed_position;
-  if (Array.isArray(seed)) spawn = { x: seed[0], y: seed[1], z: seed[2] };
-  else {
+  let spawn = parseSeedPos(metadata?.seed_pos ?? metadata?.seed_position);
+  if (!spawn) {
     try {
       const box = splatMesh.getBoundingBox(true);
       if (box && !box.isEmpty()) { const c = box.getCenter(new THREE.Vector3()); const size = box.getSize(new THREE.Vector3()); spawn = { x: c.x, y: box.max.y + Math.max(2, size.y * 0.25), z: c.z + Math.max(3, size.z * 0.25) }; camera.lookAt(c); }
     } catch {}
   }
-  movement = createMovement({ scene, camera, renderer, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn, eyeHeight: 1.6 } as any);
+  movement = createMovement({ camera, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn, eyeHeight: 1.6 });
   if (params.get('mode') === 'walk') movement.setMode('walk');
   $('loading').style.display = 'none';
-} catch (e: any) {
-  $('loadmsg').textContent = 'Failed to load splat: ' + e.message; $('clickToPlay').textContent = 'Check the ?scene= URL and browser console.'; console.error(e);
-  movement = createMovement({ scene, camera, renderer, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn: null, eyeHeight: 1.6 } as any);
+} catch (e) {
+  $('loadmsg').textContent = 'Failed to load splat: ' + errorMessage(e); $('clickToPlay').textContent = 'Check the ?scene= URL and browser console.'; console.error(e);
+  movement = createMovement({ camera, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn: null, eyeHeight: 1.6 });
+  refreshMeshButtons();
 }
 
-renderer.domElement.addEventListener('click', () => movement?.controls.lock());
+renderer.domElement.addEventListener('click', () => movement?.controls?.lock());
 
-function setWire(on: boolean) { highQualityMesh?.traverse((o: any) => { if (o.isMesh) o.material.wireframe = on; }); $('b-wire').classList.toggle('on', on); }
+function setWire(on: boolean) { highQualityMesh?.traverse((o) => { if (isMesh(o)) (o.material as THREE.MeshStandardMaterial).wireframe = on; }); $('b-wire').classList.toggle('on', on); }
 let wire = false;
 function toggleMode() { const m = movement.getMode() === 'fly' ? 'walk' : 'fly'; movement.setMode(m); $('h-mode').textContent = m; }
 ($('b-mode') as HTMLButtonElement).onclick = toggleMode;
@@ -152,7 +241,6 @@ addEventListener('keydown', (e) => {
   if (e.code === 'KeyN') ($('b-wire') as HTMLButtonElement).click();
   if (e.code === 'KeyB') ($('b-splat') as HTMLButtonElement).click();
 });
-if (!highQualityMesh) { $('b-mesh').textContent = 'Mesh (none loaded)'; ($('b-wire') as HTMLButtonElement).disabled = true; }
 
 // Demo fly-through (?demo=1): camera flies a slow circle around the scene centre without
 // pointer lock — for recordings and kiosk-style display. Normal control is unaffected.
@@ -162,11 +250,13 @@ if (demoMode && splatMesh) { try { const box = splatMesh.getBoundingBox(true); i
 if (params.get('wire') === '1' && highQualityMesh) { wire = true; setWire(true); }
 
 // In-page recording (?record=1&recordSeconds=18): captures the WebGL canvas itself
-// (captureStream + MediaRecorder) during the demo fly-through and downloads the clip.
+// (captureStream + MediaRecorder) and downloads the clip. It records whatever the
+// page is doing; add ?demo=1 to record the demo fly-through.
 // No operating-system screen permission needed. Canvas only — the HUD panel is DOM and
 // is not in the clip. Sets window.__recordState for automation to poll.
 if (params.get('record') === '1') {
-  const seconds = Math.min(60, Math.max(3, Number(params.get('recordSeconds') || 18)));
+  const parsedSeconds = Number(params.get('recordSeconds') ?? 18);
+  const seconds = Number.isFinite(parsedSeconds) ? Math.min(60, Math.max(3, parsedSeconds)) : 18;
   (window as any).__recordState = 'arming';
   setTimeout(() => {
     try {
@@ -182,6 +272,7 @@ if (params.get('record') === '1') {
         a.href = URL.createObjectURL(blob);
         a.download = 'world-explorer-clip.' + (type.includes('mp4') ? 'mp4' : 'webm');
         document.body.appendChild(a); a.click();
+        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 10_000);
         (window as any).__recordState = 'downloaded:' + blob.size;
       };
       rec.start(500);

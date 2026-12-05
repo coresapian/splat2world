@@ -62,6 +62,7 @@ time: which frame of which camera belongs to which output instant.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -72,7 +73,7 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
 def list_frames(feed_dir: Path) -> list[Path]:
     frames = sorted(p for p in Path(feed_dir).iterdir()
-                    if p.suffix.lower() in IMAGE_SUFFIXES)
+                    if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES)
     if not frames:
         raise ValueError(f"no image frames in {feed_dir}")
     return frames
@@ -92,24 +93,46 @@ def frame_brightness_series(frames: list[Path]) -> np.ndarray:
     return np.asarray(series, dtype=np.float32)
 
 
+FLASH_MIN_JUMP = 10.0  # mean-brightness points (0-255 scale)
+FLASH_MIN_RANGE_FRACTION = 0.25
+
+
 def detect_flash_frame(brightness: np.ndarray) -> tuple[int, float]:
     """Frame index of the largest positive brightness jump, and its
     size. A flash is a step up that (usually) steps back down; the
-    jump alone is the robust part, so that is what is detected."""
+    jump alone is the robust part, so that is what is detected.
+
+    The largest jump must clear a stated floor - at least
+    FLASH_MIN_JUMP brightness points and at least a quarter of the
+    feed's whole brightness range - or there is no flash in this
+    feed and ValueError is raised. Without the floor, a feed with
+    no flash at all (a slow brightness ramp) still produced a
+    confident "flash frame" and every feed was aligned on noise.
+    """
     if len(brightness) < 3:
         raise ValueError("feed too short to contain a sync flash")
     jumps = np.diff(brightness.astype(np.float64))
     idx = int(np.argmax(jumps))
-    return idx + 1, float(jumps[idx])
+    jump = float(jumps[idx])
+    threshold = max(
+        FLASH_MIN_JUMP,
+        FLASH_MIN_RANGE_FRACTION * float(brightness.max() - brightness.min()),
+    )
+    if jump < threshold:
+        raise ValueError(
+            f"no sync flash in feed: largest brightness jump {jump:.2f} "
+            f"is below the flash threshold {threshold:.2f}")
+    return idx + 1, jump
 
 
 def _write_outputs(out_dir: Path, rows, report):
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = out_dir / "manifest.csv"
-    with open(manifest, "w") as f:
-        f.write("frame,view,image,depth\n")
+    with open(manifest, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["frame", "view", "image", "depth"])
         for frame, view, image in rows:
-            f.write(f"{frame},{view},{image},\n")
+            writer.writerow([frame, view, image, ""])
     report_path = out_dir / "alignment_report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(f"[capture] manifest: {manifest} ({len(rows)} rows)")
@@ -128,7 +151,7 @@ def simultaneous(feed_dirs: list[Path], out_dir: Path,
     feeds = [list_frames(d) for d in feed_dirs]
     counts = [len(f) for f in feeds]
     intermediates = {"frame_counts": counts, "flash": [], "brightness_files": []}
-    sync_source = "explicit offsets"
+    sync_source = "explicit offsets" if offsets is not None else None
 
     if offsets is None:
         offsets = [0] * len(feeds)
@@ -147,8 +170,16 @@ def simultaneous(feed_dirs: list[Path], out_dir: Path,
             base = min(flashes)
             offsets = [f - base for f in flashes]
             sync_source = "sync flash"
+        else:
+            sync_source = "assumed zero offsets (no flash detection)"
     if len(offsets) != len(feeds):
         raise ValueError("offsets must match the number of feeds")
+    for v, offset in enumerate(offsets):
+        if offset < 0 or offset >= counts[v]:
+            raise ValueError(
+                f"offset for feed {v} is {offset}, outside "
+                f"[0, {counts[v]}): a negative offset would wrap "
+                "around the end of the feed and duplicate frames")
 
     usable = min(counts[v] - offsets[v] for v in range(len(feeds)))
     if usable <= 0:
@@ -185,6 +216,12 @@ def repeat_passes(pass_dirs: list[Path], out_dir: Path,
     recorded at a different frame rate or slightly different duration
     still maps move-start to move-start and move-end to move-end.
     """
+    if frames_out is not None and frames_out < 1:
+        raise ValueError(f"frames_out must be at least 1, got {frames_out}")
+    if trims is not None and len(trims) != len(pass_dirs):
+        raise ValueError(
+            f"trims needs one start:end entry per pass "
+            f"({len(trims)} given for {len(pass_dirs)} passes)")
     passes = []
     for i, d in enumerate(pass_dirs):
         frames = list_frames(d)
@@ -193,7 +230,7 @@ def repeat_passes(pass_dirs: list[Path], out_dir: Path,
             raise ValueError(f"trim {start}:{end} outside pass {i} ({len(frames)} frames)")
         passes.append(frames[start:end])
     lengths = [len(p) for p in passes]
-    T = frames_out or lengths[0]
+    T = frames_out if frames_out is not None else lengths[0]
     ref_len = lengths[0]
     skews = [abs(L - ref_len) / ref_len for L in lengths]
     worst = max(skews)
@@ -211,7 +248,6 @@ def repeat_passes(pass_dirs: list[Path], out_dir: Path,
             per_pass.append(src)
             rows.append((t, v, str(frames[src])))
         mapping.append(per_pass)
-    (out_dir / "pass_frame_mapping.json").parent.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "pass_frame_mapping.json").write_text(json.dumps(mapping) + "\n")
     report = {

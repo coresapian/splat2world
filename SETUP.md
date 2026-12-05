@@ -131,7 +131,9 @@ depths are fused with Open3D's scalable TSDF volume into the
 high-quality mesh. The stage script is `tsdf_mesh.py` in this
 repository; it writes `<model>/tsdf/mesh.ply`, which the orchestrator
 exports as `geometry/high_quality_mesh.ply`. Voxel length and
-truncation are derived from the measured scene extent (extent / 512,
+truncation are derived from the robust scene extent (camera centres
+plus the 1st-99th percentile range of opacity-filtered splat means,
+so one floater Gaussian cannot coarsen the grid; robust extent / 512,
 truncation 4x) unless `--tsdf-voxel-length` pins them, and the values
 used are recorded in a JSON file beside the mesh.
 
@@ -359,8 +361,8 @@ python -m unittest discover -s tests
 
 ## Final check
 
-With all four external tools in place (the GLB conversion needs no
-tool), first run the orchestrator in dry-run mode.
+With every required tool in place (sections 1 to 5; the GLB
+conversion needs no tool), first run the orchestrator in dry-run mode.
 It prints the full command for every stage and runs nothing, so you can
 check the paths and settings:
 
@@ -409,7 +411,7 @@ checks.
 | A segmentation run stops with a segmentation error naming `--segment` and a missing option | `--segment` was passed without all three VCAR inputs | Add `--vcar-dir`, `--vcar-config`, and `--vcar-data-root`; all three are required for a segmentation run |
 | The VCAR stage fails while the other stages worked | The SAM3 service is usually not running, or the configuration rows or data root do not match VCAR's formats | Start `sam3_segment_api.py` from the VCAR root and leave it running, check `--vcar-api-url` matches where it listens, and check the configuration and data root against section 7 |
 | CUDA out of memory during FasterGS training on the 16 GB card | The scene at the current image scale does not fit in 16 GB of video memory | Run again with a smaller `--image-scale-factor` value, for example `0.25` instead of the default `0.5`. A smaller value trains on smaller images, which uses less video memory. This is a parameter change, not a tool change. Reducing `--iterations` also shortens the run but does not fix the memory peak the same way |
-| `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 5 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
+| `metadata.json` shows `vram.available` as `false` | `nvidia-smi` was not found, failed, or reported no values during training; training itself was not affected | If you need the peak, confirm the verify command in section 6 works in the same terminal, or pass the correct program with `--nvidia-smi-bin`, then run again |
 | COLMAP finds too few camera poses | The frames do not overlap enough, or the video moved too fast or blurred | Re-capture with slower movement and more overlap. For a folder of separate photos, `--matcher exhaustive` can match more image pairs than the default sequential matcher |
 | The delivered mesh is missing pieces that were in the raw extraction, or stray fragments are still present | The mesh cleanup thresholds do not fit the scene | Check the `mesh_cleanup` key in `metadata.json` first: it records exactly what each rule removed and the thresholds used. Raise `--cleanup-outlier-sigma` or lower the component floors to keep more, tighten them to remove more, or use `--no-cleanup` to deliver the mesh exactly as extracted |
 | The collision mesh has holes or blocks a walkable area | The seed position or voxel size does not fit the scene | Check `--seed-pos` is a point inside the walkable space (default is `0,1.6,0`, eye height at the origin), and try a smaller `--voxel-size` for finer detail |

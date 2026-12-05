@@ -9,10 +9,10 @@ Run from the repo root with:  python -m unittest discover -s tests
 
 import json
 import sys
-from unittest import mock
 import tempfile
 import unittest
 import unittest.mock
+from unittest import mock
 from pathlib import Path
 
 # Make ``orchestrator`` importable both when this file lives in tests/
@@ -213,14 +213,14 @@ class TrainerCommandTests(unittest.TestCase):
             cfg = make_cfg(Path(tmp))
             text = fastergs_config_text(cfg)
             self.assertIn("TYPE: Colmap", text)
-            self.assertIn(f"PATH: {undistorted_dir(cfg)}", text)
+            self.assertIn(f'PATH: "{undistorted_dir(cfg)}"', text)
             self.assertIn("IMAGE_SCALE_FACTOR: 0.5", text)
             self.assertIn("TYPE: FasterGS", text)
             self.assertIn("ITERATIONS: 30000", text)
             self.assertIn("APPLY_PCA: false", text)
             self.assertIn("SAVE_FINAL_CHECKPOINT: true", text)
             self.assertIn("SAVE_TRAINING_STATE: true", text)
-            self.assertIn(f"PATH: {model_dir(cfg)}", text)
+            self.assertIn(f'PATH: "{model_dir(cfg)}"', text)
 
     def test_tsdf_command(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -363,7 +363,12 @@ class VramMonitorTests(unittest.TestCase):
 
         monitor = VramMonitor(poll_interval_seconds=0.01, sampler=sampler)
         monitor.start()
-        _time.sleep(0.08)
+        # Wait for the samples instead of sleeping a fixed 80 ms:
+        # the old version raced the scheduler and could flake on a
+        # loaded machine (audit T2).
+        deadline = _time.monotonic() + 5.0
+        while monitor.sample_count < 2 and _time.monotonic() < deadline:
+            _time.sleep(0.005)
         monitor.stop()
         self.assertTrue(monitor.available)
         self.assertEqual(monitor.peak_mib, 700)
@@ -670,7 +675,16 @@ def write_ply_fixture(path: Path, vertex_count: int, face_count: int = 0,
             "property list uchar int vertex_indices",
         ]
     lines.append("end_header")
-    path.write_bytes(("\n".join(lines) + "\n").encode("ascii") + b"fixture body\n")
+    header = ("\n".join(lines) + "\n").encode("ascii")
+    # A real body, sized to the header: since the 2026-12-04 audit
+    # the splat quality check verifies that a binary PLY's file size
+    # matches its header layout, so a header plus a placeholder line
+    # no longer passes as a complete file.
+    if ply_format == "ascii":
+        body = ("0 0 0\n" * vertex_count + "3 0 0 0\n" * face_count).encode("ascii")
+    else:
+        body = b"\x00" * (vertex_count * 12 + face_count * (1 + 3 * 4))
+    path.write_bytes(header + body)
 
 
 def write_glb_fixture(path: Path, total_bytes: int = 2048,
@@ -2128,6 +2142,191 @@ class ReviewRemediationP3Tests(unittest.TestCase):
                 encoding="utf-8")
             with self.assertRaises(ValueError):
                 convert_ply_to_glb(source, root / "out.glb")
+
+
+class Audit2026Tests(unittest.TestCase):
+    """Regression tests for the 2026-12-04 full code audit."""
+
+    def test_config_rejects_previously_unvalidated_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for overrides in (
+                {"iterations": -5},
+                {"iterations": 0},
+                {"fps": 0.0},
+                {"fps": -1.0},
+                {"voxel_size": -0.5},
+                {"collision_mesh": "bogus"},
+                {"matcher": "bogus"},
+                {"seed_pos": ""},
+                {"quality_min_mesh_vertices": float("nan")},
+                {"tsdf_voxel_length": float("nan")},
+            ):
+                with self.assertRaises(ValueError, msg=str(overrides)):
+                    make_cfg(Path(tmp), **overrides)
+
+    def test_vram_monitor_bad_sampler_value_does_not_raise(self):
+        monitor = VramMonitor(sampler=lambda: "abc")
+        self.assertIsNone(monitor.sample_once())
+        self.assertIsNotNone(monitor.unavailable_reason)
+        self.assertFalse(monitor.available)
+
+    def test_tsdf_import_probe_timeout_is_a_clean_failure(self):
+        import subprocess as _sp
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            with mock.patch.object(
+                orchestrator.subprocess, "run",
+                side_effect=_sp.TimeoutExpired(cmd="python", timeout=120),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    orchestrator.check_tsdf_python_imports(cfg)
+
+    def test_check_tools_success_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg_with_trainer(Path(tmp))
+            ok = mock.Mock(returncode=0, stderr="", stdout="")
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/bin/true"
+            ), mock.patch.object(
+                orchestrator.subprocess, "run", return_value=ok
+            ):
+                orchestrator.check_tools(cfg, "images")  # must not raise
+
+    def test_clean_mesh_rejects_out_of_range_face_indices(self):
+        positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)]
+        with self.assertRaises(ValueError):
+            clean_mesh(positions, [(-1, 0, 1)])
+        with self.assertRaises(ValueError):
+            clean_mesh(positions, [(0, 1, 99)])
+
+    def test_truncated_ascii_ply_raises_value_error_not_stop_iteration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "truncated.ply"
+            source.write_text(
+                "ply\nformat ascii 1.0\n"
+                "element vertex 3\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "element face 1\n"
+                "property list uchar int vertex_indices\n"
+                "end_header\n0 0 0\n"
+            )
+            with self.assertRaises(ValueError):
+                convert_ply_to_glb(source, Path(tmp) / "out.glb")
+
+    def test_quality_checks_survive_unreadable_vcar_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "prompts.csv"
+            config.write_text("scene_name,object_name\nroom,table\n")
+            cfg = make_cfg(
+                root, segment=True, vcar_config=config,
+                vcar_dir=root, vcar_data_root=root)
+            make_good_outputs(cfg)
+            config.chmod(0)
+            try:
+                quality = run_quality_checks(cfg)
+            finally:
+                config.chmod(0o644)
+            entry = check_by_name(quality, "segmentation_outputs")
+            self.assertIs(entry["passed"], False)
+
+    def test_glb_check_accepts_fan_triangulated_polygon_mesh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root, quality_min_mesh_vertices=8,
+                           quality_min_mesh_faces=6)
+            make_good_outputs(cfg, mesh_vertices=8, mesh_faces=6)
+            # Replace the mesh with a real quad-cube PLY and its real
+            # conversion: 6 quad faces become 12 GLB triangles.
+            write_binary_cube_ply(mesh_out_path(cfg))
+            convert_ply_to_glb(mesh_out_path(cfg), mesh_glb_out_path(cfg))
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "high_quality_mesh_glb")
+            self.assertIs(entry["passed"], True)
+            self.assertIs(entry["measured"]["counts_match"], True)
+
+    def test_duplicate_vcar_rows_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "prompts.csv"
+            config.write_text(
+                "scene_name,object_name\nroom,table\nroom,table\n")
+            cfg = make_cfg(root, segment=True, vcar_config=config,
+                           vcar_dir=root, vcar_data_root=root)
+            with self.assertRaises(ValueError):
+                read_vcar_targets(cfg)
+
+    def test_ensure_quality_passed_counts_graded_checks_only(self):
+        quality = {
+            "skipped": False,
+            "passed": False,
+            "checks": [
+                {"name": "a", "passed": False, "detail": "bad"},
+                {"name": "b", "passed": None, "detail": "skip"},
+                {"name": "c", "passed": True, "detail": "ok"},
+            ],
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            ensure_quality_passed(quality)
+        self.assertIn("1 of 2 graded checks", str(ctx.exception))
+
+    def _cfg_with_trainer(self, root: Path) -> Config:
+        trainer = root / "nerficg"
+        (trainer / "src" / "Methods" / "FasterGS").mkdir(parents=True)
+        (trainer / "train.py").write_text("# fixture\n")
+        return make_cfg(root, nerficg_dir=trainer)
+
+
+class Audit2026PipelineTests(unittest.TestCase):
+    """H2/L6: re-runs start clean and stage failures leave metadata."""
+
+    def test_stage_failure_writes_failure_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            with mock.patch.object(
+                    orchestrator, "check_tools", return_value=None), \
+                 mock.patch.object(
+                    orchestrator, "_planned_stages",
+                    return_value=[("colmap_mapper", ["fake"], None)]), \
+                 mock.patch.object(
+                    orchestrator, "_run",
+                    side_effect=RuntimeError("stage died")):
+                with self.assertRaises(RuntimeError):
+                    orchestrator.run_pipeline(cfg, dry_run=False)
+            metadata = json.loads(orchestrator.metadata_path(cfg).read_text())
+            self.assertIn("stage died", metadata["error"])
+            self.assertTrue(metadata["quality_checks"]["skipped"])
+
+    def test_rerun_clears_previous_images(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+            stale = images_dir(cfg) / "frame_999999.jpg"
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_bytes(b"stale frame from a longer earlier video")
+
+            def fake_run(stage, command, cwd=None, **kwargs):
+                raise RuntimeError("stop after prepare")
+
+            with mock.patch.object(
+                    orchestrator, "check_tools", return_value=None), \
+                 mock.patch.object(
+                    orchestrator, "_planned_stages",
+                    return_value=[("colmap_mapper", ["fake"], None)]), \
+                 mock.patch.object(
+                    orchestrator, "_run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError):
+                    orchestrator.run_pipeline(cfg, dry_run=False)
+            self.assertFalse(stale.exists())
+            self.assertTrue((images_dir(cfg) / "frame_000001.jpg").is_file())
+
 
 
 if __name__ == "__main__":

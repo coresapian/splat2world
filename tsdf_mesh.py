@@ -35,13 +35,15 @@ record at <output>.json with the fusion settings and counts.
 Intermediates are saved as well, not discarded (David 2026-12-02):
 every per-view intermediate the fusion computes is written to the
 depth directory (default <output directory>/depths, override with
---depth-dir), one set per view, named after the view's image:
-  <stem>.depth.npy         masked depth actually fused (float32,
+--depth-dir), one set per view, named by view index and image stem
+(the index prefix keeps two views whose image names share a stem
+from overwriting each other):
+  <NNNN>-<stem>.depth.npy  masked depth actually fused (float32,
                            invalid pixels 0, exactly the array that
                            goes into the TSDF volume)
-  <stem>.depth_raw.npy     expected depth before opacity masking
-  <stem>.opacity.npy       accumulated opacity per pixel (float32)
-  <stem>.valid.npy         boolean mask: opacity >= threshold and
+  <NNNN>-<stem>.depth_raw.npy  expected depth before opacity masking
+  <NNNN>-<stem>.opacity.npy    accumulated opacity per pixel (float32)
+  <NNNN>-<stem>.valid.npy      boolean mask: opacity >= threshold and
                            depth > 0
   index.json               per-view image name, file names, image
                            size, intrinsic matrix K, world-to-camera
@@ -73,7 +75,12 @@ def _load_splat(path: Path):
     from plyfile import PlyData
 
     ply = PlyData.read(str(path))
-    vertex = ply["vertex"]
+    try:
+        vertex = ply["vertex"]
+    except KeyError:
+        raise ValueError(f"splat PLY has no vertex element: {path}") from None
+    if len(vertex.data) == 0:
+        raise ValueError(f"splat PLY has no Gaussians (empty vertex element): {path}")
     names = set(vertex.data.dtype.names or ())
     required = {"x", "y", "z", "opacity",
                 "scale_0", "scale_1", "scale_2",
@@ -141,7 +148,12 @@ def _robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
     centres = np.asarray(centres, dtype=np.float64)
     means = np.asarray(means, dtype=np.float64)
     all_points = np.concatenate([centres, means], axis=0)
-    raw = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    finite_points = all_points[np.isfinite(all_points).all(axis=1)]
+    if len(finite_points):
+        raw = float(
+            (finite_points.max(axis=0) - finite_points.min(axis=0)).max())
+    else:
+        raw = 0.0
     usable = means
     if opacities is not None:
         mask = np.asarray(opacities, dtype=np.float64) >= opacity_threshold
@@ -214,13 +226,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image-scale-factor", type=float, default=0.5)
     parser.add_argument("--opacity-threshold", type=float, default=0.5)
     parser.add_argument("--voxel-length", type=float, default=0.0,
-                        help="0 = derive from measured scene extent")
+                        help="0 = derive from the robust scene extent")
     parser.add_argument("--depth-dir", type=Path, default=None,
                         help="where per-view intermediates are saved "
                              "(default: <output directory>/depths)")
     parser.add_argument("--no-save-intermediates", action="store_true",
                         help="do not save per-view depth/opacity/mask maps")
     args = parser.parse_args(argv)
+    # The orchestrator validates its own copies of these values in
+    # Config; this stage is also runnable standalone, so it must
+    # reject the same bad values itself instead of rendering a full
+    # pass before failing (or silently treating a negative voxel
+    # length as "derive").
+    if not math.isfinite(args.image_scale_factor) \
+            or not 0.0 < args.image_scale_factor <= 1.0:
+        raise ValueError(
+            "image_scale_factor must be in (0, 1], "
+            f"got {args.image_scale_factor!r}")
+    if not math.isfinite(args.opacity_threshold) \
+            or not 0.0 <= args.opacity_threshold <= 1.0:
+        raise ValueError(
+            "opacity_threshold must be between 0 and 1, "
+            f"got {args.opacity_threshold!r}")
+    if not math.isfinite(args.voxel_length) or args.voxel_length < 0.0:
+        raise ValueError(
+            "voxel_length must be zero (derive from the robust scene "
+            f"extent) or positive, got {args.voxel_length!r}")
 
     import numpy as np
     import open3d as o3d
@@ -269,6 +300,26 @@ def main(argv: list[str] | None = None) -> int:
               flush=True)
     intermediate_index = []
 
+    def _write_intermediate_index(complete: bool) -> Path:
+        index_path = depth_dir / "index.json"
+        index_path.write_text(
+            json.dumps(
+                {
+                    "depth_renderer": "gsplat (expected depth + accumulated opacity)",
+                    "opacity_threshold": args.opacity_threshold,
+                    "image_scale_factor": args.image_scale_factor,
+                    "scene_extent": extent,
+                    "voxel_length": voxel_length,
+                    "complete": complete,
+                    "views": intermediate_index,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return index_path
+
     masked_pixels = 0
     total_pixels = 0
     # No gradients are ever used: without no_grad, autograd keeps
@@ -304,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
             depth = np.where(valid, depth_raw, 0.0).astype(np.float32)
 
             if save_intermediates:
-                stem = Path(view["name"]).stem
+                stem = f"{index:04d}-{Path(view['name']).stem}"
                 files = {
                     "depth": f"{stem}.depth.npy",
                     "depth_raw": f"{stem}.depth_raw.npy",
@@ -326,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                         "valid_fraction": float(valid.mean()),
                     }
                 )
+                _write_intermediate_index(complete=False)
 
             depth_image = o3d.geometry.Image(depth)
             extrinsic = np.eye(4)
@@ -383,22 +435,7 @@ def main(argv: list[str] | None = None) -> int:
         "intermediate_views": len(intermediate_index) if save_intermediates else 0,
     }
     if save_intermediates:
-        index_path = depth_dir / "index.json"
-        index_path.write_text(
-            json.dumps(
-                {
-                    "depth_renderer": "gsplat (expected depth + accumulated opacity)",
-                    "opacity_threshold": args.opacity_threshold,
-                    "image_scale_factor": args.image_scale_factor,
-                    "scene_extent": extent,
-                    "voxel_length": voxel_length,
-                    "views": intermediate_index,
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        index_path = _write_intermediate_index(complete=True)
         print(f"[tsdf_mesh] intermediate index written to {index_path}",
               flush=True)
     record_path = args.output.with_suffix(args.output.suffix + ".json")

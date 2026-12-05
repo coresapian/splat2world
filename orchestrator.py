@@ -257,8 +257,46 @@ class Config:
             "quality_min_segment_gaussians",
         ):
             value = getattr(self, name)
-            if value <= 0:
+            if not value > 0:
+                # (not value > 0, not value <= 0: NaN compares False
+                # both ways, and a NaN threshold must not slip past.)
                 raise ValueError(f"{name} must be greater than zero, got {value!r}")
+        # Settings the command line constrains (argparse choices, or
+        # values the external tools reject hours into a run) but this
+        # dataclass - the documented programmatic API - never checked.
+        if isinstance(self.iterations, bool) \
+                or not isinstance(self.iterations, int) or self.iterations <= 0:
+            raise ValueError(
+                f"iterations must be a positive integer, got {self.iterations!r}")
+        if self.collision_mesh not in ("smooth", "faces"):
+            raise ValueError(
+                f"collision_mesh must be 'smooth' or 'faces', "
+                f"got {self.collision_mesh!r}")
+        if self.matcher not in ("sequential", "exhaustive"):
+            raise ValueError(
+                f"matcher must be 'sequential' or 'exhaustive', "
+                f"got {self.matcher!r}")
+        if not str(self.seed_pos).strip():
+            raise ValueError("seed_pos must not be empty")
+        for name in (
+            "image_scale_factor",
+            "depth_opacity_threshold",
+            "tsdf_voxel_length",
+            "fps",
+            "voxel_size",
+            "cleanup_outlier_sigma",
+            "cleanup_min_component_fraction",
+            "vram_poll_interval_seconds",
+            "quality_min_registered_fraction",
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {value!r}")
+        if self.fps <= 0:
+            raise ValueError(f"fps must be greater than zero, got {self.fps!r}")
+        if self.voxel_size <= 0:
+            raise ValueError(
+                f"voxel_size must be greater than zero, got {self.voxel_size!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -373,11 +411,16 @@ def _ply_header(path: Path):
     """
     with open(path, "rb") as handle:
         raw_header = b""
-        while b"end_header" not in raw_header:
+        while True:
             line = handle.readline()
             if not line:
                 raise ValueError(f"PLY file has no end_header: {path}")
             raw_header += line
+            if len(raw_header) > 65536:
+                raise ValueError(
+                    f"PLY header exceeds 64 KB without an end_header line: {path}")
+            if line.strip() == b"end_header":
+                break
         body_start = handle.tell()
     header_lines = raw_header.decode("ascii", errors="strict").splitlines()
     if not header_lines or header_lines[0].strip() != "ply":
@@ -444,14 +487,28 @@ def _read_ply(path: Path):
     vertex_count = by_name["vertex"][1]
     face_count = by_name["face"][1]
     if fmt != "ascii":
-        fast = _read_ply_binary_numpy(
-            path, fmt, endian, elements, body_start,
-            face_list_name, vertex_count, face_count)
+        try:
+            fast = _read_ply_binary_numpy(
+                path, fmt, endian, elements, body_start,
+                face_list_name, vertex_count, face_count)
+        except (struct.error, KeyError, IndexError, BufferError) as error:
+            # BufferError: the numpy reader raised while views on its
+            # mmap were still alive, so closing the map replaced the
+            # real error with a buffer complaint; the underlying
+            # defect is still a malformed body.
+            raise ValueError(
+                f"malformed PLY body in {path}: {error}") from None
         if fast is not None:
             return fast
-    return _read_ply_arrays(
-        path, fmt, endian, elements, body_start,
-        face_list_name, vertex_count, face_count)
+    try:
+        return _read_ply_arrays(
+            path, fmt, endian, elements, body_start,
+            face_list_name, vertex_count, face_count)
+    except (StopIteration, struct.error, KeyError, IndexError) as error:
+        # A truncated or mistyped body must surface as the ValueError
+        # main() turns into a clean "error: ..." line, not as a raw
+        # StopIteration / struct.error traceback.
+        raise ValueError(f"malformed PLY body in {path}: {error}") from None
 
 
 def _read_ply_binary_numpy(path, fmt, endian, elements, body_start,
@@ -639,6 +696,14 @@ def _read_ply_arrays(path, fmt, endian, elements, body_start,
             triangles.extend((face[0], face[i], face[i + 1]))
             triangle_count += 1
 
+    def _strict_int(token):
+        value = float(token)
+        if not value.is_integer():
+            raise ValueError(
+                f"PLY integer property has a fractional value "
+                f"{token!r} in {path}")
+        return int(value)
+
     face_list_pos = {e[0]: [p[2] for p in e[2]].index(face_list_name)
                      for e in elements if e[0] == "face"}
     if fmt == "ascii":
@@ -652,10 +717,10 @@ def _read_ply_arrays(path, fmt, endian, elements, body_start,
                     if kind == "scalar":
                         row.append(float(next(tokens)) if ptype in (
                             "float", "float32", "double", "float64")
-                            else int(float(next(tokens))))
+                            else _strict_int(next(tokens)))
                     else:
-                        n = int(float(next(tokens)))
-                        row.append([int(float(next(tokens))) if ptype[1] not in (
+                        n = _strict_int(next(tokens))
+                        row.append([_strict_int(next(tokens)) if ptype[1] not in (
                             "float", "float32", "double", "float64")
                             else float(next(tokens)) for _ in range(n)])
                 if name == "vertex":
@@ -786,6 +851,16 @@ def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
     mesh = _read_ply(source)
     if mesh["vertex_count"] == 0:
         raise ValueError(f"PLY file contains no vertices: {source}")
+    _positions = mesh["positions"]
+    if mesh["numpy"] is not None:
+        _finite = bool(mesh["numpy"].isfinite(
+            mesh["numpy"].asarray(_positions)).all())
+    else:
+        _finite = all(math.isfinite(v) for v in _positions)
+    if not _finite:
+        raise ValueError(
+            f"PLY vertex positions contain non-finite values, which "
+            f"have no valid GLB encoding: {source}")
     if mesh["face_count"] == 0:
         raise ValueError(f"PLY file contains no faces: {source}")
     normals = mesh["normals"]
@@ -881,7 +956,7 @@ def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
             "the glTF 4 GiB total-length limit; split the mesh first"
         )
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_target = target.parent / (target.name + ".tmp")
+    tmp_target = target.parent / f"{target.name}.{os.getpid()}.tmp"
     try:
         with open(tmp_target, "wb") as handle:
             handle.write(struct.pack("<4sII", b"glTF", 2, total_length))
@@ -904,18 +979,45 @@ def convert_ply_to_glb(source: Path, target: Path) -> tuple[int, int, int]:
 def check_mesh_to_glb() -> None:
     """Up-front check for the mesh_to_glb stage, like every other stage.
 
-    The conversion needs no external tool: it uses only the Python
-    standard library modules this file already imports. This check runs
-    inside check_tools, before any stage starts, so a broken Python
-    install stops the run in seconds naming what is missing, instead of
-    failing after a full training run.
+    The conversion needs no external tool: it is this file's own
+    code. This check runs inside check_tools, before any stage
+    starts, and proves the conversion path actually works on this
+    Python install by converting one tiny in-memory triangle mesh
+    and checking the counts that come back, so a broken install
+    stops the run in seconds instead of failing after a full
+    training run. (The previous version only tested that the
+    already-imported struct/json/math modules were not None, which
+    could never fail in a process that had imported this file.)
     """
-    for module_name, module in (("struct", struct), ("json", json), ("math", math)):
-        if module is None:  # pragma: no cover, imports above cannot be None
-            raise FileNotFoundError(
-                f"required tool not found: Python standard library module "
-                f"{module_name!r} (needed for PLY to GLB conversion)"
-            )
+    import tempfile
+
+    tiny_ply = (
+        b"ply\nformat binary_little_endian 1.0\n"
+        b"element vertex 3\n"
+        b"property float x\nproperty float y\nproperty float z\n"
+        b"element face 1\n"
+        b"property list uchar int vertex_indices\n"
+        b"end_header\n"
+        + struct.pack("<9f", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        + struct.pack("<B3i", 3, 0, 1, 2)
+    )
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "tiny.ply"
+            target = Path(tmp) / "tiny.glb"
+            source.write_bytes(tiny_ply)
+            result = convert_ply_to_glb(source, target)
+    except (OSError, ValueError) as error:
+        raise FileNotFoundError(
+            f"required tool not found: a working PLY to GLB conversion "
+            f"for the mesh_to_glb stage: {error}"
+        ) from None
+    if result != (3, 1, 1):
+        raise FileNotFoundError(
+            f"required tool not found: a working PLY to GLB conversion "
+            f"for the mesh_to_glb stage: tiny mesh converted to {result}, "
+            f"expected (3, 1, 1)"
+        )
 
 
 def splat_out_path(cfg: Config) -> Path:
@@ -1069,7 +1171,7 @@ def fastergs_config_text(cfg: Config) -> str:
     return (
         "DATASET:\n"
         "  TYPE: Colmap\n"
-        f"  PATH: {undistorted_dir(cfg)}\n"
+        f"  PATH: {_yaml_double_quoted(undistorted_dir(cfg))}\n"
         f"  IMAGE_SCALE_FACTOR: {cfg.image_scale_factor}\n"
         "METHOD:\n"
         "  TYPE: FasterGS\n"
@@ -1080,8 +1182,19 @@ def fastergs_config_text(cfg: Config) -> str:
         "    SAVE_FINAL_CHECKPOINT: true\n"
         "    SAVE_TRAINING_STATE: true\n"
         "OUTPUT:\n"
-        f"  PATH: {model_dir(cfg)}\n"
+        f"  PATH: {_yaml_double_quoted(model_dir(cfg))}\n"
     )
+
+
+def _yaml_double_quoted(value) -> str:
+    """A YAML double-quoted scalar for value.
+
+    JSON string syntax is a subset of YAML double-quoted scalar
+    syntax, so json.dumps produces a valid quoted scalar: a work or
+    output path containing a colon, a hash, or a newline can no
+    longer corrupt the generated FasterGS config or inject keys.
+    """
+    return json.dumps(str(value))
 
 
 def build_train_command(cfg: Config) -> list[str]:
@@ -1196,16 +1309,16 @@ def _validate_vcar_name(name: str, kind: str, cfg: Config) -> str:
 
     Both names are interpolated into filesystem paths (the runner's
     staging folder, and output/segmentation/object_<name>.ply), so a
-    name carrying a path separator, a parent reference, a null byte,
-    or a Windows drive prefix is a path traversal, not a name. The
-    CSV is an operator-supplied file, but its rows are data, and data
-    does not get to choose paths outside the run's own folders.
+    name carrying a path separator, a null byte, a Windows drive
+    prefix, or one of the exact names "." and ".." is a path
+    traversal, not a name. The CSV is an operator-supplied file, but
+    its rows are data, and data does not get to choose paths outside
+    the run's own folders.
     """
     if (
         not name
         or name in (".", "..")
         or any(bad in name for bad in _VCAR_NAME_FORBIDDEN)
-        or "\x00" in name
         or (len(name) >= 2 and name[1] == ":")
     ):
         raise ValueError(
@@ -1223,7 +1336,7 @@ def _atomic_write_bytes(path, data: bytes) -> None:
     file (or no file), never a truncated file that looks finished.
     """
     path = Path(path)
-    tmp = path.parent / (path.name + ".tmp")
+    tmp = path.parent / f"{path.name}.{os.getpid()}.tmp"
     try:
         tmp.write_bytes(data)
         os.replace(tmp, path)
@@ -1232,16 +1345,19 @@ def _atomic_write_bytes(path, data: bytes) -> None:
         raise
 
 
-def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
-    """(scene_name, object_name) for every row of the VCAR configuration.
+def _parse_vcar_rows(cfg: Config) -> list[tuple[str, str]]:
+    """Validated (scene_name, object_name) rows of the VCAR configuration.
 
-    The configuration format is VCAR's own: one row per object, with at
-    least scene_name and object_name columns (the prompt columns are the
-    runner's business, not this file's). A row without either name raises
-    ValueError, because its output file could not be named or found.
+    The one row parser both readers use (read_vcar_targets for the
+    stage, configured_segmentation_objects for the quality check);
+    the two used to be near-identical loops that had already drifted
+    in their preconditions. A row without either name raises
+    ValueError, because its output file could not be named or found,
+    and a duplicated (scene, object) row raises too: it would name
+    the same expected output twice and copy it twice.
     """
-    _require_vcar_settings(cfg)
     targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     with open(cfg.vcar_config, newline="", encoding="utf-8-sig") as handle:
         for row_index, row in enumerate(csv.DictReader(handle)):
             scene = (row.get("scene_name") or "").strip()
@@ -1251,10 +1367,30 @@ def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
                     f"VCAR configuration row {row_index + 2} is missing "
                     f"scene_name or object_name: {cfg.vcar_config}"
                 )
-            targets.append((
+            pair = (
                 _validate_vcar_name(scene, "scene_name", cfg),
                 _validate_vcar_name(obj, "object_name", cfg),
-            ))
+            )
+            if pair in seen:
+                raise ValueError(
+                    f"VCAR configuration row {row_index + 2} duplicates "
+                    f"the (scene_name, object_name) pair {pair}: "
+                    f"{cfg.vcar_config}"
+                )
+            seen.add(pair)
+            targets.append(pair)
+    return targets
+
+
+def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
+    """(scene_name, object_name) for every row of the VCAR configuration.
+
+    The configuration format is VCAR's own: one row per object, with at
+    least scene_name and object_name columns (the prompt columns are the
+    runner's business, not this file's).
+    """
+    _require_vcar_settings(cfg)
+    targets = _parse_vcar_rows(cfg)
     if not targets:
         raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
     return targets
@@ -1346,7 +1482,9 @@ def find_images(folder: Path) -> list[Path]:
 def check_tools(cfg: Config, input_kind: str) -> None:
     """Verify every required external tool exists. Missing -> FileNotFoundError.
 
-    No fallbacks and no substitutes: this runs before any stage starts so a
+    A segmentation run whose VCAR settings are unset raises ValueError
+    instead (from _require_vcar_settings); main catches both. No
+    fallbacks and no substitutes: this runs before any stage starts so a
     misconfigured machine fails in seconds, not halfway through a training.
     """
     binaries = [
@@ -1420,6 +1558,12 @@ def check_tsdf_python_imports(cfg: Config) -> None:
             [cfg.python_bin, "-c", code],
             capture_output=True, text=True, timeout=120,
         )
+    except subprocess.TimeoutExpired:
+        raise FileNotFoundError(
+            f"required tool not found: Python for the TSDF stage "
+            f"({cfg.python_bin!r}: the import check timed out after "
+            f"120 seconds)"
+        ) from None
     except OSError as error:
         raise FileNotFoundError(
             f"required tool not found: Python for the TSDF stage "
@@ -1539,6 +1683,8 @@ class VramMonitor:
         """Take one sample, updating the peak. Never raises."""
         try:
             value = self._sampler()
+            if value is not None:
+                value = int(value)
         except FileNotFoundError as error:
             self.unavailable_reason = str(error)
             self._fatal = True
@@ -1549,7 +1695,6 @@ class VramMonitor:
         if value is None:
             self.unavailable_reason = "nvidia-smi sampler returned no value"
             return None
-        value = int(value)
         self.available = True
         self.unavailable_reason = None
         self.sample_count += 1
@@ -1576,8 +1721,14 @@ class VramMonitor:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=self.poll_interval_seconds + 5.0)
-            self._thread = None
+            # The sampler's subprocess can run for up to 10 seconds,
+            # longer than the old join timeout: wait at least that
+            # long, and keep the thread reference while it is alive
+            # so a later start() cannot spawn a second sampler.
+            self._thread.join(
+                timeout=max(self.poll_interval_seconds + 5.0, 12.0))
+            if not self._thread.is_alive():
+                self._thread = None
 
     def to_dict(self) -> dict:
         """The metadata.json ``vram`` entry for the training stage."""
@@ -1623,8 +1774,14 @@ def parse_ply_header(path: Path) -> dict:
     """
     with open(path, "rb") as handle:
         raw = handle.read(65536)
+    # Decode only the header: a binary PLY's body is not ASCII text,
+    # and decoding the whole read buffer rejected every real binary
+    # mesh whose float bytes happened to be non-ASCII.
+    header_end = raw.find(b"end_header")
+    if header_end == -1:
+        raise ValueError(f"PLY file has no end_header line: {path}")
     try:
-        text = raw.decode("ascii")
+        text = raw[:header_end + len(b"end_header")].decode("ascii")
     except UnicodeDecodeError:
         raise ValueError(f"PLY header is not ASCII text: {path}") from None
     lines = text.splitlines()
@@ -1661,6 +1818,30 @@ def parse_ply_header(path: Path) -> dict:
         "vertex_count": counts["vertex"],
         "face_count": counts.get("face", 0),
     }
+
+
+def _ply_expected_body_bytes(path: Path) -> int | None:
+    """Exact file size a binary PLY must have, or None when unknowable.
+
+    Computable only when every element is scalar-only (a trained
+    splat PLY is exactly that): header size plus each element's
+    count times its row size. For a layout with a list property
+    (mesh faces) the body size depends on the data, and None is
+    returned. The quality checks compare this against the real file
+    size for the layouts where it is computable, so a body-truncated
+    file whose header declares full counts cannot pass on its
+    header alone.
+    """
+    fmt, elements, body_start = _ply_header(path)
+    if fmt == "ascii":
+        return None
+    total = body_start
+    for _name, count, props in elements:
+        if any(kind == "list" for kind, _t, _n in props):
+            return None
+        total += count * sum(
+            _PLY_SCALAR_TYPES[t][1] for _k, t, _n in props)
+    return total
 
 
 def parse_glb_mesh_counts(path: Path) -> dict:
@@ -1736,18 +1917,7 @@ def configured_segmentation_objects(cfg: Config) -> list[str]:
         raise ValueError("segmentation is enabled but no VCAR configuration is set")
     if not cfg.vcar_config.is_file():
         raise ValueError(f"VCAR configuration file does not exist: {cfg.vcar_config}")
-    objects: list[str] = []
-    with open(cfg.vcar_config, newline="", encoding="utf-8-sig") as handle:
-        for row_index, row in enumerate(csv.DictReader(handle)):
-            scene = (row.get("scene_name") or "").strip()
-            obj = (row.get("object_name") or "").strip()
-            if not scene or not obj:
-                raise ValueError(
-                    f"VCAR configuration row {row_index + 2} is missing "
-                    f"scene_name or object_name: {cfg.vcar_config}"
-                )
-            _validate_vcar_name(scene, "scene_name", cfg)
-            objects.append(_validate_vcar_name(obj, "object_name", cfg))
+    objects = [obj for _scene, obj in _parse_vcar_rows(cfg)]
     if not objects:
         raise ValueError(f"VCAR configuration has no object rows: {cfg.vcar_config}")
     return objects
@@ -1823,7 +1993,7 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
     registered_error = None
     try:
         registered = count_colmap_registered_images(sparse_model_dir(cfg))
-    except (FileNotFoundError, ValueError) as error:
+    except (OSError, ValueError) as error:
         registered_error = str(error)
     fraction = (registered / extracted) if (registered is not None and extracted) else 0.0
     summary["colmap_extracted_images"] = extracted
@@ -1859,15 +2029,25 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                             "format": None, "vertex_count": None, "face_count": None,
                             "error": None}
     mesh_passed = False
+    mesh_size = None
+    mesh_stat_error = None
+    if mesh_path.is_file():
+        try:
+            mesh_size = mesh_path.stat().st_size
+        except OSError as error:
+            mesh_stat_error = str(error)
     if not mesh_path.is_file():
         mesh_measured["error"] = "file does not exist"
         mesh_detail = f"high-quality mesh does not exist: {mesh_path}"
-    elif mesh_path.stat().st_size == 0:
+    elif mesh_stat_error is not None:
+        mesh_measured["error"] = mesh_stat_error
+        mesh_detail = f"high-quality mesh could not be read: {mesh_stat_error}"
+    elif mesh_size == 0:
         mesh_measured["size_bytes"] = 0
         mesh_measured["error"] = "file is empty"
         mesh_detail = f"high-quality mesh is empty: {mesh_path}"
     else:
-        mesh_measured["size_bytes"] = mesh_path.stat().st_size
+        mesh_measured["size_bytes"] = mesh_size
         try:
             header = parse_ply_header(mesh_path)
             mesh_measured.update(header)
@@ -1881,7 +2061,18 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                 f"{cfg.quality_min_mesh_vertices}) and {header['face_count']} "
                 f"faces (minimum {cfg.quality_min_mesh_faces})"
             )
-        except ValueError as error:
+            try:
+                expected_bytes = _ply_expected_body_bytes(mesh_path)
+            except (ValueError, KeyError):
+                expected_bytes = None
+            if expected_bytes is not None and expected_bytes != mesh_size:
+                mesh_passed = False
+                mesh_detail += (
+                    f"; body size mismatch: header layout expects "
+                    f"{expected_bytes} bytes, file has {mesh_size} "
+                    f"(truncated or padded body)"
+                )
+        except (ValueError, OSError) as error:
             mesh_measured["error"] = str(error)
             mesh_detail = f"high-quality mesh does not parse as a PLY: {error}"
     # Cleanup cross-check (Phase 7): when the cleanup stage ran, its own
@@ -1948,10 +2139,12 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
     # valid GLB container, and its accessor counts meet the same floors
     # as the PLY check, because it is the same mesh in a second format.
     # Cross-check: the GLB vertex count must equal the PLY vertex count
-    # exactly, and the GLB triangle count must equal the PLY face count
-    # exactly. The Phase 6 converter never adds, removes, or reorders
-    # vertices, and a TSDF mesh is a triangle mesh, so any divergence
-    # means the GLB was not converted from the retained PLY of this run.
+    # exactly, because the Phase 6 converter never adds, removes, or
+    # reorders vertices. The GLB triangle count must equal the PLY's
+    # triangulated count: for a triangle mesh that is its face count,
+    # but the converter fan-triangulates polygon faces, so a polygon
+    # PLY legitimately yields more triangles than faces and is
+    # compared against its own triangulated count instead.
     glb_path = mesh_glb_out_path(cfg)
     glb_measured: dict = {"path": str(glb_path), "size_bytes": None,
                           "vertex_count": None, "triangle_count": None,
@@ -1959,15 +2152,25 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                           "ply_face_count": mesh_measured["face_count"],
                           "counts_match": None, "error": None}
     glb_passed = False
+    glb_size = None
+    glb_stat_error = None
+    if glb_path.is_file():
+        try:
+            glb_size = glb_path.stat().st_size
+        except OSError as error:
+            glb_stat_error = str(error)
     if not glb_path.is_file():
         glb_measured["error"] = "file does not exist"
         glb_detail = f"high-quality mesh GLB does not exist: {glb_path}"
-    elif glb_path.stat().st_size == 0:
+    elif glb_stat_error is not None:
+        glb_measured["error"] = glb_stat_error
+        glb_detail = f"high-quality mesh GLB could not be read: {glb_stat_error}"
+    elif glb_size == 0:
         glb_measured["size_bytes"] = 0
         glb_measured["error"] = "file is empty"
         glb_detail = f"high-quality mesh GLB is empty: {glb_path}"
     else:
-        glb_measured["size_bytes"] = glb_path.stat().st_size
+        glb_measured["size_bytes"] = glb_size
         try:
             counts = parse_glb_mesh_counts(glb_path)
             glb_measured.update(counts)
@@ -1976,6 +2179,21 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                 and counts["vertex_count"] == mesh_measured["vertex_count"]
                 and counts["triangle_count"] == mesh_measured["face_count"]
             )
+            if (
+                not glb_measured["counts_match"]
+                and mesh_measured["vertex_count"] is not None
+                and counts["vertex_count"] == mesh_measured["vertex_count"]
+            ):
+                # Polygon faces fan-triangulate: compare against the
+                # PLY's own triangulated count, read in full.
+                try:
+                    full_mesh = _read_ply(mesh_out_path(cfg))
+                    glb_measured["ply_triangle_count"] = full_mesh["triangle_count"]
+                    glb_measured["counts_match"] = (
+                        counts["triangle_count"] == full_mesh["triangle_count"]
+                    )
+                except (ValueError, OSError):
+                    pass
             glb_passed = (
                 counts["vertex_count"] >= cfg.quality_min_mesh_vertices
                 and counts["triangle_count"] >= cfg.quality_min_mesh_faces
@@ -1990,7 +2208,7 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                 f"{mesh_measured['face_count']} faces, counts "
                 f"{'match exactly' if glb_measured['counts_match'] else 'DO NOT match'}"
             )
-        except ValueError as error:
+        except (ValueError, OSError) as error:
             glb_measured["error"] = str(error)
             glb_detail = f"high-quality mesh GLB is not a valid mesh GLB: {error}"
     summary["mesh_glb_vertex_count"] = glb_measured["vertex_count"]
@@ -2016,26 +2234,50 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
     splat_measured: dict = {"path": str(splat), "size_bytes": None,
                              "format": None, "gaussian_count": None, "error": None}
     splat_passed = False
+    splat_size = None
+    splat_stat_error = None
+    if splat.is_file():
+        try:
+            splat_size = splat.stat().st_size
+        except OSError as error:
+            splat_stat_error = str(error)
     if not splat.is_file():
         splat_measured["error"] = "file does not exist"
         splat_detail = f"trained splat does not exist: {splat}"
-    elif splat.stat().st_size == 0:
+    elif splat_stat_error is not None:
+        splat_measured["error"] = splat_stat_error
+        splat_detail = f"trained splat could not be read: {splat_stat_error}"
+    elif splat_size == 0:
         splat_measured["size_bytes"] = 0
         splat_measured["error"] = "file is empty"
         splat_detail = f"trained splat is empty: {splat}"
     else:
-        splat_measured["size_bytes"] = splat.stat().st_size
+        splat_measured["size_bytes"] = splat_size
         try:
             header = parse_ply_header(splat)
             splat_measured["format"] = header["format"]
             splat_measured["gaussian_count"] = header["vertex_count"]
             splat_passed = header["vertex_count"] >= cfg.quality_min_gaussians
-            splat_detail = (
-                f"trained splat is a {header['format']} PLY with "
-                f"{header['vertex_count']} Gaussians (minimum "
-                f"{cfg.quality_min_gaussians})"
-            )
-        except ValueError as error:
+            try:
+                expected_bytes = _ply_expected_body_bytes(splat)
+            except (ValueError, KeyError):
+                expected_bytes = None
+            if expected_bytes is not None and expected_bytes != splat_size:
+                splat_passed = False
+                splat_measured["error"] = (
+                    f"body size mismatch: header layout expects "
+                    f"{expected_bytes} bytes, file has {splat_size}")
+                splat_detail = (
+                    f"trained splat body is truncated or padded: header "
+                    f"layout expects {expected_bytes} bytes, file has "
+                    f"{splat_size}")
+            if splat_passed or expected_bytes is None or expected_bytes == splat_size:
+                splat_detail = (
+                    f"trained splat is a {header['format']} PLY with "
+                    f"{header['vertex_count']} Gaussians (minimum "
+                    f"{cfg.quality_min_gaussians})"
+                )
+        except (ValueError, OSError) as error:
             splat_measured["error"] = str(error)
             splat_detail = f"trained splat does not parse as a PLY: {error}"
     summary["gaussian_count"] = splat_measured["gaussian_count"]
@@ -2062,9 +2304,16 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
         collision_measured["error"] = "file does not exist"
         collision_detail = f"collision mesh does not exist: {collision}"
     else:
-        size = collision.stat().st_size
-        collision_measured["size_bytes"] = size
-        if size == 0:
+        try:
+            size = collision.stat().st_size
+        except OSError as error:
+            size = -1
+            collision_measured["error"] = str(error)
+            collision_detail = f"collision mesh could not be read: {error}"
+        collision_measured["size_bytes"] = size if size >= 0 else None
+        if size < 0:
+            pass
+        elif size == 0:
             collision_measured["error"] = "file is empty"
             collision_detail = f"collision mesh is empty: {collision}"
         elif size < 12:
@@ -2074,12 +2323,22 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                 f"GLB header: {collision}"
             )
         else:
-            with open(collision, "rb") as handle:
-                header_bytes = handle.read(12)
-            magic, version, declared = struct.unpack("<4sII", header_bytes)
+            read_error = None
+            try:
+                with open(collision, "rb") as handle:
+                    header_bytes = handle.read(12)
+            except OSError as error:
+                read_error = str(error)
+                header_bytes = b""
+            magic, version, declared = struct.unpack(
+                "<4sII", header_bytes.ljust(12, b"\x00"))
             collision_measured["glb_version"] = version
             collision_measured["glb_declared_length"] = declared
-            if magic != b"glTF":
+            if read_error is not None:
+                collision_measured["error"] = read_error
+                collision_detail = (
+                    f"collision mesh could not be read: {read_error}")
+            elif magic != b"glTF":
                 collision_measured["error"] = "missing glTF magic bytes"
                 collision_detail = f"collision mesh is not a GLB (bad magic): {collision}"
             elif version != 2:
@@ -2142,7 +2401,7 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
         seg_details: list[str] = []
         try:
             objects = configured_segmentation_objects(cfg)
-        except ValueError as error:
+        except (ValueError, OSError) as error:
             objects = []
             seg_passed = False
             seg_measured["error"] = str(error)
@@ -2164,8 +2423,8 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                 seg_passed = False
                 seg_details.append(f"object {obj!r}: file is empty")
             else:
-                entry["size_bytes"] = target.stat().st_size
                 try:
+                    entry["size_bytes"] = target.stat().st_size
                     header = parse_ply_header(target)
                     entry["gaussian_count"] = header["vertex_count"]
                     if header["vertex_count"] >= cfg.quality_min_segment_gaussians:
@@ -2176,7 +2435,7 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
                             f"object {obj!r}: {header['vertex_count']} Gaussians, "
                             f"under the floor of {cfg.quality_min_segment_gaussians}"
                         )
-                except ValueError as error:
+                except (ValueError, OSError) as error:
                     entry["error"] = str(error)
                     seg_passed = False
                     seg_details.append(f"object {obj!r}: does not parse as a PLY: {error}")
@@ -2240,9 +2499,11 @@ def ensure_quality_passed(quality: dict) -> None:
     details = "; ".join(
         f"{entry['name']}: {entry['detail']}" for entry in failed
     )
+    graded = [entry for entry in quality["checks"]
+              if entry["passed"] is not None]
     raise RuntimeError(
-        f"quality checks failed ({len(failed)} of {len(quality['checks'])}): "
-        f"{names}. {details}"
+        f"quality checks failed ({len(failed)} of {len(graded)} graded "
+        f"checks): {names}. {details}"
     )
 
 
@@ -2345,7 +2606,7 @@ def read_ply_counts(path: Path) -> tuple[int, int]:
     """
     with open(path, "rb") as handle:
         raw = handle.read(65536)
-    if not raw.startswith(b"ply"):
+    if raw.split(b"\n", 1)[0].strip() != b"ply":
         raise ValueError(f"not a PLY file (missing ply magic): {path}")
     header_end = raw.find(b"end_header")
     if header_end == -1:
@@ -2532,6 +2793,8 @@ def _parse_ply_header(raw):
                 current[2].append((parts[4], kind))
             else:
                 current[2].append((parts[2], ("scalar", parts[1])))
+        elif parts[0] == "obj_info":
+            continue  # informational line, as in _ply_header
         else:
             raise ValueError(f"unsupported PLY header line: {line!r}")
     if fmt not in ("ascii", "binary_little_endian", "binary_big_endian"):
@@ -2743,8 +3006,8 @@ def _distance(a, b):
 # for every input; clean_mesh dispatches to it only when the input has a
 # regular shape the fast path handles exactly (uniform face width >= 1,
 # in-range non-negative indices, three numeric position columns), and the
-# fast path itself bails out to the pure code whenever a floating-point
-# decision lands within a generous epsilon of its threshold (see
+# fast path recomputes any floating-point decision that lands within a
+# generous epsilon of its threshold with exact math.fsum arithmetic (see
 # _clean_mesh_fast_arrays), so borderline rounding can never flip a
 # removal decision. Set the environment variable
 # SPLAT2WORLD_CLEANUP_FAST=0 to force the pure-Python path.
@@ -2838,18 +3101,27 @@ def _cc_labels_fast(libs, vertex_count, faces_arr, workers):
         step = (len(edges) + workers - 1) // workers
         chunks = [(s, min(len(edges), s + step))
                   for s in range(0, len(edges), step)]
+        pair_blocks = []
         try:
             try:
                 ctx = mp.get_context("fork")
             except ValueError:
                 ctx = mp.get_context()
-            pair_blocks = []
             with ctx.Pool(processes=min(workers, len(chunks)),
                           initializer=_cc_init, initargs=(edges,)) as pool:
                 for block in pool.map(_cc_chunk_pairs, chunks):
                     if block is not None:
                         pair_blocks.append(block)
             used_workers = min(workers, len(chunks))
+        except Exception as error:
+            # The fast path is an optimisation only: a pool that
+            # cannot start (resource limits, spawn failure) must
+            # never be the reason a run fails. pair_blocks stays
+            # empty and the single-process scipy call below decides.
+            print(f"[mesh_cleanup] parallel connected components "
+                  f"failed ({type(error).__name__}: {error}); using "
+                  f"the single-process path", flush=True)
+            pair_blocks = []
         finally:
             _CC_CHUNK_EDGES.pop("edges", None)
         if pair_blocks:
@@ -2915,9 +3187,9 @@ def _clean_mesh_fast_arrays(libs, positions, faces_arr, outlier_sigma,
     variance use numpy pairwise summation, which can differ from the pure
     code's left-to-right sums by a few units in the last place. That can
     only matter for a decision whose value sits within that error of its
-    threshold, so if any decision value is within a generous epsilon
-    (1e-6 relative) of its threshold this function returns None and the
-    pure code decides the whole mesh exactly.
+    threshold, so any decision value within a generous epsilon (1e-6
+    relative) of its threshold is recomputed with exact math.fsum
+    arithmetic before the decision is taken.
     """
     np = libs[0]
     vertex_count = int(positions.shape[0])
@@ -3123,6 +3395,13 @@ def clean_mesh(positions, faces, outlier_sigma=5.0,
     (_clean_mesh_pure, the original code) runs. Both paths return
     identical results.
     """
+    vertex_total = len(positions)
+    for face in faces:
+        for index in face:
+            if index < 0 or index >= vertex_total:
+                raise ValueError(
+                    f"mesh face index {index} out of range for "
+                    f"{vertex_total} vertices")
     if os.environ.get(_CLEANUP_FAST_ENV, "1") != "0":
         result = _clean_mesh_fast(
             positions, faces, outlier_sigma, min_component_vertices,
@@ -3498,8 +3777,31 @@ def clean_mesh_file(path, cfg):
 # ---------------------------------------------------------------------------
 
 
+def _remove_if_exists(path: Path) -> None:
+    """Delete one file when it exists (a stale per-stage output)."""
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    except IsADirectoryError:
+        shutil.rmtree(path)
+
+
+def _clear_directory(path: Path) -> None:
+    """Remove every entry inside a directory, keeping the directory."""
+    path = Path(path)
+    if not path.is_dir():
+        return
+    for entry in path.iterdir():
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
 def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
-    """Run the pipeline (or, with dry_run, only print the plan).
+    """Run the pipeline (or, with dry_run, print the plan, create
+    the output layout, and write a dry-run metadata record).
 
     Returns the metadata dict that is also written to
     <output_dir>/metadata.json.
@@ -3546,137 +3848,193 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
 
     check_tools(cfg, input_kind)
 
-    _make_output_layout(cfg)
-    images_dir(cfg).mkdir(parents=True, exist_ok=True)
-    sparse_dir(cfg).mkdir(parents=True, exist_ok=True)
-    model_dir(cfg).mkdir(parents=True, exist_ok=True)
-
     durations: dict[str, float] = {}
+    vram_monitor = None
+    metadata_written = False
+    try:
+        _make_output_layout(cfg)
+        images_dir(cfg).mkdir(parents=True, exist_ok=True)
+        sparse_dir(cfg).mkdir(parents=True, exist_ok=True)
+        model_dir(cfg).mkdir(parents=True, exist_ok=True)
 
-    if input_kind == "images":
-        start = time.perf_counter()
-        images = find_images(cfg.input_path)
-        print(f"[prepare_images] copying {len(images)} images into {images_dir(cfg)}", flush=True)
-        for image in images:
-            shutil.copy2(image, images_dir(cfg) / image.name)
-        durations["prepare_images"] = time.perf_counter() - start
+        # A re-run into the same work/output folders starts clean:
+        # stage success is judged by exit code plus file existence,
+        # so a previous run's files left in place would let a stage
+        # that wrote nothing pass on stale outputs, and frames from
+        # a longer earlier video would be fed to COLMAP as this
+        # run's. The input folder itself is never touched.
+        _clear_directory(images_dir(cfg))
+        _remove_if_exists(database_path(cfg))
+        if cfg.segment:
+            _clear_directory(vcar_staging_dir(cfg))
 
-    # VRAM monitoring covers only the training stage: that is the stage
-    # the 16 GB budget in ENGINEERING_PLAN.md is about. One monitor for
-    # the whole run_pipeline call, started and stopped inside _run.
-    vram_monitor = VramMonitor(
-        nvidia_smi_bin=cfg.nvidia_smi_bin,
-        poll_interval_seconds=cfg.vram_poll_interval_seconds,
-    )
+        durations: dict[str, float] = {}
 
-    # The FasterGS config is generated before the training stage runs:
-    # the framework reads its dataset, method and checkpoint settings
-    # from this one file.
-    fastergs_config_path(cfg).parent.mkdir(parents=True, exist_ok=True)
-    fastergs_config_path(cfg).write_text(fastergs_config_text(cfg), encoding="utf-8")
-    print(f"[fastergs_train] config written to {fastergs_config_path(cfg)}", flush=True)
+        if input_kind == "images":
+            start = time.perf_counter()
+            images = find_images(cfg.input_path)
+            print(f"[prepare_images] copying {len(images)} images into {images_dir(cfg)}", flush=True)
+            for image in images:
+                shutil.copy2(image, images_dir(cfg) / image.name)
+            durations["prepare_images"] = time.perf_counter() - start
 
-    # Every planned stage except collision and segmentation runs first:
-    # the collision command reads the exported splat
-    # (output/visuals/scene.ply), which only exists after the export copy
-    # below, and segmentation is ordered after mesh extraction and before
-    # collision by the plan, in the block after the export copy.
-    for stage, command, cwd in planned:
-        if stage in ("collision", "vcar_segmentation"):
-            continue
-        durations[stage] = _run(
-            stage,
-            command,
-            cwd=cwd,
-            vram_monitor=vram_monitor if stage == "fastergs_train" else None,
+        # VRAM monitoring covers only the training stage: that is the stage
+        # the 16 GB budget in ENGINEERING_PLAN.md is about. One monitor for
+        # the whole run_pipeline call, started and stopped inside _run.
+        vram_monitor = VramMonitor(
+            nvidia_smi_bin=cfg.nvidia_smi_bin,
+            poll_interval_seconds=cfg.vram_poll_interval_seconds,
         )
 
-    # Export: the trained splat and the TSDF mesh move into the output layout.
-    for source, target, label in (
-        (splat_path(cfg), splat_out_path(cfg), "trained splat (final.ply)"),
-        (tsdf_mesh_path(cfg), mesh_out_path(cfg), "TSDF mesh (mesh.ply)"),
-    ):
-        if not source.is_file():
-            raise RuntimeError(f"expected output missing after training: {label}: {source}")
-        shutil.copy2(source, target)
-        print(f"[export] {label}: {source} -> {target}", flush=True)
+        # The FasterGS config is generated before the training stage runs:
+        # the framework reads its dataset, method and checkpoint settings
+        # from this one file.
+        fastergs_config_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+        fastergs_config_path(cfg).write_text(fastergs_config_text(cfg), encoding="utf-8")
+        print(f"[fastergs_train] config written to {fastergs_config_path(cfg)}", flush=True)
 
-    segmentation_outputs: list[str] = []
-    if cfg.segment:
-        vcar_stage, vcar_command, vcar_cwd = next(
-            entry for entry in planned if entry[0] == "vcar_segmentation"
+        # Every planned stage except collision and segmentation runs first:
+        # the collision command reads the exported splat
+        # (output/visuals/scene.ply), which only exists after the export copy
+        # below, and segmentation is ordered after mesh extraction and before
+        # collision by the plan, in the block after the export copy.
+        for stage, command, cwd in planned:
+            if stage in ("collision", "vcar_segmentation"):
+                continue
+            if stage == "colmap_mapper":
+                _clear_directory(sparse_dir(cfg))
+            elif stage == "colmap_image_undistorter":
+                _clear_directory(undistorted_dir(cfg))
+            elif stage == "fastergs_train":
+                _remove_if_exists(splat_path(cfg))
+            elif stage == "tsdf_mesh":
+                _remove_if_exists(tsdf_mesh_path(cfg))
+                _remove_if_exists(
+                    tsdf_mesh_path(cfg).parent
+                    / (tsdf_mesh_path(cfg).name + ".json"))
+            durations[stage] = _run(
+                stage,
+                command,
+                cwd=cwd,
+                vram_monitor=vram_monitor if stage == "fastergs_train" else None,
+            )
+
+        # Export: the trained splat and the TSDF mesh move into the output layout.
+        for source, target, label in (
+            (splat_path(cfg), splat_out_path(cfg), "trained splat (final.ply)"),
+            (tsdf_mesh_path(cfg), mesh_out_path(cfg), "TSDF mesh (mesh.ply)"),
+        ):
+            if not source.is_file():
+                raise RuntimeError(f"expected output missing after training: {label}: {source}")
+            shutil.copy2(source, target)
+            print(f"[export] {label}: {source} -> {target}", flush=True)
+
+        segmentation_outputs: list[str] = []
+        if cfg.segment:
+            vcar_stage, vcar_command, vcar_cwd = next(
+                entry for entry in planned if entry[0] == "vcar_segmentation"
+            )
+            durations[vcar_stage] = _run(
+                vcar_stage, vcar_command, cwd=vcar_cwd, env=_vcar_env(cfg)
+            )
+            segmentation_outputs = copy_segmentation_outputs(cfg)
+
+        # Mesh cleanup (Phase 7, duty 6): in place on the exported mesh,
+        # after extraction and export, before the GLB conversion below and
+        # before the collision stage. The collision stage reads
+        # visuals/scene.ply, not this mesh, and cleanup does not touch
+        # scene.ply, so collision input is unchanged.
+        cleanup_start = time.perf_counter()
+        if cfg.cleanup_enabled:
+            mesh_cleanup = clean_mesh_file(mesh_out_path(cfg), cfg)
+        else:
+            mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup disabled")
+            print("[mesh_cleanup] disabled by configuration", flush=True)
+        durations["mesh_cleanup"] = time.perf_counter() - cleanup_start
+
+        # Mesh to GLB: the plan's primary faithful mesh is the GLB. This is
+        # an in-process stage, not a subprocess: it converts the exported
+        # PLY with this file's own standard library converter, records its
+        # timing like every other stage, and stops loudly if the GLB does
+        # not appear. The PLY stays beside the GLB (see mesh_out_path).
+        _remove_if_exists(mesh_glb_out_path(cfg))
+        print(
+            f"[mesh_to_glb] converting {mesh_out_path(cfg)} -> {mesh_glb_out_path(cfg)}",
+            flush=True,
         )
-        durations[vcar_stage] = _run(
-            vcar_stage, vcar_command, cwd=vcar_cwd, env=_vcar_env(cfg)
+        glb_start = time.perf_counter()
+        vertex_count, face_count, triangle_count = convert_ply_to_glb(
+            mesh_out_path(cfg), mesh_glb_out_path(cfg)
         )
-        segmentation_outputs = copy_segmentation_outputs(cfg)
-
-    # Mesh cleanup (Phase 7, duty 6): in place on the exported mesh,
-    # after extraction and export, before the GLB conversion below and
-    # before the collision stage. The collision stage reads
-    # visuals/scene.ply, not this mesh, and cleanup does not touch
-    # scene.ply, so collision input is unchanged.
-    cleanup_start = time.perf_counter()
-    if cfg.cleanup_enabled:
-        mesh_cleanup = clean_mesh_file(mesh_out_path(cfg), cfg)
-    else:
-        mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup disabled")
-        print("[mesh_cleanup] disabled by configuration", flush=True)
-    durations["mesh_cleanup"] = time.perf_counter() - cleanup_start
-
-    # Mesh to GLB: the plan's primary faithful mesh is the GLB. This is
-    # an in-process stage, not a subprocess: it converts the exported
-    # PLY with this file's own standard library converter, records its
-    # timing like every other stage, and stops loudly if the GLB does
-    # not appear. The PLY stays beside the GLB (see mesh_out_path).
-    print(
-        f"[mesh_to_glb] converting {mesh_out_path(cfg)} -> {mesh_glb_out_path(cfg)}",
-        flush=True,
-    )
-    glb_start = time.perf_counter()
-    vertex_count, face_count, triangle_count = convert_ply_to_glb(
-        mesh_out_path(cfg), mesh_glb_out_path(cfg)
-    )
-    durations["mesh_to_glb"] = time.perf_counter() - glb_start
-    if not mesh_glb_out_path(cfg).is_file():
-        raise RuntimeError(
-            f"expected output missing after mesh_to_glb stage: {mesh_glb_out_path(cfg)}"
+        durations["mesh_to_glb"] = time.perf_counter() - glb_start
+        if not mesh_glb_out_path(cfg).is_file():
+            raise RuntimeError(
+                f"expected output missing after mesh_to_glb stage: {mesh_glb_out_path(cfg)}"
+            )
+        print(
+            f"[mesh_to_glb] done in {durations['mesh_to_glb']:.1f}s: "
+            f"{vertex_count} vertices, {face_count} faces, "
+            f"{triangle_count} triangles",
+            flush=True,
         )
-    print(
-        f"[mesh_to_glb] done in {durations['mesh_to_glb']:.1f}s: "
-        f"{vertex_count} vertices, {face_count} faces, "
-        f"{triangle_count} triangles",
-        flush=True,
-    )
 
-    collision_stage, collision_command, collision_cwd = next(
-        entry for entry in planned if entry[0] == "collision"
-    )
-    durations[collision_stage] = _run(collision_stage, collision_command, cwd=collision_cwd)
-
-    # splat-transform writes its .collision.glb beside the voxel json;
-    # rename it to the output layout's name.
-    produced = collision_glb_path(cfg)
-    if not produced.is_file():
-        raise RuntimeError(
-            f"expected output missing after collision stage: {produced} "
-            f"(splat-transform writes it next to {voxel_out_path(cfg)})"
+        collision_stage, collision_command, collision_cwd = next(
+            entry for entry in planned if entry[0] == "collision"
         )
-    produced.replace(collision_out_path(cfg))
-    print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
+        _remove_if_exists(voxel_out_path(cfg))
+        _remove_if_exists(collision_glb_path(cfg))
+        _remove_if_exists(collision_out_path(cfg))
+        durations[collision_stage] = _run(collision_stage, collision_command, cwd=collision_cwd)
 
-    # Phase 4: verify what the pipeline actually produced. Metadata is
-    # written first, with the full check results, so a failed run still
-    # leaves a readable record of exactly what was wrong. Only then does
-    # a failure raise, so the run fails loudly and is never reported as
-    # a success.
-    quality_start = time.perf_counter()
-    quality = run_quality_checks(cfg, mesh_cleanup=mesh_cleanup)
-    durations["quality_checks"] = time.perf_counter() - quality_start
-    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg))
-    _write_metadata(cfg, metadata)
-    ensure_quality_passed(quality)
-    return metadata
+        # splat-transform writes its .collision.glb beside the voxel json;
+        # rename it to the output layout's name.
+        produced = collision_glb_path(cfg)
+        if not produced.is_file():
+            raise RuntimeError(
+                f"expected output missing after collision stage: {produced} "
+                f"(splat-transform writes it next to {voxel_out_path(cfg)})"
+            )
+        produced.replace(collision_out_path(cfg))
+        print(f"[export] collision mesh: {produced} -> {collision_out_path(cfg)}", flush=True)
+
+        # Phase 4: verify what the pipeline actually produced. Metadata is
+        # written first, with the full check results, so a failed run still
+        # leaves a readable record of exactly what was wrong. Only then does
+        # a failure raise, so the run fails loudly and is never reported as
+        # a success.
+        quality_start = time.perf_counter()
+        quality = run_quality_checks(cfg, mesh_cleanup=mesh_cleanup)
+        durations["quality_checks"] = time.perf_counter() - quality_start
+        metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg))
+        _write_metadata(cfg, metadata)
+        metadata_written = True
+        ensure_quality_passed(quality)
+        return metadata
+    except Exception as error:
+        if not metadata_written:
+            # A failed run still leaves a metadata record: which
+            # stages completed, their timings, and the error.
+            # Before this, metadata existed only for dry runs,
+            # quality failures, and successes, so the commonest
+            # failure (a stage dying) left no record at all.
+            failure = _base_metadata(
+                cfg,
+                False,
+                durations,
+                [],
+                vram=(vram_monitor.to_dict() if vram_monitor is not None
+                      else _unavailable_vram(cfg, f"run failed: {error}")),
+                quality_checks=skipped_quality_checks(
+                    cfg, f"run failed before quality checks: {error}"),
+                mesh_cleanup=skipped_mesh_cleanup(
+                    cfg, f"run failed: {error}"),
+            )
+            failure["error"] = f"{type(error).__name__}: {error}"
+            try:
+                _write_metadata(cfg, failure)
+            except Exception:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------

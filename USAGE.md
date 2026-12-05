@@ -105,6 +105,10 @@ Every option, with its default and what it means in plain English:
 | `--input` | (required) | The video file to process, or the folder of images to process. A file is treated as video; a folder is treated as images. |
 | `--output-dir` | (required) | The folder the results are written to, in the layout shown below. Created if it does not exist. |
 | `--nerficg-dir` | (required) | The path to your clone of the NeRFICG framework, with FasterGS placed at `src/Methods/FasterGS` inside it. The orchestrator runs the framework's `train.py` from there, with a config it generates. |
+| `--python-bin` | `python` | The Python interpreter that runs the framework's `train.py` and the TSDF stage script. It must be able to import the TSDF stage's modules (gsplat, Open3D, pycolmap, torch, plyfile); the orchestrator checks this before any stage runs. Point this at the framework environment's Python on a new machine. |
+| `--colmap-bin` | `colmap` | The COLMAP program. |
+| `--ffmpeg-bin` | `ffmpeg` | The ffmpeg program (used for video inputs only). |
+| `--splat-transform-bin` | `splat-transform` | The splat-transform program that writes the voxel grid and the collision mesh. |
 | `--iterations` | `30000` | How many training steps FasterGS runs. More steps generally mean a cleaner splat and mesh, and a longer run. |
 | `--image-scale-factor` | `0.5` | Training image scale for the framework's Colmap dataset: `0.5` trains on images at half size in each dimension. A smaller number means smaller images, less video memory, faster training, and less fine detail. Lower this if the 16 GB card runs out of memory. The TSDF stage renders depths at the same scale. |
 | `--depth-opacity-threshold` | `0.5` | TSDF stage: rendered pixels whose accumulated opacity is below this are masked out of the fusion as unreliable. |

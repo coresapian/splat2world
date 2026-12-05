@@ -50,6 +50,17 @@ class RobustExtentTests(unittest.TestCase):
         self.assertLess(robust, 2.0)
 
 
+    def test_nan_mean_does_not_poison_raw_extent(self):
+        import numpy as np
+        import tsdf_mesh
+        centres = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+        means = np.array([[0.5, 0.0, 0.0]] * 20 + [[np.nan, 0.0, 0.0]])
+        robust, raw = tsdf_mesh._robust_extent(centres, means)
+        self.assertTrue(np.isfinite(raw))
+        self.assertLess(raw, 3.0)
+        self.assertTrue(np.isfinite(robust))
+
+
 @unittest.skipUnless(_numpy_works(), "working numpy not available")
 class CamFromWorldTests(unittest.TestCase):
     def test_property_and_method_shapes_both_work(self):

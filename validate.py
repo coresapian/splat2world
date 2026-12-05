@@ -118,7 +118,7 @@ def parse_ply_header(path: Path) -> dict | None:
             raw = handle.read(65536)
     except OSError:
         return None
-    if not raw.startswith(b"ply"):
+    if raw.split(b"\n", 1)[0].strip() != b"ply":
         return None
     header_end = raw.find(b"end_header")
     if header_end == -1:
@@ -130,24 +130,11 @@ def parse_ply_header(path: Path) -> dict | None:
         if len(parts) == 3 and parts[0] == "format":
             result["format"] = parts[1]
         if len(parts) == 3 and parts[0] == "element":
-            if parts[1] == "vertex":
-                result["vertex"] = int(parts[2]) if parts[2].isdigit() else 0
-            if parts[1] == "face":
-                result["face"] = int(parts[2]) if parts[2].isdigit() else 0
+            if parts[1] in ("vertex", "face"):
+                if not parts[2].isdigit():
+                    return None
+                result[parts[1]] = int(parts[2])
     return result
-
-
-def parse_glb_header(path: Path) -> dict | None:
-    """Return {'version': int, 'length': int} for a binary glTF, or None."""
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(12)
-    except OSError:
-        return None
-    if len(raw) < 12 or raw[:4] != b"glTF":
-        return None
-    version, length = struct.unpack("<II", raw[4:12])
-    return {"version": version, "length": length}
 
 
 def ply_expected_triangle_count(path: Path, header: dict) -> int | None:
@@ -164,24 +151,25 @@ def ply_expected_triangle_count(path: Path, header: dict) -> int | None:
     """
     if header.get("format") != "ascii":
         return None
-    try:
-        text = path.read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return None
-    marker = text.find("end_header")
-    if marker == -1:
-        return None
-    body = text[marker + len("end_header") :]
     expected = 0
     seen = 0
-    for line in body.splitlines():
-        parts = line.split()
-        if not parts or not parts[0].isdigit():
-            continue
-        count = int(parts[0])
-        if count >= 3 and len(parts) == count + 1 and all(p.lstrip("-").isdigit() for p in parts):
-            expected += count - 2
-            seen += 1
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            in_body = False
+            for line in handle:
+                if not in_body:
+                    if "end_header" in line:
+                        in_body = True
+                    continue
+                parts = line.split()
+                if not parts or not parts[0].isdigit():
+                    continue
+                count = int(parts[0])
+                if count >= 3 and len(parts) == count + 1 and all(p.isdigit() for p in parts):
+                    expected += count - 2
+                    seen += 1
+    except OSError:
+        return None
     if seen != header.get("face"):
         return None
     return expected
@@ -233,7 +221,7 @@ def count_colmap_registered_images(images_txt: Path) -> int | None:
     """
     try:
         return shared_parsers.images_txt_entry_count(images_txt)
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -261,6 +249,11 @@ def find_number(data: object, names: tuple[str, ...]) -> float | None:
                     and not isinstance(value, bool):
                 return float(value)
         for value in data.values():
+            found = find_number(value, names)
+            if found is not None:
+                return found
+    if isinstance(data, (list, tuple)):
+        for value in data:
             found = find_number(value, names)
             if found is not None:
                 return found
@@ -319,7 +312,7 @@ def get_vram_info(metadata: dict) -> tuple[float | None, str | None]:
             reason = vram.get("unavailable_reason")
             return None, str(reason) if reason else "monitoring unavailable"
         peak = vram.get("peak_mib")
-        if isinstance(peak, (int, float)):
+        if isinstance(peak, (int, float)) and not isinstance(peak, bool):
             return float(peak), None
         return None, "vram object present but peak_mib is null"
     exact = find_number(metadata, ("vram_peak_mb", "peak_vram_mb", "vram_max_mb"))
@@ -328,20 +321,19 @@ def get_vram_info(metadata: dict) -> tuple[float | None, str | None]:
     return None, None
 
 
-def find_vram_peak_mb(metadata: dict) -> float | None:
-    """Peak VRAM from get_vram_info (kept for callers).
-
-    The Phase 2 value is MiB. A pre Phase 2 vram_peak_mb value, if one
-    is ever read, is compared against the same MiB thresholds; the
-    difference is under 5 percent and no such file exists yet.
-    """
-    peak, _reason = get_vram_info(metadata)
-    return peak
-
-
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
+
+
+def _reject_non_finite(token: str) -> None:
+    # Python's json module accepts NaN/Infinity by default; the
+    # orchestrator writes metadata with the same module, so a
+    # non-finite value can reach this harness. int()/comparisons
+    # on such values raise or misbehave deep inside the checks;
+    # reject them at load time so the metadata check fails with a
+    # named cause instead (audit V3).
+    raise ValueError(f"metadata.json contains a non-finite number: {token}")
 
 
 def _default_work_dir(output_dir: Path) -> Path:
@@ -368,7 +360,10 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         checks.append(Check("metadata", FAIL, "metadata.json missing"))
     else:
         try:
-            metadata = json.loads(metadata_file.read_text(encoding="utf-8"))
+            metadata = json.loads(
+                metadata_file.read_text(encoding="utf-8"),
+                parse_constant=_reject_non_finite,
+            )
             if not isinstance(metadata, dict):
                 raise ValueError("metadata.json is not a JSON object")
         except (ValueError, OSError) as error:
@@ -389,11 +384,14 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
     # 2. Frames extracted.
     frames: int | None = None
     if work_dir is not None and (work_dir / "scene" / "images").is_dir():
-        frames = sum(
-            1
-            for entry in (work_dir / "scene" / "images").iterdir()
-            if entry.is_file() and entry.suffix.lower() in IMAGE_SUFFIXES
-        )
+        try:
+            frames = sum(
+                1
+                for entry in (work_dir / "scene" / "images").iterdir()
+                if entry.is_file() and entry.suffix.lower() in IMAGE_SUFFIXES
+            )
+        except OSError:
+            frames = None
     if frames is None:
         from_metadata = find_number(
             metadata,
@@ -425,10 +423,9 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                 images_txt = sparse_model / "images.txt"
                 if images_txt.is_file():
                     registered = count_colmap_registered_images(images_txt)
-            if registered is not None:
-                if frames:
-                    rate = 100.0 * registered / frames
-                    rate_detail = f"{registered} of {frames} images registered"
+            if registered is not None and frames:
+                rate = 100.0 * registered / frames
+                rate_detail = f"{registered} of {frames} images registered"
                 break
     if rate is None:
         # Phase 4's exact summary key is a fraction in [0, 1], not a
@@ -452,6 +449,10 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
         checks.append(
             Check("colmap_registration", WARN, "cannot be verified (no COLMAP text model, no metadata field)")
         )
+    elif rate > 100.0:
+        checks.append(
+            Check("colmap_registration", FAIL, f"{rate:.1f} percent is over 100 percent, {rate_detail}")
+        )
     elif rate >= REGISTRATION_PASS:
         checks.append(Check("colmap_registration", PASS, f"{rate:.1f} percent, {rate_detail}"))
     elif rate >= REGISTRATION_WARN:
@@ -464,7 +465,9 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
     missing_stages = [
         stage
         for stage in REQUIRED_STAGES
-        if not isinstance(durations.get(stage), (int, float)) or durations[stage] <= 0
+        if not isinstance(durations.get(stage), (int, float))
+        or isinstance(durations.get(stage), bool)
+        or durations[stage] <= 0
     ]
     if not isinstance(iterations, (int, float)):
         checks.append(Check("training_completion", FAIL, "metadata has no iteration count"))
@@ -489,7 +492,11 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
 
     # 5. Run time.
     total_seconds = sum(
-        value for value in durations.values() if isinstance(value, (int, float))
+        value
+        for value in durations.values()
+        if isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and value > 0
     )
     if total_seconds <= 0:
         checks.append(Check("run_time", FAIL, "no stage timings in metadata"))
@@ -593,8 +600,8 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                 after_vertices = cleanup.get("vertices_after")
                 after_faces = cleanup.get("faces_after")
                 cleanup_mismatch = (
-                    (isinstance(after_vertices, (int, float)) and int(after_vertices) != vertices)
-                    or (isinstance(after_faces, (int, float)) and int(after_faces) != faces)
+                    (isinstance(after_vertices, (int, float)) and not isinstance(after_vertices, bool) and int(after_vertices) != vertices)
+                    or (isinstance(after_faces, (int, float)) and not isinstance(after_faces, bool) and int(after_faces) != faces)
                 )
                 if cleanup_mismatch:
                     mismatch = True
@@ -622,10 +629,13 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
     if not collision_file.is_file():
         checks.append(Check("collision_mesh", FAIL, "geometry/collision_mesh.glb missing"))
     else:
-        glb = parse_glb_header(collision_file)
-        size = collision_file.stat().st_size
-        if glb is None or glb["version"] != 2:
-            checks.append(Check("collision_mesh", FAIL, "collision_mesh.glb is not binary glTF version 2"))
+        try:
+            size = collision_file.stat().st_size
+        except OSError:
+            size = -1
+        glb_counts = parse_glb_mesh_counts(collision_file) if size >= 0 else None
+        if glb_counts is None:
+            checks.append(Check("collision_mesh", FAIL, "collision_mesh.glb is not a structurally valid binary glTF version 2 file with mesh counts"))
         elif size < COLLISION_PASS_BYTES:
             checks.append(Check("collision_mesh", WARN, f"collision_mesh.glb valid glTF but only {size} bytes"))
         elif not voxel_ok:
@@ -662,17 +672,17 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             if isinstance(listed, list):
                 for entry in listed:
                     candidate = Path(str(entry))
-                    if not candidate.is_absolute():
+                    if candidate.is_absolute():
+                        # An absolute path recorded on the machine
+                        # that ran the pipeline is evidence only
+                        # through the portable fallback: the file of
+                        # that name inside this output folder's
+                        # segmentation directory. A same-named file
+                        # elsewhere on the validating machine proves
+                        # nothing about this run (audit V10).
+                        candidate = output_dir / "segmentation" / candidate.name
+                    else:
                         candidate = output_dir / candidate
-                    elif not candidate.is_file():
-                        # An absolute path recorded on the machine that
-                        # ran the pipeline: on any other machine (or a
-                        # moved output folder) resolve it against this
-                        # output folder's segmentation directory, where
-                        # the file actually lives.
-                        portable = output_dir / "segmentation" / candidate.name
-                        if portable.is_file():
-                            candidate = portable
                     if not candidate.is_file():
                         missing_listed.append(str(entry))
             # Cross-check against Phase 4's summary counts (commit
@@ -699,8 +709,15 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
                     f"Phase 4 summary says {int(present_objects)} objects present, "
                     f"folder holds {len(objects)}"
                 )
+            invalid_objects = [
+                str(path.name) for path in objects if parse_ply_header(path) is None
+            ]
             if not segmentation_dir.is_dir():
                 checks.append(Check("segmentation", FAIL, "segmentation/ folder missing on a --segment run"))
+            elif invalid_objects:
+                checks.append(
+                    Check("segmentation", FAIL, f"segmentation object files are not valid PLYs: {', '.join(invalid_objects)}")
+                )
             elif not objects:
                 checks.append(Check("segmentation", FAIL, "segmentation enabled but no object_*.ply in segmentation/"))
             elif missing_listed:
@@ -860,8 +877,12 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             # mesh_glb_triangle_count under quality_checks.summary,
             # plus their mesh_counts_match verdict. Two records of
             # the same file that disagree warn, never silently pass.
-            p4_vertices = find_number(metadata, ("mesh_glb_vertex_count",))
-            p4_triangles = find_number(metadata, ("mesh_glb_triangle_count",))
+            p4_vertices = summary_number(metadata, "mesh_glb_vertex_count")
+            if p4_vertices is None:
+                p4_vertices = find_number(metadata, ("mesh_glb_vertex_count",))
+            p4_triangles = summary_number(metadata, "mesh_glb_triangle_count")
+            if p4_triangles is None:
+                p4_triangles = find_number(metadata, ("mesh_glb_triangle_count",))
             records_disagree = (
                 (p4_vertices is not None and int(p4_vertices) != g_vertices)
                 or (p4_triangles is not None and int(p4_triangles) != g_faces)

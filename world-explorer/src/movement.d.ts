@@ -55,9 +55,10 @@ export interface MovementController {
   dispose(): void;
   /** Test/debug hooks: simulate keys without a DOM, and probe ground. */
   _setKeys(codes: string[]): void;
+  _clearTestMode(): void;
   _groundHitAt(x: number, z: number, fromY?: number): GroundHit | null;
 }
 
-export declare function createMovement(options?: MovementOptions): MovementController;
-export declare function createMovementController(options?: MovementOptions): MovementController;
-export declare function prepareCollisionObject(root: THREE.Object3D | null): THREE.Object3D[];
+export declare function createMovement(options: MovementOptions): MovementController;
+export declare function createMovementController(options: MovementOptions): MovementController;
+export declare function prepareCollisionObject(root: THREE.Object3D | null): THREE.Mesh[];

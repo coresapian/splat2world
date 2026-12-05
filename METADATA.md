@@ -39,6 +39,7 @@ Created by `_make_output_layout` on every run, including dry runs:
 ```
 output/
   geometry/
+    high_quality_mesh.glb    the primary faithful mesh (Phase 6 conversion of the PLY)
     high_quality_mesh.ply    faithful mesh from TSDF depth fusion
     collision_mesh.glb       collision mesh from splat-transform
     scene.voxel.json         voxel grid written by splat-transform
@@ -354,8 +355,9 @@ post-cleanup too.
 ## What Phase 5's grader reads (reader contract)
 
 `validate.py` reads, by exact name: `dry_run`, `iterations`,
-`stage_durations_seconds` (requiring `colmap_mapper`, `fastergs_train`,
-`tsdf_mesh`, and `collision` to be present and above zero),
+`stage_durations_seconds` (requiring `colmap_mapper`,
+`colmap_image_undistorter`, `fastergs_train`, `tsdf_mesh`, and
+`collision` to be present and above zero),
 `vram` (exact Phase 2 shape), `segmentation` (`enabled`, `outputs`),
 `quality_checks` (`passed`, `skipped`, `reason`, `checks`), and
 `outputs.high_quality_mesh_glb`. It also searches recursively, at any

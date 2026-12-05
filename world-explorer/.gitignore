@@ -6,3 +6,6 @@ screenshot*.png
 
 # Bundled real sample scene ships with the app (repo root ignores *.splat for pipeline outputs)
 !public/sample/bonsai-7k-mini.splat
+
+# Tracked sample mesh (the repo root ignores *.glb for pipeline outputs)
+!public/sample-mesh/Box.glb

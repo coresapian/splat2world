@@ -6,7 +6,7 @@ Automated, fully local, open-source pipeline that converts iPhone 15 Pro Max vid
 - **Gaussian splat** provides photoreal visual appearance in Unreal via NanoGS or StarLightGS.
 - **Segmentation** (VCAR) enables object-level isolation and editing.
 
-Primary path: COLMAP → FasterGS training (NeRFICG framework) → TSDF depth fusion mesh → VCAR → splat-transform → hybrid export.
+Primary path: COLMAP → FasterGS training (NeRFICG framework) → TSDF depth fusion mesh → mesh cleanup → PLY to GLB conversion → VCAR segmentation (only with `--segment`) → splat-transform → hybrid export.
 
 Target hardware: NVIDIA RTX 4060 Ti 16 GB.
 
@@ -14,20 +14,28 @@ Full design: [ENGINEERING_PLAN.md](ENGINEERING_PLAN.md) (v2.1, 2026-11-29)
 
 ## Status
 
-Phase 1 built on 2026-11-29: `orchestrator.py` runs the minimal pipeline
-end to end (COLMAP → FasterGS train → TSDF mesh → splat-transform
-collision mesh), with unit tests in `tests/`. It has not yet been run
-against a real capture on the 4060 Ti machine.
+All phases are built and merged, and the pipeline has run end to end
+on a real capture on the 4060 Ti machine (see SETUP.md):
+COLMAP → FasterGS train (with VRAM monitoring) → TSDF mesh → mesh
+cleanup → PLY to GLB conversion → VCAR segmentation (opt-in, with
+`--segment`) → splat-transform collision mesh → Phase 4 quality
+checks, which write their verdict into `metadata.json` whether the
+run passes or fails. `validate.py` grades a finished run
+independently against [VALIDATION.md](VALIDATION.md).
 
 - Setup on the target machine: [SETUP.md](SETUP.md)
 - Running it and reading the outputs: [USAGE.md](USAGE.md)
+- The metadata record: [METADATA.md](METADATA.md)
 
-Roadmap (from the plan):
-1. Phase 1: Minimal orchestrator (COLMAP → FasterGS train → TSDF mesh → splat-transform) — built, awaiting a real-capture run
-2. Phase 2: VRAM monitoring and Hierarchical 3D Gaussians fallback
-3. Phase 3: VCAR automated segmentation
-4. Phase 4: Quality checks and metadata generation
-5. Phase 5: Validate on real iPhone captures and tune for the 4060 Ti
+Phases:
+1. Minimal orchestrator (COLMAP → FasterGS train → TSDF mesh → splat-transform) — built, run live
+2. VRAM monitoring — built. (The plan's Hierarchical 3DGS chunking
+   fallback on VRAM exceed was deliberately not built; see USAGE.md.)
+3. VCAR automated segmentation — built, opt-in with `--segment`
+4. Quality checks and metadata generation — built
+5. Validation harness (`validate.py`) — built
+6. PLY to GLB conversion (the GLB is the primary mesh) — built
+7. Mesh cleanup — built
 
 ## Outputs
 
@@ -35,9 +43,13 @@ Roadmap (from the plan):
 output/
 ├── geometry/
 │   ├── high_quality_mesh.glb
-│   └── collision_mesh.glb
+│   ├── high_quality_mesh.ply
+│   ├── collision_mesh.glb
+│   ├── scene.voxel.json
+│   └── scene.voxel.bin
 ├── visuals/
-│   └── scene.ply
+│   ├── scene.ply
+│   └── scene.spz          (web copy, when generated)
 ├── segmentation/
 │   └── object_*.ply
 └── metadata.json
