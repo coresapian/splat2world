@@ -59,41 +59,12 @@ from pathlib import Path
 
 import numpy as np
 
+import gausscam
 
-def load_colmap_cameras(scene_dir: Path):
-    """Undistorted COLMAP cameras + poses, in image-name order.
 
-    Mirrors tsdf_mesh._cameras: PINHOLE only, returns a list of dicts
-    with K (3x3), extr (3x4 world->camera), width, height, name.
-    Requires pycolmap, which splat2world's TSDF stage already uses.
-    """
-    import pycolmap
-
-    reconstruction = pycolmap.Reconstruction(str(scene_dir))
-    out = []
-    for image in reconstruction.images.values():
-        camera = image.camera
-        if camera.model.name != "PINHOLE":
-            raise ValueError(
-                f"camera {camera.camera_id} is {camera.model.name}, "
-                "MVTracker adapter needs the undistorted PINHOLE model"
-            )
-        fx, fy, cx, cy = (float(p) for p in camera.params)
-        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float32)
-        extr = np.zeros((3, 4), dtype=np.float32)
-        extr[:3, :3] = image.cam_from_world.rotation.matrix().astype(np.float32)
-        extr[:3, 3] = np.asarray(image.cam_from_world.translation, dtype=np.float32)
-        out.append(
-            {
-                "name": image.name,
-                "K": K,
-                "extr": extr,
-                "width": int(camera.width),
-                "height": int(camera.height),
-            }
-        )
-    out.sort(key=lambda c: c["name"])
-    return out
+# Extracted 2026-12-07 into splat-packages (gausscam 0.1.0);
+# alias keeps the old name and contract working unchanged.
+load_colmap_cameras = gausscam.read_colmap_cameras_extr
 
 
 def camera_centers(extrs: np.ndarray) -> np.ndarray:

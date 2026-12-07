@@ -116,6 +116,8 @@ from pathlib import Path
 
 import shared_parsers
 
+import gaussio
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -1612,55 +1614,9 @@ def _unavailable_vram(cfg: Config, reason: str) -> dict:
 # whether a run was good and by how much.
 
 
-def parse_ply_header(path: Path) -> dict:
-    """Parse a PLY file header. Returns format and element counts.
-
-    The result is {"format": str, "vertex_count": int, "face_count": int},
-    where a missing element counts as 0. Raises ValueError when the file
-    does not start with the PLY magic, has no format line, has no vertex
-    element, or has no end_header line. Only the header is read; the body
-    (ASCII or binary) is never decoded, which is all a count check needs.
-    """
-    with open(path, "rb") as handle:
-        raw = handle.read(65536)
-    try:
-        text = raw.decode("ascii")
-    except UnicodeDecodeError:
-        raise ValueError(f"PLY header is not ASCII text: {path}") from None
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "ply":
-        raise ValueError(f"not a PLY file (missing 'ply' magic line): {path}")
-    ply_format = None
-    counts: dict[str, int] = {}
-    saw_end_header = False
-    for line in lines[1:]:
-        stripped = line.strip()
-        if stripped == "end_header":
-            saw_end_header = True
-            break
-        if stripped.startswith("format "):
-            ply_format = stripped.split()[1]
-        elif stripped.startswith("element "):
-            parts = stripped.split()
-            if len(parts) != 3:
-                raise ValueError(f"malformed PLY element line {line!r} in {path}")
-            try:
-                counts[parts[1]] = int(parts[2])
-            except ValueError:
-                raise ValueError(
-                    f"malformed PLY element count {line!r} in {path}"
-                ) from None
-    if ply_format is None:
-        raise ValueError(f"PLY file has no format line: {path}")
-    if not saw_end_header:
-        raise ValueError(f"PLY file has no end_header line: {path}")
-    if "vertex" not in counts:
-        raise ValueError(f"PLY file has no vertex element: {path}")
-    return {
-        "format": ply_format,
-        "vertex_count": counts["vertex"],
-        "face_count": counts.get("face", 0),
-    }
+# Extracted 2026-12-07 into splat-packages (gaussio 0.1.0);
+# alias keeps the old import site working unchanged.
+parse_ply_header = gaussio.parse_ply_header
 
 
 def parse_glb_mesh_counts(path: Path) -> dict:
