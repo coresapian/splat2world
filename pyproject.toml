@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "splat2world"
+version = "0.1.0"
+description = "splat2world: iPhone video or image folder to a trained Gaussian splat, TSDF mesh, and GLB exports, with validation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+api = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+mesh = [
+    "scipy>=1.11",
+    "gsplat>=1.4",
+    "open3d>=0.18",
+    "pycolmap>=3.10",
+    "torch>=2.4",
+    "plyfile>=1.0",
+    "opencv-python>=4.8",
+    # Private distribution, not on PyPI: install from the GitHub tag, e.g.
+    # pip install "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@v0.1.0"
+    # The extract-gaussio-gausscam branch of this repo imports gaussio and
+    # gausscam from that distribution; main does not import them yet.
+    "splat-packages>=0.1.0",
+]
+test = [
+    "pytest>=8",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+splat2world = "orchestrator:main"
+splat2world-validate = "validate:main"
+
+[tool.setuptools]
+py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api"]
