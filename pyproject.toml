@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "splat2world"
-version = "0.1.1"description = "splat2world: iPhone video or image folder to a trained Gaussian splat, TSDF mesh, and GLB exports, with validation"
+version = "0.1.1"
+description = "splat2world: iPhone video or image folder to a trained Gaussian splat, TSDF mesh, and GLB exports, with validation"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
