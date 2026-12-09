@@ -3,8 +3,11 @@
 Phase 1 pipeline plus Phase 2 part 1 (VRAM monitoring during training), Phase 3 (VCAR segmentation), and Phase 4 (quality checks on the outputs).
 
 The orchestrator takes an iPhone video, or a folder of images, and runs
-the whole pipeline in order: frame extraction (video only), COLMAP
-(including image undistortion), FasterGS training in the NeRFICG
+the whole pipeline in order: frame extraction (video only), camera
+poses (by default from DVLT, refined by matching, triangulation and
+bundle adjustment; with `--pose-source colmap`, the original COLMAP
+structure-from-motion path instead), image undistortion, FasterGS
+training in the NeRFICG
 framework, TSDF depth fusion for the mesh, export of the splat and
 mesh into the output layout, VCAR segmentation
 (only when `--segment` is passed), mesh cleanup of the
@@ -42,15 +45,20 @@ settings the real run will use.
 ### 2. Real run on a video
 
 ```
-python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG --dvlt-weights /path/to/dvlt-weights --dvlt-python-bin /path/to/dvlt-env/bin/python
 ```
 
 This extracts frames from the video at 2 frames per second (the default
-`--fps`), runs COLMAP on them, trains for 30,000 iterations (the default
+`--fps`), takes their poses from DVLT plus the refinement stage (the
+default `--pose-source dvlt-refined`; SETUP.md section 3.5 covers the
+DVLT install), trains for 30,000 iterations (the default
 `--iterations`), fuses the mesh by TSDF depth fusion, converts it to GLB, and builds the
 collision mesh. Training
 is the long stage. Expect it to take a while on a 4060 Ti; the orchestrator
 prints each stage as it starts so progress is visible.
+
+To run the original COLMAP pose path instead (no DVLT install needed),
+add `--pose-source colmap` and drop the DVLT options.
 
 ### 3. Real run with VCAR segmentation
 
@@ -113,7 +121,13 @@ Every option, with its default and what it means in plain English:
 | `--seed-pos` | `0,1.6,0` | A point inside the walkable space, as `x,y,z`, used twice: to keep the part of the scene connected to that point, and as the starting point for carving out walkable space for the collision mesh. `1.6` is eye height, in metres, at the origin. Move it if your scene's walkable area is not near the origin. |
 | `--voxel-size` | `0.05` | Edge length of the collision voxels, in world units (metres at normal scene scale). Smaller voxels follow the geometry more closely and produce larger files and slower collision generation. |
 | `--collision-mesh` | `smooth` | The style of collision mesh. `smooth` builds a smoothed marching-cubes mesh. `faces` builds a watertight mesh whose faces match the voxel grid exactly. |
-| `--matcher` | `sequential` | How COLMAP pairs images. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. |
+| `--matcher` | `sequential` | How COLMAP pairs images on the `colmap` pose path. `sequential` pairs each image with its neighbours, which is right for video frames. `exhaustive` pairs every image with every other image, which is slower and right for a folder of separate photos. The `dvlt-refined` pose path always matches exhaustively, as its refinement recipe specifies. |
+| `--pose-source` | `dvlt-refined` | Where the scene's camera poses come from. `dvlt-refined` runs DVLT on the frames, builds one shared SIMPLE_RADIAL camera from its poses (focal length from DVLT, principal point at the image centre, distortion starting at zero), then refines poses and camera together over five rounds of re-triangulation and bundle adjustment; the refined model feeds the same undistortion, training and mesh stages as always. `colmap` is the original COLMAP structure-from-motion path, unchanged. |
+| `--dvlt-python-bin` | `python` | The Python that runs the DVLT model itself: a Python with torch, accelerate and the DVLT package's dependencies installed (SETUP.md section 3.5). Only used with `--pose-source dvlt-refined`. |
+| `--dvlt-weights` | (required with `--pose-source dvlt-refined`) | The folder holding the DVLT weights (`model.safetensors` and `config.json`), from the `nvidia/dvlt` Hugging Face repository. |
+| `--dvlt-src` | (the installed dvlt package) | A DVLT repository checkout. When given, its `src/` folder is put first on the DVLT Python's module path, so the pipeline runs that checkout's DVLT code. The decode chunking the pipeline needs is passed as a model setting, so an unpatched upstream checkout works. |
+| `--dvlt-k` | `16` | The number of DVLT loop steps. The released checkpoint is valid for 8 to 16; 16 is its most accurate setting. |
+| `--dvlt-decode-chunk-size` | `16` | How many frames the DVLT ray and depth decoders process at once. With no chunking a 153-frame scene runs out of memory in the decode head on a 16 GB card; 16 frames per chunk is the setting the pipeline was validated with. |
 | `--work-dir` | `<output-dir name>-work`, beside the output folder | Scratch folder for the COLMAP scene (images, database, sparse model), the undistorted scene, and the trained model. Kept outside the output folder so the results stay clean, and kept after the run so a failure can be inspected. |
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. A dry run does not monitor VRAM (its metadata records VRAM monitoring as unavailable because it was a dry run), records the quality checks as skipped because no outputs were produced, and, with `--segment` and a readable configuration file, lists in its metadata the per-object files a real run would produce. |
 | `--nvidia-smi-bin` | `nvidia-smi` | The `nvidia-smi` program to poll for video memory during FasterGS training. Only used for monitoring. If it is not found, training still runs and the metadata records monitoring as unavailable. |
