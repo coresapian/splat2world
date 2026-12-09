@@ -72,6 +72,10 @@ from orchestrator import (  # noqa: E402
     write_ply_mesh,
     _base_metadata,
     read_ply_counts,
+    build_dvlt_commands,
+    dvlt_input_model_dir,
+    dvlt_output_path,
+    _planned_stages,
 )
 import struct
 
@@ -2128,6 +2132,193 @@ class ReviewRemediationP3Tests(unittest.TestCase):
                 encoding="utf-8")
             with self.assertRaises(ValueError):
                 convert_ply_to_glb(source, root / "out.glb")
+
+
+class DvltPoseSourceTests(unittest.TestCase):
+    def test_config_defaults_to_dvlt_refined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertEqual(cfg.pose_source, "dvlt-refined")
+            self.assertEqual(cfg.dvlt_k, 16)
+            self.assertEqual(cfg.dvlt_decode_chunk_size, 16)
+            self.assertEqual(cfg.dvlt_python_bin, "python")
+            self.assertIsNone(cfg.dvlt_weights)
+            self.assertIsNone(cfg.dvlt_src)
+            self.assertEqual(cfg.dvlt_script.name, "dvlt_pose.py")
+
+    def test_config_rejects_unknown_pose_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                make_cfg(Path(tmp), pose_source="vggt")
+
+    def test_config_rejects_dvlt_k_outside_checkpoint_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                make_cfg(Path(tmp), dvlt_k=7)
+            with self.assertRaises(ValueError):
+                make_cfg(Path(tmp), dvlt_k=17)
+
+    def test_config_rejects_non_positive_decode_chunk_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                make_cfg(Path(tmp), dvlt_decode_chunk_size=0)
+
+    def test_dvlt_commands_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(
+                root,
+                dvlt_weights=root / "weights",
+                dvlt_src=root / "dvlt-checkout",
+                matcher="sequential",
+            )
+            stages = build_dvlt_commands(cfg)
+            names = [name for name, _cmd, _cwd in stages]
+            self.assertEqual(
+                names,
+                [
+                    "dvlt_infer",
+                    "colmap_feature_extractor",
+                    "colmap_exhaustive_matcher",
+                    "dvlt_build_input",
+                    "dvlt_refine",
+                ],
+            )
+            commands = {name: cmd for name, cmd, _cwd in stages}
+            infer = commands["dvlt_infer"]
+            self.assertEqual(arg_value(infer, "--k"), "16")
+            self.assertEqual(arg_value(infer, "--decode-chunk-size"), "16")
+            self.assertEqual(
+                arg_value(infer, "--weights"), str(root / "weights")
+            )
+            self.assertEqual(
+                arg_value(infer, "--out"), str(dvlt_output_path(cfg))
+            )
+            self.assertEqual(
+                arg_value(infer, "--dvlt-src"),
+                str(root / "dvlt-checkout" / "src"),
+            )
+            # The recipe specifies exhaustive matching even when the
+            # COLMAP path would use the sequential matcher.
+            self.assertEqual(
+                commands["colmap_exhaustive_matcher"][1], "exhaustive_matcher"
+            )
+            build_input = commands["dvlt_build_input"]
+            self.assertEqual(
+                arg_value(build_input, "--out"), str(dvlt_input_model_dir(cfg))
+            )
+            refine = commands["dvlt_refine"]
+            self.assertEqual(
+                arg_value(refine, "--output-model"), str(sparse_model_dir(cfg))
+            )
+            self.assertEqual(
+                arg_value(refine, "--input-model"),
+                str(dvlt_input_model_dir(cfg)),
+            )
+
+    def test_planned_stages_dvlt_order_and_no_mapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), dvlt_weights=Path(tmp) / "weights")
+            names = [name for name, _cmd, _cwd in _planned_stages(cfg, "images")]
+            self.assertEqual(
+                names,
+                [
+                    "dvlt_infer",
+                    "colmap_feature_extractor",
+                    "colmap_exhaustive_matcher",
+                    "dvlt_build_input",
+                    "dvlt_refine",
+                    "colmap_image_undistorter",
+                    "fastergs_train",
+                    "tsdf_mesh",
+                    "collision",
+                ],
+            )
+
+    def test_planned_stages_colmap_path_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), pose_source="colmap")
+            names = [name for name, _cmd, _cwd in _planned_stages(cfg, "images")]
+            self.assertEqual(
+                names,
+                [
+                    "colmap_feature_extractor",
+                    "colmap_sequential_matcher",
+                    "colmap_mapper",
+                    "colmap_image_undistorter",
+                    "fastergs_train",
+                    "tsdf_mesh",
+                    "collision",
+                ],
+            )
+
+    def test_check_tools_dvlt_requires_weights(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_cfg(root)  # dvlt-refined, dvlt_weights=None
+            cfg.nerficg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.nerficg_dir / "train.py").write_text("")
+            (cfg.nerficg_dir / "src" / "Methods" / "FasterGS").mkdir(
+                parents=True
+            )
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("DVLT weights", str(caught.exception))
+
+    def test_dry_run_records_pose_source_and_dvlt_stages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(
+                root, input_path=input_dir, dvlt_weights=root / "weights"
+            )
+            result = run_pipeline(cfg, dry_run=True)
+            self.assertEqual(result["pose_source"], "dvlt-refined")
+            for stage in ("dvlt_infer", "dvlt_build_input", "dvlt_refine"):
+                self.assertIn(stage, result["stage_durations_seconds"])
+            self.assertNotIn(
+                "colmap_mapper", result["stage_durations_seconds"]
+            )
+
+
+class DvltRescaleIntrinsicsTests(unittest.TestCase):
+    """dvlt_pose.rescale_intrinsics: the converter arithmetic, pinned.
+
+    Skipped when numpy is unavailable: dvlt_pose.py's build-input stage
+    runs in the framework Python, which always has numpy, but the
+    orchestrator's own test suite also runs in minimal environments.
+    """
+
+    def test_rescale_matches_phase2_converter_numbers(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not available")
+        if not hasattr(np, "array"):
+            # A namespace-package shadow of numpy (a stray numpy/
+            # folder on sys.path) imports fine but is not numpy.
+            self.skipTest("numpy not available (namespace shadow)")
+        import dvlt_pose
+
+        # A 3840x2160 frame: scale 504/3840, resized 504x284, cropped to
+        # 504x280 (top offset 2). Intrinsics chosen so the full-res
+        # values reproduce the phase-2 converter's medians.
+        scale = 504 / 3840
+        intr = np.array(
+            [[[2802.7 * scale, 0.0, 1916.65 * scale],
+              [0.0, 2802.58 * scale, 1080.87 * scale - 2.0],
+              [0.0, 0.0, 1.0]]]
+        )
+        fxs, fys, cxs, cys = dvlt_pose.rescale_intrinsics(intr, 3840, 2160)
+        self.assertAlmostEqual(float(fxs[0]), 2802.7, places=4)
+        self.assertAlmostEqual(float(fys[0]), 2802.58, places=4)
+        self.assertAlmostEqual(float(cxs[0]), 1916.65, places=4)
+        self.assertAlmostEqual(float(cys[0]), 1080.87, places=4)
 
 
 if __name__ == "__main__":
