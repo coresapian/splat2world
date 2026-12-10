@@ -168,11 +168,13 @@ own, without retraining:
 python orchestrator.py publish --output-dir output-phase7 --splat-transform-bin /path/to/splat-transform
 ```
 
-Files travel to the Proxmox host (`--publish-pve-host`, default
-`root@192.168.0.10`) and are pushed into CT 103 (`--publish-ct-id`),
-where the splat-viewer `tools/publish.mjs` registers them. The machine
-running the publish therefore needs key-based ssh access to the
-Proxmox host.
+Files upload over HTTPS to the splat-viewer server's
+`POST /api/publish` endpoint, one request per file. The machine
+running the publish needs network access to splat.coresapian.com and
+the machine publish token: the `SPLAT_PUBLISH_TOKEN` environment
+variable when set, otherwise the token file named by
+`--publish-token-file` (default `~/.config/splat2world/publish-token`,
+mode 600). No ssh access to the Proxmox host is needed.
 
 ## Mesh cleanup (Phase 7)
 After the mesh is fused and copied to `geometry/high_quality_mesh.ply`,

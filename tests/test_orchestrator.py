@@ -2364,11 +2364,21 @@ class PublishToSplatLibraryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             run = self._run_dir(Path(td))
             commands = []
+            uploads = []
 
             def fake_run(command, label):
                 commands.append(command)
 
-            with mock.patch.object(orchestrator, "_publish_run", fake_run):
+            def fake_upload(file_path, **kwargs):
+                uploads.append((Path(file_path).name, kwargs))
+
+            with mock.patch.object(orchestrator, "_publish_run", fake_run), \
+                    mock.patch.object(
+                        orchestrator, "_publish_upload", fake_upload
+                    ), \
+                    mock.patch.dict(
+                        "os.environ", {"SPLAT_PUBLISH_TOKEN": "unit-test"}
+                    ):
                 record = orchestrator.publish_to_splat_library(run)
             self.assertEqual(record["scene_id"], "splat2world-output-test")
             self.assertEqual(record["gaussians"], 3)
@@ -2380,10 +2390,34 @@ class PublishToSplatLibraryTests(unittest.TestCase):
                 (run / "visuals" / "published.json").read_text()
             )
             self.assertEqual(written["scene_id"], record["scene_id"])
-            flat = " ".join(" ".join(c) for c in commands)
-            self.assertIn("--file /tmp/scene.spz", flat)
-            self.assertNotIn("--file /tmp/scene.ply", flat)
-            self.assertIn("publish.mjs", flat)
+            names = [name for name, _kwargs in uploads]
+            self.assertEqual(names, ["scene.spz"])
+            self.assertNotIn("scene.ply", names)
+            self.assertTrue(uploads[0][1]["first"])
+            self.assertTrue(uploads[0][1]["final"])
+            self.assertEqual(uploads[0][1]["token"], "unit-test")
+
+    def test_publish_token_resolution(self):
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "publish-token"
+            token_file.write_text("file-token\n")
+            with mock.patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("SPLAT_PUBLISH_TOKEN", None)
+                self.assertEqual(
+                    orchestrator._publish_token(token_file), "file-token"
+                )
+            with mock.patch.dict(
+                "os.environ", {"SPLAT_PUBLISH_TOKEN": "env-token"}
+            ):
+                self.assertEqual(
+                    orchestrator._publish_token(token_file), "env-token"
+                )
+            with mock.patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("SPLAT_PUBLISH_TOKEN", None)
+                with self.assertRaises(RuntimeError):
+                    orchestrator._publish_token(Path(td) / "missing")
 
     def test_publish_missing_splat_returns_error(self):
         with tempfile.TemporaryDirectory() as td:
