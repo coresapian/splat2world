@@ -3931,8 +3931,6 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     return metadata
 
 
-
-
 # ---------------------------------------------------------------------------
 # Publish to the splat library (splat.coresapian.com)
 # ---------------------------------------------------------------------------
