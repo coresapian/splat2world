@@ -120,6 +120,44 @@ ls <path-to-NeRFICG-clone>/train.py <path-to-NeRFICG-clone>/src/Methods/FasterGS
 If either is missing, the clone is incomplete and the orchestrator will
 stop rather than run a partial pipeline.
 
+## 3.5 DVLT (the default pose source)
+
+What it does here: the camera poses. DVLT (NVIDIA's feed-forward
+reconstruction model) predicts every frame's pose and intrinsics in
+one pass; the pipeline then refines those poses with the Keystone-form
+recipe (feature matching, triangulation, and five rounds of
+re-triangulation plus bundle adjustment, all driven by `dvlt_pose.py`
+beside the orchestrator, using the COLMAP install from section 1). The
+refined model is what the undistortion stage consumes, exactly as a
+COLMAP mapper model is consumed on the `--pose-source colmap` path.
+Only runs with the default `--pose-source dvlt-refined` need this
+section; `--pose-source colmap` runs skip DVLT entirely.
+
+Install summary:
+
+1. Clone the DVLT repository (https://github.com/nv-tlabs/dvlt) to a
+   location you will keep, and create its environment with the
+   repository's own instructions (Python 3.12, PyTorch 2.5.1). Pass
+   the environment's Python as `--dvlt-python-bin` and the checkout as
+   `--dvlt-src`. No patch to the checkout is needed: the decode
+   chunking the pipeline relies on is passed to the model as a
+   constructor setting (`--dvlt-decode-chunk-size`, default 16).
+2. Download the weights from the `nvidia/dvlt` Hugging Face repository
+   (`model.safetensors` and `config.json`) into a folder and pass that
+   folder as `--dvlt-weights`. The model's DINOv2 backbone downloads
+   automatically on first use, as in the repository's own demo.
+
+Verify the install in the DVLT environment's Python:
+
+```
+python -c "import torch, accelerate, dvlt; print(torch.__version__)"
+```
+
+This should print the torch version without an import error. The
+orchestrator also checks these three imports in the configured DVLT
+Python before any stage runs, so a missing one fails the run in
+seconds rather than after frame extraction.
+
 ## 4. TSDF mesh stage (gsplat, Open3D, pycolmap, torch, plyfile)
 
 What it does here: the mesh. Depths are rendered from the trained splat

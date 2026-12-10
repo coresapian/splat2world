@@ -82,6 +82,43 @@ class CamFromWorldTests(unittest.TestCase):
             result = tsdf_mesh._cam_from_world_matrix(image)
             self.assertTrue(np.array_equal(np.asarray(result), m))
 
+    def test_3x4_matrix_is_padded_to_4x4(self):
+        import numpy as np
+        import tsdf_mesh
+
+        class Rigid:
+            def __init__(self, m):
+                self.matrix = m
+
+        class Image:
+            def __init__(self, rigid):
+                self.cam_from_world = rigid
+
+        m34 = np.arange(12, dtype=np.float64).reshape(3, 4)
+        result = tsdf_mesh._cam_from_world_matrix(Image(Rigid(m34)))
+        self.assertEqual(result.shape, (4, 4))
+        self.assertTrue(np.array_equal(result[:3, :4], m34))
+        self.assertTrue(
+            np.array_equal(result[3], np.array([0.0, 0.0, 0.0, 1.0]))
+        )
+
+    def test_bad_shape_raises(self):
+        import numpy as np
+        import tsdf_mesh
+
+        class Rigid:
+            def __init__(self, m):
+                self.matrix = m
+
+        class Image:
+            def __init__(self, rigid):
+                self.cam_from_world = rigid
+
+        with self.assertRaises(ValueError):
+            tsdf_mesh._cam_from_world_matrix(
+                Image(Rigid(np.eye(3, dtype=np.float64)))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

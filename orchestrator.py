@@ -4,7 +4,18 @@ Pipeline (one input, end to end):
 
     iPhone video or image folder
       -> frame extraction          (ffmpeg, video inputs only)
-      -> SfM                       (COLMAP: feature_extractor, matcher, mapper)
+      -> poses                     (selected by pose_source:
+                                    "dvlt-refined" (the default) runs
+                                    DVLT inference, builds a shared
+                                    SIMPLE_RADIAL model from its poses,
+                                    and refines it in dvlt_pose.py
+                                    (COLMAP feature_extractor,
+                                    exhaustive matcher, five rounds of
+                                    re-triangulation + bundle
+                                    adjustment); "colmap" is the
+                                    original SfM path (COLMAP:
+                                    feature_extractor, matcher, mapper),
+                                    unchanged)
       -> image undistortion        (COLMAP image_undistorter: PINHOLE
                                     cameras and undistorted images, the
                                     scene form the trainer consumes)
@@ -154,6 +165,29 @@ class Config:
     voxel_size: float = 0.05
     collision_mesh: str = "smooth"
     matcher: str = "sequential"
+    # Pose source selection. "dvlt-refined" (the default) takes the
+    # scene's poses from DVLT, refined by the Keystone-form recipe in
+    # dvlt_pose.py; "colmap" is the original COLMAP SfM path, byte for
+    # byte the behaviour this pipeline had before the DVLT path existed.
+    pose_source: str = "dvlt-refined"
+    # DVLT pose stage settings (pose_source="dvlt-refined" only).
+    # dvlt_python_bin runs the DVLT model itself (a Python with torch
+    # and the dvlt package's dependencies); dvlt_weights is the DVLT
+    # weights folder (model.safetensors + config.json); dvlt_src, when
+    # given, is a DVLT repository checkout whose src/ directory is put
+    # first on the DVLT Python's module path, so the pipeline runs that
+    # checkout's code instead of whatever dvlt the Python has installed.
+    # dvlt_k is the number of loop steps (the released checkpoint is
+    # valid for 8..16); dvlt_decode_chunk_size is the decode chunking
+    # setting passed to the model constructor (with the upstream
+    # default of no chunking, a 153-frame scene exhausts a 16 GB card
+    # in the decode head).
+    dvlt_python_bin: str = "python"
+    dvlt_weights: Path | None = None
+    dvlt_src: Path | None = None
+    dvlt_k: int = 16
+    dvlt_decode_chunk_size: int = 16
+    dvlt_script: Path | None = None
     cleanup_enabled: bool = True
     cleanup_outlier_sigma: float = 5.0
     cleanup_min_component_vertices: int = 10
@@ -210,6 +244,29 @@ class Config:
             self.tsdf_script = Path(__file__).with_name("tsdf_mesh.py")
         else:
             self.tsdf_script = Path(self.tsdf_script)
+        if self.dvlt_script is None:
+            self.dvlt_script = Path(__file__).with_name("dvlt_pose.py")
+        else:
+            self.dvlt_script = Path(self.dvlt_script)
+        if self.dvlt_weights is not None:
+            self.dvlt_weights = Path(self.dvlt_weights)
+        if self.dvlt_src is not None:
+            self.dvlt_src = Path(self.dvlt_src)
+        if self.pose_source not in ("dvlt-refined", "colmap"):
+            raise ValueError(
+                f"pose_source must be 'dvlt-refined' or 'colmap', "
+                f"got {self.pose_source!r}"
+            )
+        if not 8 <= self.dvlt_k <= 16:
+            raise ValueError(
+                f"dvlt_k must be between 8 and 16 (the released DVLT "
+                f"checkpoint's valid loop-step range), got {self.dvlt_k!r}"
+            )
+        if self.dvlt_decode_chunk_size <= 0:
+            raise ValueError(
+                f"dvlt_decode_chunk_size must be greater than zero, "
+                f"got {self.dvlt_decode_chunk_size!r}"
+            )
         if not 0.0 < self.image_scale_factor <= 1.0:
             raise ValueError(
                 "image_scale_factor must be in (0, 1], "
@@ -286,6 +343,21 @@ def sparse_dir(cfg: Config) -> Path:
 def sparse_model_dir(cfg: Config) -> Path:
     """First COLMAP sparse model: sparse/0 (images.bin or images.txt here)."""
     return sparse_dir(cfg) / "0"
+
+
+def dvlt_output_path(cfg: Config) -> Path:
+    """Raw DVLT predictions (.npz) written by the dvlt infer stage."""
+    return cfg.work_dir / "dvlt_output.npz"
+
+
+def dvlt_refine_dir(cfg: Config) -> Path:
+    """Scratch for the DVLT refinement: input model + per-round models."""
+    return cfg.work_dir / "dvlt_refine"
+
+
+def dvlt_input_model_dir(cfg: Config) -> Path:
+    """Refinement input model (DVLT poses, shared SIMPLE_RADIAL camera)."""
+    return dvlt_refine_dir(cfg) / "model_in"
 
 
 def undistorted_dir(cfg: Config) -> Path:
@@ -1034,6 +1106,78 @@ def build_colmap_commands(cfg: Config) -> list[list[str]]:
     ]
 
 
+def build_dvlt_commands(cfg: Config) -> list[tuple[str, list[str], Path | None]]:
+    """DVLT pose source stages (pose_source="dvlt-refined"), in run order.
+
+    DVLT inference first (its median predicted focal is an input to the
+    refinement model construction), then COLMAP feature extraction and
+    exhaustive matching into the scene database (the refinement
+    triangulates from those matches; cfg.matcher does not apply here,
+    the recipe specifies exhaustive matching), then dvlt_pose.py builds
+    the refinement input model and refines it into sparse_model_dir,
+    the same slot the COLMAP mapper writes on the colmap path, so the
+    undistortion stage and everything after it are shared unchanged.
+    """
+    db = str(database_path(cfg))
+    images = str(images_dir(cfg))
+    infer = [
+        cfg.dvlt_python_bin,
+        str(cfg.dvlt_script),
+        "infer",
+        "--images",
+        images,
+        "--out",
+        str(dvlt_output_path(cfg)),
+        "--weights",
+        str(cfg.dvlt_weights) if cfg.dvlt_weights is not None else "<dvlt-weights>",
+        "--k",
+        str(cfg.dvlt_k),
+        "--decode-chunk-size",
+        str(cfg.dvlt_decode_chunk_size),
+    ]
+    if cfg.dvlt_src is not None:
+        infer += ["--dvlt-src", str(cfg.dvlt_src / "src")]
+    extractor = build_colmap_commands(cfg)[0]
+    matcher = [cfg.colmap_bin, "exhaustive_matcher", "--database_path", db]
+    build_input = [
+        cfg.python_bin,
+        str(cfg.dvlt_script),
+        "build-input",
+        "--npz",
+        str(dvlt_output_path(cfg)),
+        "--images",
+        images,
+        "--database",
+        db,
+        "--out",
+        str(dvlt_input_model_dir(cfg)),
+    ]
+    refine = [
+        cfg.python_bin,
+        str(cfg.dvlt_script),
+        "refine",
+        "--database",
+        db,
+        "--images",
+        images,
+        "--input-model",
+        str(dvlt_input_model_dir(cfg)),
+        "--output-model",
+        str(sparse_model_dir(cfg)),
+        "--work-dir",
+        str(dvlt_refine_dir(cfg)),
+        "--colmap-bin",
+        cfg.colmap_bin,
+    ]
+    return [
+        ("dvlt_infer", infer, None),
+        ("colmap_feature_extractor", extractor, None),
+        ("colmap_exhaustive_matcher", matcher, None),
+        ("dvlt_build_input", build_input, None),
+        ("dvlt_refine", refine, None),
+    ]
+
+
 def build_undistort_command(cfg: Config) -> list[str]:
     """COLMAP image_undistorter: PINHOLE cameras + undistorted images.
 
@@ -1397,10 +1541,35 @@ def check_tools(cfg: Config, input_kind: str) -> None:
                 f"required tool not found: VCAR data root "
                 f"(looked for {cfg.vcar_data_root})"
             )
+    if cfg.pose_source == "dvlt-refined":
+        if shutil.which(cfg.dvlt_python_bin) is None:
+            raise FileNotFoundError(
+                f"required tool not found: Python (for the DVLT pose "
+                f"stage) (looked for {cfg.dvlt_python_bin!r} on PATH)"
+            )
+        if not cfg.dvlt_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: DVLT pose script "
+                f"(looked for {cfg.dvlt_script})"
+            )
+        if cfg.dvlt_weights is None or not (
+            cfg.dvlt_weights / "model.safetensors"
+        ).is_file():
+            raise FileNotFoundError(
+                f"required tool not found: DVLT weights "
+                f"(looked for model.safetensors in {cfg.dvlt_weights})"
+            )
+        if cfg.dvlt_src is not None and not (cfg.dvlt_src / "src").is_dir():
+            raise FileNotFoundError(
+                f"required tool not found: DVLT source checkout "
+                f"(looked for {cfg.dvlt_src / 'src'})"
+            )
     # The mesh_to_glb stage has no external tool; its up-front check
     # verifies the standard library pieces it is built from.
     check_mesh_to_glb()
     check_tsdf_python_imports(cfg)
+    if cfg.pose_source == "dvlt-refined":
+        check_dvlt_python_imports(cfg)
 
 
 TSDF_PYTHON_MODULES = ("gsplat", "open3d", "pycolmap", "torch", "plyfile")
@@ -1432,6 +1601,51 @@ def check_tsdf_python_imports(cfg: Config) -> None:
             f"required Python modules not importable by {cfg.python_bin!r} "
             f"for the TSDF stage (needs {', '.join(TSDF_PYTHON_MODULES)}): "
             f"{tail}"
+        )
+
+
+DVLT_PYTHON_MODULES = ("torch", "accelerate", "dvlt")
+
+
+def check_dvlt_python_imports(cfg: Config) -> None:
+    """Verify cfg.dvlt_python_bin can import every module dvlt_pose.py's
+    infer subcommand needs, honouring cfg.dvlt_src the same way the
+    stage itself does (the checkout's src/ first on sys.path).
+
+    Runs one short import in the configured Python, before any stage
+    starts, so a missing library fails in seconds instead of after
+    frame extraction and feature matching.
+    """
+    lines = []
+    if cfg.dvlt_src is not None:
+        lines.append(
+            f"import sys; sys.path.insert(0, {str(cfg.dvlt_src / 'src')!r})"
+        )
+    lines.append("import " + ", ".join(DVLT_PYTHON_MODULES))
+    code = "\n".join(lines)
+    try:
+        result = subprocess.run(
+            [cfg.dvlt_python_bin, "-c", code],
+            capture_output=True, text=True, timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        raise FileNotFoundError(
+            f"required tool not found: Python for the DVLT pose stage "
+            f"({cfg.dvlt_python_bin!r}: the import check timed out after "
+            f"120 seconds)"
+        ) from None
+    except OSError as error:
+        raise FileNotFoundError(
+            f"required tool not found: Python for the DVLT pose stage "
+            f"({cfg.dvlt_python_bin!r}: {error})"
+        ) from None
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        tail = detail[-1] if detail else "import failed"
+        raise FileNotFoundError(
+            f"required Python modules not importable by "
+            f"{cfg.dvlt_python_bin!r} for the DVLT pose stage (needs "
+            f"{', '.join(DVLT_PYTHON_MODULES)}): {tail}"
         )
 
 
@@ -1623,6 +1837,13 @@ def parse_ply_header(path: Path) -> dict:
     """
     with open(path, "rb") as handle:
         raw = handle.read(65536)
+    # Only the header is text; a binary body follows it and must not be
+    # decoded. Cut the chunk at the end_header line before decoding,
+    # the same way read_ply_counts does.
+    marker = raw.find(b"end_header")
+    if marker != -1:
+        line_end = raw.find(b"\n", marker)
+        raw = raw[: line_end + 1] if line_end != -1 else raw
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
@@ -2290,8 +2511,11 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
     stages: list[tuple[str, list[str], Path | None]] = []
     if input_kind == "video":
         stages.append(("frame_extract", build_frame_extract_command(cfg), None))
-    for command in build_colmap_commands(cfg):
-        stages.append((f"colmap_{command[1]}", command, None))
+    if cfg.pose_source == "dvlt-refined":
+        stages.extend(build_dvlt_commands(cfg))
+    else:
+        for command in build_colmap_commands(cfg):
+            stages.append((f"colmap_{command[1]}", command, None))
     stages.append(
         ("colmap_image_undistorter", build_undistort_command(cfg), None)
     )
@@ -2441,6 +2665,7 @@ def _base_metadata(
         "voxel_size": cfg.voxel_size,
         "collision_mesh": cfg.collision_mesh,
         "matcher": cfg.matcher,
+        "pose_source": cfg.pose_source,
         "stage_durations_seconds": durations,
         "total_duration_seconds": sum(durations.values()),
         "gaussian_count": counts["gaussian_count"],
@@ -3688,7 +3913,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser = argparse.ArgumentParser(
         prog="orchestrator",
         description=(
-            "splat2world: video or image folder -> COLMAP -> "
+            "splat2world: video or image folder -> camera poses "
+            "(DVLT + refinement by default, COLMAP with "
+            "--pose-source colmap) -> "
             "FasterGS training in the NeRFICG framework (with VRAM "
             "monitoring) -> TSDF depth fusion mesh -> "
             "VCAR segmentation (with --segment) -> "
@@ -3713,6 +3940,12 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--voxel-size", type=float, default=0.05)
     parser.add_argument("--collision-mesh", default="smooth", choices=("smooth", "faces"))
     parser.add_argument("--matcher", default="sequential", choices=("sequential", "exhaustive"))
+    parser.add_argument("--pose-source", default="dvlt-refined", choices=("dvlt-refined", "colmap"))
+    parser.add_argument("--dvlt-python-bin", default="python")
+    parser.add_argument("--dvlt-weights", type=Path, default=None)
+    parser.add_argument("--dvlt-src", type=Path, default=None)
+    parser.add_argument("--dvlt-k", type=int, default=16)
+    parser.add_argument("--dvlt-decode-chunk-size", type=int, default=16)
     parser.add_argument("--cleanup-outlier-sigma", type=float, default=5.0)
     parser.add_argument("--cleanup-min-component-vertices", type=int, default=10)
     parser.add_argument("--cleanup-min-component-fraction", type=float, default=0.01)
@@ -3756,6 +3989,12 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         voxel_size=args.voxel_size,
         collision_mesh=args.collision_mesh,
         matcher=args.matcher,
+        pose_source=args.pose_source,
+        dvlt_python_bin=args.dvlt_python_bin,
+        dvlt_weights=args.dvlt_weights,
+        dvlt_src=args.dvlt_src,
+        dvlt_k=args.dvlt_k,
+        dvlt_decode_chunk_size=args.dvlt_decode_chunk_size,
         cleanup_enabled=not args.no_cleanup,
         cleanup_outlier_sigma=args.cleanup_outlier_sigma,
         cleanup_min_component_vertices=args.cleanup_min_component_vertices,

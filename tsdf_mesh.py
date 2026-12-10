@@ -123,7 +123,19 @@ def _cam_from_world_matrix(image):
     matrix = transform.matrix
     if callable(matrix):
         matrix = matrix()
-    return np.asarray(matrix, dtype=np.float64)
+    result = np.asarray(matrix, dtype=np.float64)
+    if result.shape == (4, 4):
+        return result
+    if result.shape == (3, 4):
+        # pycolmap returns the 3x4 [R | t] form; the rasterizer and the
+        # fusion below need the full 4x4 view matrix.
+        padded = np.eye(4, dtype=np.float64)
+        padded[:3, :4] = result
+        return padded
+    raise ValueError(
+        f"cam_from_world matrix must be (3, 4) or (4, 4), "
+        f"got shape {result.shape}"
+    )
 
 
 def _robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
@@ -329,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
 
             depth_image = o3d.geometry.Image(depth)
             extrinsic = np.eye(4)
-            extrinsic[:3, :4] = view["world_to_cam"]
+            extrinsic[:3, :4] = view["world_to_cam"][:3, :4]
             intrinsic = o3d.camera.PinholeCameraIntrinsic(
                 view["width"], view["height"],
                 view["K"][0, 0], view["K"][1, 1],
