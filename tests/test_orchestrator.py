@@ -2337,5 +2337,66 @@ class DvltRescaleIntrinsicsTests(unittest.TestCase):
         self.assertAlmostEqual(float(cys[0]), 1080.87, places=4)
 
 
+
+class PublishToSplatLibraryTests(unittest.TestCase):
+    """Publish stage: slug, record, PLY never published, failure surface."""
+
+    def _run_dir(self, tmp: Path, vertices: int = 3) -> Path:
+        run = tmp / "output-test"
+        (run / "visuals").mkdir(parents=True)
+        header = (
+            "ply\nformat ascii 1.0\n"
+            f"element vertex {vertices}\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "end_header\n"
+        )
+        body = "".join("0.0 0.0 0.0\n" for _ in range(vertices))
+        (run / "visuals" / "scene.ply").write_text(header + body)
+        return run
+
+    def test_publish_slug_sanitizes(self):
+        self.assertEqual(
+            orchestrator._publish_slug("splat2world-output phase 7!"),
+            "splat2world-output-phase-7",
+        )
+        self.assertEqual(orchestrator._publish_slug("!!!"), "scene")
+
+    def test_publish_record_and_no_ply(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run_dir(Path(td))
+            commands = []
+
+            def fake_run(command, label):
+                commands.append(command)
+
+            with mock.patch.object(orchestrator, "_publish_run", fake_run):
+                record = orchestrator.publish_to_splat_library(run)
+            self.assertEqual(record["scene_id"], "splat2world-output-test")
+            self.assertEqual(record["gaussians"], 3)
+            self.assertEqual(
+                record["link"],
+                "https://splat.coresapian.com/view/splat2world-output-test",
+            )
+            written = json.loads(
+                (run / "visuals" / "published.json").read_text()
+            )
+            self.assertEqual(written["scene_id"], record["scene_id"])
+            flat = " ".join(" ".join(c) for c in commands)
+            self.assertIn("--file /tmp/scene.spz", flat)
+            self.assertNotIn("--file /tmp/scene.ply", flat)
+            self.assertIn("publish.mjs", flat)
+
+    def test_publish_missing_splat_returns_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "output-empty"
+            (run / "visuals").mkdir(parents=True)
+            self.assertEqual(
+                orchestrator._parse_publish_args(
+                    ["--output-dir", str(run)]
+                ),
+                1,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

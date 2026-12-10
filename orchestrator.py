@@ -199,6 +199,14 @@ class Config:
     vcar_config: Path | None = None
     vcar_data_root: Path | None = None
     vcar_api_url: str = "http://localhost:8000"
+    # Publish to the splat library (splat.coresapian.com), opt-in with
+    # --publish: at the end of a successful run, publish_to_splat_library
+    # registers the run's web copies in the hosted library, private by
+    # default. A publish failure is logged and never fails the run.
+    publish_enabled: bool = False
+    publish_rad_builder: str | None = None
+    publish_pve_host: str = "root@192.168.0.10"
+    publish_ct_id: int = 103
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -3901,7 +3909,233 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg))
     _write_metadata(cfg, metadata)
     ensure_quality_passed(quality)
+    if cfg.publish_enabled:
+        publish_start = time.perf_counter()
+        try:
+            record = publish_to_splat_library(
+                cfg.output_dir,
+                splat_transform_bin=cfg.splat_transform_bin,
+                rad_builder=cfg.publish_rad_builder,
+                pve_host=cfg.publish_pve_host,
+                ct_id=cfg.publish_ct_id,
+            )
+            metadata["splat_library"] = record
+        except Exception as error:  # publish must never fail the run
+            metadata["splat_library"] = {"error": str(error)}
+            print(
+                f"[publish] FAILED (run itself is unaffected): {error}",
+                flush=True,
+            )
+        durations["publish"] = time.perf_counter() - publish_start
+        _write_metadata(cfg, metadata)
     return metadata
+
+
+
+
+# ---------------------------------------------------------------------------
+# Publish to the splat library (splat.coresapian.com)
+# ---------------------------------------------------------------------------
+
+#: Gaussian count above which a RAD streaming copy is published beside
+#: the SPZ default web copy (the splat2world web delivery rule).
+RAD_GAUSSIAN_THRESHOLD = 2_000_000
+
+
+def _publish_slug(text: str) -> str:
+    """Scene id safe for the library: letters, digits, dash, underscore."""
+    slug = "".join(c if (c.isalnum() or c in "-_") else "-" for c in text)
+    return slug.strip("-") or "scene"
+
+
+def _publish_run(command: list[str], label: str) -> None:
+    """Run one publish step, raising a clear RuntimeError on failure."""
+    print(f"[publish] $ {shlex.join(command)}", flush=True)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise RuntimeError(
+            f"publish step {label!r} failed with exit code "
+            f"{result.returncode}: {tail[-1] if tail else 'no output'}"
+        )
+    for line in (result.stdout or "").strip().splitlines():
+        print(f"[publish] {line}", flush=True)
+
+
+def publish_to_splat_library(
+    output_dir: Path,
+    *,
+    splat_transform_bin: str = "splat-transform",
+    rad_builder: str | None = None,
+    pve_host: str = "root@192.168.0.10",
+    ct_id: int = 103,
+    library_dir: str = "/srv/splat-library",
+    viewer_dir: str = "/var/www/splat",
+    base_url: str = "https://splat.coresapian.com",
+    scene_id: str | None = None,
+    name: str | None = None,
+    thumb: Path | None = None,
+) -> dict:
+    """Publish a finished run's web copies into the hosted splat library.
+
+    The SPZ copy is the default web copy (built from visuals/scene.ply
+    with splat-transform when the run does not already carry one); a RAD
+    copy is included when the scene is over RAD_GAUSSIAN_THRESHOLD and a
+    RAD file exists or a builder command (--publish-rad-builder, the
+    gaussian-splat-lite gsl-build-rad CLI) is configured. The PLY master
+    is never published. Files travel Mac/ai-gpu -> Proxmox host ->
+    pct push into CT 103, where the splat-viewer's own tools/publish.mjs
+    registers the scene in the catalog, private by default (no grants
+    and no share links are created here). Publishing the same run again
+    reuses the same scene id, and publish.mjs replaces that scene's
+    catalog entry and files: an update, never a duplicate.
+
+    Returns a dict with the scene id and the one-tap open link, also
+    written to visuals/published.json in the run folder. Raises
+    RuntimeError on any failure; run_pipeline catches that so a publish
+    failure never fails the training run itself.
+    """
+    output_dir = Path(output_dir)
+    splat = output_dir / "visuals" / "scene.ply"
+    if not splat.is_file():
+        raise RuntimeError(f"publish: trained splat not found: {splat}")
+    gaussians, _faces = read_ply_counts(splat)
+    scene_id = scene_id or _publish_slug(f"splat2world-{output_dir.name}")
+    name = name or f"splat2world {output_dir.name}"
+
+    spz = output_dir / "visuals" / "scene.spz"
+    if not spz.is_file():
+        _publish_run([splat_transform_bin, str(splat), str(spz)], "spz convert")
+    files = [spz]
+    if gaussians > RAD_GAUSSIAN_THRESHOLD:
+        rad = output_dir / "visuals" / "scene.rad"
+        if not rad.is_file() and rad_builder:
+            _publish_run(
+                [rad_builder, str(spz), str(rad)], "rad build"
+            )
+        if rad.is_file():
+            files.append(rad)
+        else:
+            print(
+                "[publish] RAD copy skipped: scene is over "
+                f"{RAD_GAUSSIAN_THRESHOLD} Gaussians but no scene.rad exists "
+                "and no RAD builder is configured (--publish-rad-builder)",
+                flush=True,
+            )
+
+    if thumb is None:
+        for candidate in (
+            output_dir / "visuals" / "thumb.jpg",
+            output_dir / "visuals" / "thumbnail.jpg",
+            output_dir / "web" / "thumb.jpg",
+            output_dir / "thumb.jpg",
+        ):
+            if candidate.is_file():
+                thumb = candidate
+                break
+    if thumb is not None and not Path(thumb).is_file():
+        raise RuntimeError(f"publish: thumbnail not found: {thumb}")
+    if thumb is None:
+        print(
+            "[publish] no thumbnail in the run folder; publishing without one",
+            flush=True,
+        )
+
+    stage = f"/tmp/splat-publish-{scene_id}"
+    _publish_run(["ssh", "-o", "BatchMode=yes", pve_host, f"mkdir -p {stage}"],
+                 "stage dir")
+    for f in files + ([Path(thumb)] if thumb else []):
+        _publish_run(
+            ["scp", "-o", "BatchMode=yes", str(f), f"{pve_host}:{stage}/"],
+            f"copy {f.name}",
+        )
+        _publish_run(
+            ["ssh", "-o", "BatchMode=yes", pve_host,
+             f"pct push {ct_id} {stage}/{f.name} /tmp/{f.name}"],
+            f"push {f.name}",
+        )
+    publish_cmd = (
+        f"LIBRARY_DIR={shlex.quote(library_dir)} node "
+        f"{shlex.quote(viewer_dir)}/tools/publish.mjs "
+        f"--id {shlex.quote(scene_id)} --name {shlex.quote(name)} "
+        f"--project splat2world --gaussians {gaussians} "
+        + " ".join(f"--file /tmp/{f.name}" for f in files)
+        + (f" --thumb /tmp/{Path(thumb).name}" if thumb else "")
+    )
+    _publish_run(
+        ["ssh", "-o", "BatchMode=yes", pve_host,
+         f"pct exec {ct_id} -- bash -c {shlex.quote(publish_cmd)}"],
+        "library publish",
+    )
+    # publish.mjs runs as root inside the container; the library server
+    # (www-data) must own the catalog and scene files to write grants
+    # and share links later.
+    _publish_run(
+        ["ssh", "-o", "BatchMode=yes", pve_host,
+         f"pct exec {ct_id} -- chown -R www-data:www-data "
+         f"{shlex.quote(library_dir)}/{shlex.quote(scene_id)} "
+         f"{shlex.quote(library_dir)}/db.json"],
+        "catalog ownership",
+    )
+    link = f"{base_url}/view/{scene_id}"
+    record = {
+        "scene_id": scene_id,
+        "name": name,
+        "project": "splat2world",
+        "gaussians": gaussians,
+        "files": [f.name for f in files],
+        "link": link,
+        "library": f"{base_url}/library",
+    }
+    (output_dir / "visuals" / "published.json").write_text(
+        json.dumps(record, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[publish] published scene {scene_id} (private): {link}", flush=True)
+    return record
+
+
+def _parse_publish_args(argv: list[str]) -> int:
+    """Standalone publish command: orchestrator publish --output-dir RUN."""
+    parser = argparse.ArgumentParser(
+        prog="orchestrator publish",
+        description=(
+            "Publish a finished run's SPZ (and RAD, when over "
+            "2,000,000 Gaussians) web copies into the splat library at "
+            "splat.coresapian.com, private by default, and print the "
+            "one-tap open link. The training run is untouched."
+        ),
+    )
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--scene-id", default=None)
+    parser.add_argument("--name", default=None)
+    parser.add_argument("--thumb", type=Path, default=None)
+    parser.add_argument("--splat-transform-bin", default="splat-transform")
+    parser.add_argument("--rad-builder", default=None)
+    parser.add_argument("--pve-host", default="root@192.168.0.10")
+    parser.add_argument("--ct-id", type=int, default=103)
+    parser.add_argument("--library-dir", default="/srv/splat-library")
+    parser.add_argument("--viewer-dir", default="/var/www/splat")
+    parser.add_argument("--base-url", default="https://splat.coresapian.com")
+    args = parser.parse_args(argv)
+    try:
+        record = publish_to_splat_library(
+            args.output_dir,
+            splat_transform_bin=args.splat_transform_bin,
+            rad_builder=args.rad_builder,
+            pve_host=args.pve_host,
+            ct_id=args.ct_id,
+            library_dir=args.library_dir,
+            viewer_dir=args.viewer_dir,
+            base_url=args.base_url,
+            scene_id=args.scene_id,
+            name=args.name,
+            thumb=args.thumb,
+        )
+    except (RuntimeError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(record["link"])
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -3953,6 +4187,10 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--nvidia-smi-bin", default="nvidia-smi")
     parser.add_argument("--vram-poll-interval", type=float, default=1.0, dest="vram_poll_interval")
     parser.add_argument("--segment", action="store_true")
+    parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--publish-rad-builder", default=None)
+    parser.add_argument("--publish-pve-host", default="root@192.168.0.10")
+    parser.add_argument("--publish-ct-id", type=int, default=103)
     parser.add_argument("--vcar-dir", type=Path, default=None)
     parser.add_argument("--vcar-config", type=Path, default=None)
     parser.add_argument("--vcar-data-root", type=Path, default=None)
@@ -4002,6 +4240,10 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         nvidia_smi_bin=args.nvidia_smi_bin,
         vram_poll_interval_seconds=args.vram_poll_interval,
         segment=args.segment,
+        publish_enabled=args.publish,
+        publish_rad_builder=args.publish_rad_builder,
+        publish_pve_host=args.publish_pve_host,
+        publish_ct_id=args.publish_ct_id,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,
@@ -4017,6 +4259,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "publish":
+        return _parse_publish_args(argv[1:])
     cfg, dry_run = _parse_args(argv)
     try:
         run_pipeline(cfg, dry_run=dry_run)
