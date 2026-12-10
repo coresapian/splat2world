@@ -21,7 +21,7 @@ Feed-Forward Trajectories}
   \begin{@twocolumnfalse}
     \maketitle
     \begin{abstract}
-Feed-forward reconstruction models predict camera poses in seconds, but used directly, with cameras held fixed, those poses train a worse 3D Gaussian Splatting (3DGS) model than their geometric agreement suggests. On a 153-frame 4K video from a DJI Mini 4 Pro, NVIDIA's D\'ej\`a View (DVLT) poses agree with a COLMAP reference to a median rotation error of $0.459^\circ$, yet the fixed-camera splat trained from them reaches 22.76\,dB median peak signal-to-noise ratio (PSNR) against COLMAP's 26.34\,dB, and the mesh fused from it carries 43.51\% of its triangles as floating debris, against 22.85\%. Removing the image-distortion difference between the two paths closes only about 8\% of the gap. We instead refine the predicted cameras: matching and triangulation at the predicted poses create the observation tracks the predictions lack, and iterated bundle adjustment over one shared radial camera refines focal length, principal point, and distortion jointly, with the principal point initialised at the image centre and distortion at zero. The refined splat reaches 27.77\,dB on training views and wins all 15 held-out views (26.48 vs.\ 25.77\,dB median), with debris at 21.02\%. We also report a one-line decode fix that makes 153-frame DVLT inference fit a 16\,GB graphics processing unit (GPU), and a GPU refinement engine we extended to refine radial distortion, reproducing the refined camera in 25.5\,s. On this scene, feed-forward poses earn their place as a bundle-adjustment seed, not as a replacement for bundle adjustment.
+Feed-forward reconstruction models predict camera poses in seconds, but used directly, with cameras held fixed, those poses train a worse 3D Gaussian Splatting (3DGS) model than their geometric agreement suggests. On a 153-frame 4K video from a DJI Mini 4 Pro, NVIDIA's D\'ej\`a View (DVLT) poses agree with a COLMAP reference to a median rotation error of $0.459^\circ$, yet the fixed-camera splat trained from them reaches 22.76\,dB median peak signal-to-noise ratio (PSNR) against COLMAP's 26.34\,dB, and the mesh fused from it carries 43.51\% of its triangles as floating debris, against 22.85\%. Removing the image-distortion difference between the two paths closes only about 8\% of the gap. We instead refine the predicted cameras: matching and triangulation at the predicted poses create the observation tracks the predictions lack, and iterated bundle adjustment over one shared radial camera refines focal length, principal point, and distortion jointly, with the principal point initialised at the image centre and distortion at zero. The refined splat reaches 27.77\,dB on training views and wins all 15 held-out views (26.48 vs.\ 25.77\,dB median), with debris at 21.02\%. Across training seeds 0--2 the refined path scores $27.64 \pm 0.12$\,dB against the COLMAP path's $26.33 \pm 0.06$\,dB (mean $\pm$ standard deviation of per-seed medians), so the margin is an order of magnitude larger than seed noise. A from-scratch COLMAP reconstruction of the same frames, timed for this paper, takes 29.6\,min on CPU. We also report a one-line decode fix that makes 153-frame DVLT inference fit a 16\,GB graphics processing unit (GPU), and a GPU refinement engine we extended to refine radial distortion, reproducing the refined camera in 25.5\,s. On this scene, feed-forward poses earn their place as a bundle-adjustment seed, not as a replacement for bundle adjustment.
     \end{abstract}
   \end{@twocolumnfalse}
 ]
@@ -40,10 +40,17 @@ Our approach is one sentence: keep the feed-forward poses, but treat them as the
 \item \textbf{A Keystone-form refinement in COLMAP/pycolmap} (Section~\ref{sec:refine}): five rounds of re-triangulation and global BA over one shared radial camera, refining focal length, principal point, and distortion jointly from distortion $k=0$, with the principal point initialised at the image centre rather than at the predicted value, and with tracks created by re-matching because DVLT's dense points carry none. SIFT matching stands in for the published recipe's learned matcher.
 \item \textbf{A radial-distortion extension to the GPU Keystone engine} (Section~\ref{sec:gpukeystone}): the released VGGT-$\mu$ \cite{vggtmu} refinement code is pinhole-only, so we added an optional fourth calibration column carrying COLMAP's SIMPLE\_RADIAL coefficient through projection, unprojection, triangulation, and BA, with SIMPLE\_RADIAL model read/write. It refines distortion jointly, shows no regression on the ETH3D office scene, and reproduces the COLMAP-route refinement of this scene in 25.5\,s.
 \item \textbf{An end-to-end measurement with a held-out check} (Section~\ref{sec:experiments}): the raw-pose gap (3.58\,dB), an undistortion ablation that closes only about 8\% of it, the refined result that reverses it ($+1.43$\,dB on training views), and a held-out evaluation in which both paths train on the same 138 views and the refined path wins all 15 unseen views ($+0.71$\,dB median).
-\item \textbf{A debris-share statistic for fused meshes}, defined formally in Section~\ref{sec:protocol}, together with two analysis findings: borrowing a distortion coefficient fitted with a different focal length is an inconsistent $(f,k)$ pairing (Section~\ref{sec:coupling}), and a rotation-residual median can stay flat while the tail collapses, for a parameterisation reason we identify and label as interpretation (Section~\ref{sec:rotmedian}).
+\item \textbf{A debris-share statistic for fused meshes}, defined formally in Section~\ref{sec:protocol} and given a first validation in Section~\ref{sec:debrisvalidation} (cross-configuration correlation plus a controlled pose-noise ladder with a monotone dose-response), together with two analysis findings: borrowing a distortion coefficient fitted with a different focal length is an inconsistent $(f,k)$ pairing (Section~\ref{sec:coupling}), and a rotation-residual median can stay flat while the tail collapses, for a parameterisation reason we identify and label as interpretation (Section~\ref{sec:rotmedian}).
 \end{enumerate}
 
-The results preview is the abstract's: refinement moves the fixed-camera splat from 3.58\,dB below the COLMAP baseline to 1.43\,dB above it on training views and 0.71\,dB above it at the median on views neither splat trained on, and reduces mesh debris from 43.51\% to 21.02\%, below COLMAP's own 22.85\%. The claim throughout is the scoped one: on this scene, DVLT's poses are a BA seed, not a replacement for BA.
+The results preview is the abstract's: refinement moves the fixed-camera splat from 3.58\,dB below the COLMAP baseline to 1.43\,dB above it on training views and 0.71\,dB above it at the median on views neither splat trained on, and reduces mesh debris from 43.51\% to 21.02\%, below COLMAP's own 22.85\%. Across training seeds 0--2 the training-view margin is $27.64 \pm 0.12$ against $26.33 \pm 0.06$\,dB, so it is not a seed artefact. The claim throughout is the scoped one: on this scene, DVLT's poses are a BA seed, not a replacement for BA.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/F1_qualitative_grid.pdf}
+\caption{One training view under the four pose sources (centre crop of the scale-0.5 protocol renders; the view is the middle view of the 12-view protocol sample). The photograph and the COLMAP and refined renders are near-indistinguishable at this size; the raw-DVLT render shows the blur and ghosting its 22.76\,dB median reflects. Refinement, not a better trainer, is what closes the visible gap.}
+\label{fig:qual}
+\end{figure*}
 
 \section{Related Work}
 
@@ -95,7 +102,7 @@ To remove the pinhole limitation of the GPU engine rather than route around it, 
 \subsection{Splat training, TSDF protocol, and the debris statistic}
 \label{sec:protocol}
 
-All splats are trained with a FasterGS-style trainer (the nerficg implementation) using the COLMAP baseline run's own configuration, with exactly two changes per run: the model name and the dataset path. Training is 30,000 iterations, seed 0, image scale factor 0.5, and cameras are fixed in every run: the baseline configuration contains no pose optimisation, and the trainer does not refine cameras. Because the trainer reports no validation score, rendered quality is measured directly: each splat is rendered from its own training poses at scale 0.5 with full spherical-harmonics colour via gsplat, on 12 evenly spaced views, and compared against its own training photographs. The protocol was verified stable: re-rendering the COLMAP baseline in later phases reproduced its original numbers exactly. We flag the standing caveat that each splat is scored against its own path's photographs; the paths' undistortion targets are near-identical in the refined phases (Section~\ref{sec:mainresults}), and the held-out evaluation of Section~\ref{sec:heldout} exists precisely to remove the training-view confound.
+All splats are trained with a FasterGS-style trainer (the nerficg implementation) using the COLMAP baseline run's own configuration, with exactly two changes per run: the model name and the dataset path. Training is 30,000 iterations, seed 0 unless a seed variation is stated (the two headline paths were additionally run at seeds 1 and 2, changing nothing else), image scale factor 0.5, and cameras are fixed in every run: the baseline configuration contains no pose optimisation, and the trainer does not refine cameras. Because the trainer reports no validation score, rendered quality is measured directly: each splat is rendered from its own training poses at scale 0.5 with full spherical-harmonics colour via gsplat, on 12 evenly spaced views, and compared against its own training photographs. The protocol was verified stable: re-rendering the COLMAP baseline in later phases reproduced its original numbers exactly. We flag the standing caveat that each splat is scored against its own path's photographs; the paths' undistortion targets are near-identical in the refined phases (Section~\ref{sec:mainresults}), and the held-out evaluation of Section~\ref{sec:heldout} exists precisely to remove the training-view confound.
 
 Meshes are fused with a truncated signed distance function (TSDF) stage at one fixed set of settings across all phases (scene-extent mode, voxel size equal to scene extent divided by 512 in each run's own units, opacity threshold 0.5, scale 0.5). Because the pose scale differs between paths, absolute counts are compared structurally, and our summary statistic is the \emph{debris share}. Formally, let the mesh's triangles be partitioned into connected components $C_1,\dots,C_n$ with triangle counts $T_i = |C_i|$ and $T_{\max} = \max_i T_i$. The debris share is
 \begin{equation}
@@ -109,11 +116,18 @@ the percentage of triangles lying in components holding fewer than 0.1\% as many
 
 \subsection{Scene and setup}
 
-The scene is a single real capture: 153 frames at $3840\times2160$ from a DJI Mini 4 Pro video. All experiments run on one consumer GPU (RTX 4060 Ti, 16,380\,MiB). The COLMAP reference model (binary, read directly) registers all 153 images with one shared SIMPLE\_RADIAL camera, $f = 2844.9$\,px, $k = 0.0292$, and 106,056 points; its splat, trained on COLMAP-undistorted images, is the baseline throughout. DVLT's released checkpoint covers $K \in [8,16]$; we use $K=16$. Every training run uses 30,000 iterations and seed 0; each configuration is run once, so we report no seed variance, and we instead verified the measurement chain's determinism directly (re-rendering earlier splats in later phases reproduced their scores exactly, per view). Unless stated otherwise, a PSNR figure is the median over the views of the stated evaluation set, with the mean and range given alongside; pose residuals are medians, 90th percentiles, and maxima over the 153 cameras after the stated alignment. The phase chain of Section~\ref{sec:mainresults} is the ablation of this paper: each phase changes exactly one component of the path from predictions to splat (image distortion handling, then camera refinement, then the refinement engine), at identical training settings.
+The scene is a single real capture: 153 frames at $3840\times2160$ from a DJI Mini 4 Pro video. All experiments run on one consumer GPU (RTX 4060 Ti, 16,380\,MiB). The COLMAP reference model (binary, read directly) registers all 153 images with one shared SIMPLE\_RADIAL camera, $f = 2844.9$\,px, $k = 0.0292$, and 106,056 points; its splat, trained on COLMAP-undistorted images, is the baseline throughout. DVLT's released checkpoint covers $K \in [8,16]$; we use $K=16$. Every training run uses 30,000 iterations. The two headline paths (COLMAP poses and COLMAP-route refined DVLT poses) were run at seeds 0, 1, and 2, changing only the seed and the model name; all other configurations are single runs at seed 0, and are labelled as such where reported. We also verified the measurement chain's determinism directly (re-rendering earlier splats in later phases reproduced their scores exactly, per view). Unless stated otherwise, a PSNR figure is the median over the views of the stated evaluation set, with the mean and range given alongside; pose residuals are medians, 90th percentiles, and maxima over the 153 cameras after the stated alignment. The phase chain of Section~\ref{sec:mainresults} is the ablation of this paper: each phase changes exactly one component of the path from predictions to splat (image distortion handling, then camera refinement, then the refinement engine), at identical training settings.
 
 \subsection{Pose accuracy of the raw predictions}
 
 After a Umeyama similarity alignment (scale included) of DVLT's camera centres to the COLMAP reference over all 153 frames, the global scale factor is 4.2640: DVLT is not in COLMAP units out of the box, but one global scale aligns it. Position residuals are a median of 0.17\% of the full scene extent (90th percentile 0.27\%, maximum 0.31\%), and rotation residuals a median of $0.459^\circ$ (90th percentile $0.645^\circ$, maximum $1.126^\circ$). DVLT's median focal length is 2802.7\,px, about 1.5\% below COLMAP's 2844.9\,px. By geometric measures these poses are close. The next sections show what ``close'' costs at fixed cameras.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/F3_trajectories.pdf}
+\caption{Camera centres of the three pose sets, top-down in the plane of the COLMAP centres' two largest principal components; the DVLT sets are similarity-aligned to COLMAP. The trajectories coincide at this scale---the differences that decide training quality are sub-degree and live in the residuals of Table~\ref{tab:poses}, not in the path shape.}
+\label{fig:traj}
+\end{figure}
 
 \subsection{Main results: the phase chain as ablation}
 \label{sec:mainresults}
@@ -123,17 +137,17 @@ Table~\ref{tab:psnr} collects the pipeline phases. Phase 2 trains on the origina
 \begin{table*}[t]
 \centering
 \small
-\caption{Rendered quality under the fixed protocol of Section~\ref{sec:protocol}: each splat rendered from its own training poses, 12 views, against its own training photographs. All runs: 30,000 iterations, seed 0, scale 0.5, cameras fixed. Each DVLT row changes exactly one component relative to the row above. The GPU-refined row carries one disclosed asymmetry: COLMAP's undistorter moved a subset of its cameras by up to $0.047^\circ$ (median 0), against at most $2.4\times10^{-6}$ degrees for the phase-4 model under the same undistorter (Section~\ref{sec:gpuresults}).}
+\caption{Rendered quality under the fixed protocol of Section~\ref{sec:protocol}: each splat rendered from its own training poses, 12 views, against its own training photographs. All runs: 30,000 iterations, scale 0.5, cameras fixed; PSNR columns are the seed-0 run. The seed column gives the mean $\pm$ standard deviation of the per-seed median over seeds 0--2 for the two paths run at three seeds; all other rows are single runs at seed 0. Each DVLT row changes exactly one component relative to the row above. The GPU-refined row carries one disclosed asymmetry: COLMAP's undistorter moved a subset of its cameras by up to $0.047^\circ$ (median 0), against at most $2.4\times10^{-6}$ degrees for the phase-4 model under the same undistorter (Section~\ref{sec:gpuresults}).}
 \label{tab:psnr}
-\begin{tabular}{lcccc}
+\begin{tabular}{lccccc}
 \toprule
-Splat & PSNR med.\ (dB) & PSNR mean (dB) & Range (dB) & Mean L1 \\
+Splat & PSNR med.\ (dB) & PSNR mean (dB) & Range (dB) & Mean L1 & Seeds 0--2 (dB) \\
 \midrule
-COLMAP baseline & 26.34 & 26.43 & 25.46--27.78 & 0.0316 \\
-DVLT, raw poses (phase 2) & 22.76 & 23.12 & 20.37--25.64 & 0.0462 \\
-DVLT, $+$undistortion (phase 3) & 23.05 & 23.30 & 20.61--25.84 & 0.0452 \\
-DVLT, $+$refinement, COLMAP engine (phase 4) & 27.77 & 27.55 & 26.21--28.56 & 0.0277 \\
-DVLT, $+$refinement, GPU engine & \textbf{28.09} & \textbf{27.94} & --- & \textbf{0.0265} \\
+COLMAP baseline & 26.34 & 26.43 & 25.46--27.78 & 0.0316 & $26.33 \pm 0.06$ \\
+DVLT, raw poses (phase 2) & 22.76 & 23.12 & 20.37--25.64 & 0.0462 & --- \\
+DVLT, $+$undistortion (phase 3) & 23.05 & 23.30 & 20.61--25.84 & 0.0452 & --- \\
+DVLT, $+$refinement, COLMAP engine (phase 4) & 27.77 & 27.55 & 26.21--28.56 & 0.0277 & $27.64 \pm 0.12$ \\
+DVLT, $+$refinement, GPU engine & \textbf{28.09} & \textbf{27.94} & --- & \textbf{0.0265} & --- \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -158,9 +172,18 @@ DVLT, GPU-refined & 2768 & 3,779,089 & 4.40 & 46,643 \\
 
 The phase-4 run is slower per iteration and ends with more Gaussians than the other full-set runs (Table~\ref{tab:training}), consistent with a better-registered and denser usable initialisation, not with any settings difference: the configuration diff against the baseline is exactly the model name and dataset path in every phase. The GPU-refined run's longer training time (2,768\,s) at a similar Gaussian count is reported as measured; the reports do not attribute it, and neither do we.
 
+\paragraph{Seed variation.} Both headline paths were retrained at seeds 1 and 2 with the seed-0 configuration otherwise unchanged (config diffs: seed and model name only). COLMAP-path medians: 26.34, 26.27, 26.39\,dB across seeds 0--2 (mean $26.33 \pm 0.06$\,dB); refined-path medians: 27.77, 27.55, 27.60\,dB ($27.64 \pm 0.12$\,dB). The refined path's worst seed (27.55) clears the COLMAP path's best seed (26.39) by 1.16\,dB, and the seed-mean margin (1.31\,dB) is about eleven times the larger path's seed standard deviation (0.12\,dB). Training times were stable across seeds (COLMAP path 1,282--1,297\,s; refined path 1,491--1,499\,s). The phase-4 advantage is therefore not a training-seed artefact; the remaining single-seed results (phases 2--3, the GPU-engine row, the held-out runs, and the noise ladder of Section~\ref{sec:debrisvalidation}) are labelled single-run where they appear.
+
 \subsection{What the COLMAP-route refinement did}
 
 Table~\ref{tab:rounds} shows the refinement converging. Round 1's BA does almost all of the work: mean reprojection error falls from 2.96 to 0.95\,px, focal length moves from 2802.7 to 2845.15\,px, and distortion from 0 to 0.0270. Round 2's tighter filter trims the point set from 166,208 to 128,264 and finishes the camera; rounds 3--5 move the focal length by 0.4\,px in total. The final model holds 125,753 points with 892,971 observations at 1.01\,px mean reprojection error, against the COLMAP reference's own 0.95\,px.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/F4_refinement_convergence.pdf}
+\caption{Refinement convergence (COLMAP route): mean reprojection error and point count after each round's triangulation and bundle adjustment. The first adjustment does the camera work (2.96 $\rightarrow$ 0.95\,px); the remaining rounds mostly trim the point set onto a stable plateau.}
+\label{fig:conv}
+\end{figure}
 
 \begin{table*}[t]
 \centering
@@ -239,12 +262,19 @@ One protocol property must be stated plainly, and is repeated in the limitations
 
 \subsection{TSDF debris}
 
-Table~\ref{tab:tsdf} applies the debris statistic of Section~\ref{sec:protocol} (Eq.~\ref{eq:debris}). The raw-DVLT mesh's main body is comparably coherent to COLMAP's (its largest component is even a slightly larger share of triangles), but 43.51\% of its triangles are debris, about double COLMAP's 22.85\%: the mesh-level fingerprint of the same pose and distortion misfit the PSNR gap shows, since depths rendered from slightly-off poses fuse into a main surface plus a halo of fragments. Undistortion reduces debris to 38.85\%. The refined mesh is the same size class as COLMAP's (189,579 vs.\ 187,899 triangles, where phases 2--3 produced 2--2.6$\times$ larger meshes), has the fewest components of the four, and its debris share of 21.02\% is below COLMAP's own 22.85\%, with fusion settings deliberately unchanged. On the held-out phase's subset-trained splats the ordering holds: refined DVLT 19.46\% against COLMAP 22.41\%, close to both paths' full-set figures. The GPU-refined splat was not put through the TSDF stage, so no debris figure is reported for it.
+Table~\ref{tab:tsdf} applies the debris statistic of Section~\ref{sec:protocol} (Eq.~\ref{eq:debris}). The raw-DVLT mesh's main body is comparably coherent to COLMAP's (its largest component is even a slightly larger share of triangles), but 43.51\% of its triangles are debris, about double COLMAP's 22.85\%: the mesh-level fingerprint of the same pose and distortion misfit the PSNR gap shows, since depths rendered from slightly-off poses fuse into a main surface plus a halo of fragments. Undistortion reduces debris to 38.85\%. The refined mesh is the same size class as COLMAP's (189,579 vs.\ 187,899 triangles, where phases 2--3 produced 2--2.6$\times$ larger meshes), has the fewest components of the four, and its debris share of 21.02\% is below COLMAP's own 22.85\%, with fusion settings deliberately unchanged. On the held-out phase's subset-trained splats the ordering holds: refined DVLT 19.46\% against COLMAP 22.41\%, close to both paths' full-set figures. The GPU-refined splat has since been put through the same TSDF stage: 117,016 triangles in 7,138 components, largest share 28.2\%, debris 23.75\%---slightly \emph{above} COLMAP's 22.85\%, despite this splat holding the best PSNR of the study (28.09\,dB). Its mesh is smaller than the COLMAP-route meshes because the fusion voxel size derives from its own scene extent; the settings were not adjusted. We report the number as measured: the best-rendering splat is not the cleanest mesh, which is part of what Section~\ref{sec:debrisvalidation} examines.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figures/F2_mesh_comparison.pdf}
+\caption{The COLMAP and refined-DVLT TSDF meshes from one identical viewpoint (the refined mesh is similarity-aligned into the COLMAP frame by its camera centres). Blue: largest component; grey: other components above the debris threshold; red: debris components (below 0.1\% of the largest). The refined mesh's red halo is visibly thinner, matching its lower debris share (21.02\% vs.\ 22.85\%).}
+\label{fig:mesh}
+\end{figure*}
 
 \begin{table*}[t]
 \centering
 \small
-\caption{TSDF fusion at identical settings for all meshes. Debris share $D$ (Eq.~\ref{eq:debris}): triangles in components smaller than 0.1\% of the largest component; lower is better. The refined path is the only one below the COLMAP baseline.}
+\caption{TSDF fusion at identical settings for all meshes. Debris share $D$ (Eq.~\ref{eq:debris}): triangles in components smaller than 0.1\% of the largest component; lower is better. The COLMAP-route refined mesh is the only one below the COLMAP baseline; the GPU-route mesh, added later, sits slightly above it.}
 \label{tab:tsdf}
 \begin{tabular}{lccccc}
 \toprule
@@ -254,27 +284,70 @@ COLMAP baseline & 144,571 & 187,899 & 9,453 & 28.6 & 22.85 \\
 DVLT phase 2 & 385,890 & 484,675 & 32,300 & 33.8 & 43.51 \\
 DVLT phase 3 & 314,847 & 405,809 & 24,200 & 38.7 & 38.85 \\
 DVLT phase 4 (refined) & 143,048 & 189,579 & 8,861 & 30.1 & \textbf{21.02} \\
+DVLT, GPU-refined & 95,684 & 117,016 & 7,138 & 28.2 & 23.75 \\
 \bottomrule
 \end{tabular}
 \end{table*}
 
+\subsection{Validating the debris statistic}
+\label{sec:debrisvalidation}
+
+The debris share is our own statistic, so we test it two ways. First, across the seven configurations of this study that have both a PSNR and a debris figure (the five full-set rows of Tables~\ref{tab:psnr} and~\ref{tab:tsdf} plus the two phase-5 subset trainings scored on their training views), debris correlates with PSNR at Pearson $r = -0.95$ ($p = 0.001$, $n = 7$) but only Spearman $\rho = -0.61$ ($p = 0.15$): the linear association is carried largely by the two grossly inconsistent raw-DVLT configurations, and among the five near-baseline configurations debris does not rank PSNR reliably---the GPU-refined splat has the best PSNR and a debris share above COLMAP's. Against rotation p90 the association is weaker still (Spearman $\rho = 0.68$, $p = 0.09$; Pearson $r = 0.43$, $p = 0.34$), on a variable that takes only three distinct values in this set. With $n = 7$ from one scene, these correlations are descriptive, not confirmatory.
+
+Second, a controlled check: we injected Gaussian pose noise into the phase-4 refined model---random-axis rotation noise at $\sigma = 0.25^\circ$, $0.5^\circ$, and $1.0^\circ$, with isotropic position noise scaled from the refined model's own residual ratio (position median 0.101\% of scene extent at rotation median $0.470^\circ$; per-axis position $\sigma$ of 0.024\%, 0.047\%, and 0.094\% of scene extent respectively; one fixed noise seed, 20261209)---leaving the points unchanged, and retrained at seed 0. Realised noise medians were 0.179/0.350/$0.698^\circ$ and 0.037/0.074/0.146\% of extent. The response is monotone in both measures (Table~\ref{tab:ladder}): PSNR falls 27.77 $\rightarrow$ 20.64 $\rightarrow$ 19.82 $\rightarrow$ 19.29\,dB and debris rises 21.02\% $\rightarrow$ 28.36\% $\rightarrow$ 39.03\% $\rightarrow$ 40.04\% as $\sigma$ grows (Spearman $\rho = -1.0$ across the four ladder points, $n = 4$). Two honest qualifications: the noise also makes the retained point cloud inconsistent with the cameras by construction, so the ladder measures pose-plus-initialisation inconsistency, not pose error in isolation; and the debris response saturates between $\sigma = 0.5^\circ$ and $1.0^\circ$ (39.03\% $\rightarrow$ 40.04\%) while PSNR keeps falling, so debris is a coarse gauge, most sensitive in the range between grossly broken and near-clean geometry. Figure~\ref{fig:scatter} shows both sets together. The statistic is supported as an ordinal indicator of geometric inconsistency under controlled degradation and as a separator of grossly bad geometry in pipeline comparisons; it is not supported as a fine ranking among good configurations.
+
+\begin{table}[t]
+\centering
+\small
+\caption{The pose-noise ladder on the phase-4 refined model (points unchanged, training seed 0). Debris rises and PSNR falls monotonically with injected noise; the trained Gaussian count collapses alongside.}
+\label{tab:ladder}
+\begin{tabular}{lcccc}
+\toprule
+$\sigma_{\text{rot}}$ & PSNR med.\ (dB) & Gaussians & Debris $D$ (\%) \\
+\midrule
+0 (clean) & 27.77 & 3,845,181 & 21.02 \\
+$0.25^\circ$ & 20.64 & 1,674,996 & 28.36 \\
+$0.5^\circ$ & 19.82 & 1,238,891 & 39.03 \\
+$1.0^\circ$ & 19.29 & 820,337 & 40.04 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/F5_debris_vs_psnr.pdf}
+\caption{Debris share against PSNR for the seven pipeline configurations (circles) and the pose-noise ladder (crosses, dashed). The ladder's controlled dose-response is clean; the pipeline points show debris separating the raw-DVLT configurations from the rest but not ranking the good ones---the GPU-refined point (best PSNR, debris 23.75\%) sits above the COLMAP baseline it beats on PSNR.}
+\label{fig:scatter}
+\end{figure}
+
 \subsection{Compute and timing}
 
-Table~\ref{tab:compute} reports the front-end cost of each path on the single RTX 4060 Ti (16,380\,MiB) used for every experiment. The refined path's front end is short in both engine variants: 46.5\,s of DVLT inference, then either about four minutes of COLMAP-route refinement or 25.5\,s of GPU refinement (172.5\,s including its feature extraction and matching). Training then costs the same order as the baseline's (Tables~\ref{tab:training} and the subset times in Section~\ref{sec:heldout}). We do not report a COLMAP front-end wall time for this scene, because the reference model predates this investigation and was not re-run; the comparison we can stand behind is the quality one, and the front-end cost of the refined path in absolute terms.
+Table~\ref{tab:compute} reports the measured per-stage cost of each path on the one machine used for every experiment (RTX 4060 Ti, 16,380\,MiB; 8 CPU cores). The refined path's front end is short in both engine variants: 46.5\,s of DVLT inference, then either about four minutes of wall time for the COLMAP route (of which the measured COLMAP stages sum to about 134\,s; the rest is model building, conversion, and orchestration) or 172.5\,s for the GPU route end to end. For the COLMAP path we additionally ran the missing measurement: a from-scratch COLMAP reconstruction of the same 153 frames (feature extraction, exhaustive matching, and mapping; one shared SIMPLE\_RADIAL camera; CPU-only SIFT, since the comparison target is the classical pipeline) took 1,777.8\,s (29.6\,min) on this machine and produced a model of the reference's quality class (153/153 images registered, 156,811 points, 0.96\,px mean reprojection error, $f = 2841.9$\,px, $k = 0.028$). The hardware asymmetry is stated rather than hidden: the refined path's COLMAP-route extraction and matching used GPU SIFT, while the from-scratch reconstruction was restricted to CPU; the table therefore compares the pipelines as actually run on this machine, not two algorithms at matched device settings. Training then costs the same order on every path (Table~\ref{tab:training}; seed runs: COLMAP path 1,282--1,297\,s, refined path 1,491--1,499\,s; the held-out subset trainings took 1,295.9\,s and 1,493.3\,s). The TSDF stage's wall time was not recorded in any phase and is reported as such, not estimated.
 
 \begin{table*}[t]
 \centering
 \small
-\caption{Per-stage compute on one RTX 4060 Ti (16,380\,MiB). Training times for the full-set runs are in Table~\ref{tab:training}; the held-out subset trainings took 1,295.9\,s (COLMAP) and 1,493.3\,s (refined DVLT). No COLMAP front-end time is reported, because the reference model was not re-run (see Limitations).}
+\caption{Measured per-stage compute on one machine (RTX 4060 Ti, 16,380\,MiB; 8 CPU cores). ``n.r.'' = not recorded in the run logs; no stage time in this paper is estimated. The from-scratch COLMAP row is the timed reconstruction run for this paper (CPU-only, 8 threads); all other rows are the original phase runs.}
 \label{tab:compute}
 \begin{tabular}{llc}
 \toprule
 Stage & Path & Time \\
 \midrule
-DVLT inference, 153 frames, $K=16$ & both & 46.5\,s \\
-Refinement, extraction through undistortion & COLMAP route & $\sim$4\,min \\
-Refinement only & GPU route & 25.5\,s \\
-Features $+$ matching $+$ refinement & GPU route & 172.5\,s \\
+DVLT inference, 153 frames, $K=16$ & refined (both routes) & 46.5\,s \\
+SIFT feature extraction (GPU) & refined, COLMAP route & 10.4\,s \\
+Exhaustive matching (GPU) & refined, COLMAP route & 61.6\,s \\
+Five triangulation $+$ BA rounds & refined, COLMAP route & 54.1\,s \\
+Undistortion of the refined model & refined, COLMAP route & 7.7\,s \\
+Front end, wall total & refined, COLMAP route & $\sim$240\,s \\
+Features $+$ matching $+$ refinement & refined, GPU route & 172.5\,s \\
+\quad of which refinement only & refined, GPU route & 25.5\,s \\
+Undistortion of the GPU-refined model & refined, GPU route & 9.5\,s \\
+Feature extraction (CPU SIFT) & COLMAP from scratch & 263.1\,s \\
+Exhaustive matching (CPU) & COLMAP from scratch & 1,157.6\,s \\
+Mapping (incremental SfM) & COLMAP from scratch & 357.1\,s \\
+Front end, total & COLMAP from scratch & 1,777.8\,s \\
+Splat training, 30,000 iterations & all paths & 1,118--2,768\,s \\
+TSDF fusion & all paths & n.r. \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -308,14 +381,14 @@ The practical consequence for a splatting pipeline is that the classical front e
 \item \textbf{Matcher substitution in the COLMAP route.} The published Keystone recipe matches with a learned matcher (LoMa); our COLMAP-route implementation uses SIFT exhaustive matching, and the GPU route uses LoMa. The recipe's structure is unchanged in both, but match quality, and therefore each refinement's ceiling, may differ from the published implementation in either direction; the two routes' reprojection errors are moreover means over different observations and are not directly comparable (Section~\ref{sec:gpuresults}).
 \item \textbf{Rotation-median anomaly unresolved.} The interpretation in Section~\ref{sec:rotmedian} is consistent with the evidence but not proven; the controlled experiment that would settle it has not been run.
 \item \textbf{Checkpoint range.} The released DVLT checkpoint is valid only for loop counts $K \in [8,16]$; all our DVLT results are at $K=16$, and nothing here speaks to behaviour outside the released range.
-\item \textbf{Own-metric caveat.} The debris-share statistic (Eq.~\ref{eq:debris}) is our own and has no published equivalent we could find, so debris comparisons are internal to this study's fixed fusion settings, not comparable to other works' mesh evaluations. It is a lower bound on the triangle share outside the largest component, by construction.
-\item \textbf{Single run per configuration.} Each training configuration was run once (seed 0). We verified the render protocol's determinism by exact reproduction, but we measured no seed variance and ran no matched-compute control (for example, giving the baseline the refinement's wall time as extra training iterations); the phase-4 and GPU-refined trainings in fact ran longer than the baseline's, at identical iteration counts and settings.
-\item \textbf{No COLMAP front-end timing.} The COLMAP reference model predates this investigation and was not re-run, so we make no measured claim about front-end time saved, only about the refined path's absolute cost.
+\item \textbf{Own-metric caveat.} The debris-share statistic (Eq.~\ref{eq:debris}) is our own and has no published equivalent we could find, so debris comparisons are internal to this study's fixed fusion settings, not comparable to other works' mesh evaluations. It is a lower bound on the triangle share outside the largest component, by construction. Section~\ref{sec:debrisvalidation} gives it a first validation---a strong linear but weak rank association with PSNR across seven configurations ($n = 7$, one scene), and a clean monotone dose-response under controlled pose noise---which supports it as a coarse indicator of geometric inconsistency, not as a fine ranking among good configurations and not as a validated cross-study metric.
+\item \textbf{Seed coverage is partial.} The two headline paths were run at seeds 0--2 and their margin is far larger than seed noise (Section~\ref{sec:mainresults}); every other configuration---phases 2--3, the GPU-engine row, both held-out trainings, and the noise ladder---is a single run at seed 0, so no seed variance is known for those numbers. We also ran no matched-compute control (for example, giving the baseline the refinement's wall time as extra training iterations); the phase-4 and GPU-refined trainings in fact ran longer than the baseline's, at identical iteration counts and settings.
+\item \textbf{Front-end timing asymmetry.} The timed from-scratch COLMAP reconstruction (Section~\ref{sec:experiments}, Compute) is CPU-only on this machine's 8 cores, while the refined path's COLMAP-route feature extraction and matching used GPU SIFT; the 29.6\,min against $\sim$4\,min comparison is therefore between pipelines as run on this hardware, not a matched-device algorithm comparison, and on a many-core CPU the classical front end would narrow it.
 \end{itemize}
 
 \section{Conclusion}
 
-On a real 153-frame 4K scene, DVLT's raw poses, used with fixed cameras, trail a COLMAP-pose splat by 3.58\,dB and double its TSDF debris share. The deficit is not primarily an image-distortion artefact: removing the distortion difference recovers only about 8\% of it. A Keystone-form refinement of the DVLT cameras---re-matching, re-triangulation, and BA over one shared radial camera with focal length, principal point, and distortion estimated jointly---reverses the result in both of our implementations: 27.77\,dB (COLMAP route) and 28.09\,dB (GPU route) against COLMAP's 26.34\,dB on training views, a win on all 15 held-out views for the COLMAP route (26.48 vs.\ 25.77\,dB median), and debris of 21.02\% against COLMAP's 22.85\%. The front end that achieves this costs 46.5\,s of feed-forward inference and either about four minutes of COLMAP-route refinement or 25.5\,s of GPU refinement on a consumer GPU. Feed-forward poses are best understood, on this evidence, as a seed: fast, geometrically close, and one short classical refinement away from beating the pipeline they were meant to replace, on the one scene measured.
+On a real 153-frame 4K scene, DVLT's raw poses, used with fixed cameras, trail a COLMAP-pose splat by 3.58\,dB and double its TSDF debris share. The deficit is not primarily an image-distortion artefact: removing the distortion difference recovers only about 8\% of it. A Keystone-form refinement of the DVLT cameras---re-matching, re-triangulation, and BA over one shared radial camera with focal length, principal point, and distortion estimated jointly---reverses the result in both of our implementations: 27.77\,dB (COLMAP route) and 28.09\,dB (GPU route) against COLMAP's 26.34\,dB on training views, a win on all 15 held-out views for the COLMAP route (26.48 vs.\ 25.77\,dB median), and debris of 21.02\% against COLMAP's 22.85\% (the GPU route's mesh, fused later at the same settings, measures 23.75\%). The training-view margin survives seed variation ($27.64 \pm 0.12$ against $26.33 \pm 0.06$\,dB over seeds 0--2), and the debris statistic behind the mesh claim responds monotonically to controlled pose noise, though it does not rank good configurations finely. The front end that achieves this costs 46.5\,s of feed-forward inference and either about four minutes of COLMAP-route refinement or 25.5\,s of GPU refinement on a consumer GPU, against 29.6\,min for a timed from-scratch COLMAP reconstruction of the same frames on this machine's CPU. Feed-forward poses are best understood, on this evidence, as a seed: fast, geometrically close, and one short classical refinement away from beating the pipeline they were meant to replace, on the one scene measured.
 
 \begin{thebibliography}{99}
 
