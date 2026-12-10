@@ -132,6 +132,7 @@ Every option, with its default and what it means in plain English:
 | `--dry-run` | off | Print every stage command without running anything, and write the output layout plus a metadata file marked as a dry run. Does not check that tools are installed; a real run checks tools first and stops, naming any that are missing. A dry run does not monitor VRAM (its metadata records VRAM monitoring as unavailable because it was a dry run), records the quality checks as skipped because no outputs were produced, and, with `--segment` and a readable configuration file, lists in its metadata the per-object files a real run would produce. |
 | `--nvidia-smi-bin` | `nvidia-smi` | The `nvidia-smi` program to poll for video memory during FasterGS training. Only used for monitoring. If it is not found, training still runs and the metadata records monitoring as unavailable. |
 | `--vram-poll-interval` | `1.0` | Seconds between video memory polls during training. Must be greater than zero. Smaller values sample more often and add a little more overhead; larger values can miss a short peak. |
+| `--publish` | off | At the end of a successful run, publish the run web copies into the splat library at splat.coresapian.com (see Publish to the splat library below). A publish failure is logged and never fails the run. |
 | `--segment` | off | Turn on the VCAR segmentation stage, which runs after mesh extraction and before collision generation. Off by default: without it, no VCAR tool is checked or run and `segmentation/` is created empty. |
 | `--vcar-dir` | (required with `--segment`) | The path to your clone of the VCAR repository. The orchestrator runs its `eval_utils/run_lerf_ovs.py` from there and checks its SAM3 service program exists there. |
 | `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 7. |
@@ -147,6 +148,31 @@ Every option, with its default and what it means in plain English:
 | `--cleanup-min-component-vertices` | `10` | The absolute floor for the small component filter: a component (a piece of mesh joined by shared vertices) with fewer vertices than this is dropped, unless it is the largest component. See below. |
 | `--cleanup-min-component-fraction` | `0.01` | The size of the largest component, as a fraction, that also sets the small component floor: a component below one percent of the largest component's vertex count is dropped. The floor used is the larger of this fraction and `--cleanup-min-component-vertices`. |
 | `--no-cleanup` | off | Turn the mesh cleanup stage off entirely. The exported mesh is delivered exactly as the TSDF stage fused it, and `metadata.json` records the cleanup as skipped. |
+
+## Publish to the splat library
+
+With `--publish`, a successful run registers its web copies in the
+hosted splat library: the SPZ default web copy (built from
+`visuals/scene.ply` with splat-transform when the run does not already
+carry one) and, for scenes over 2,000,000 Gaussians, a RAD copy when
+one exists or `--publish-rad-builder` names the gaussian-splat-lite
+`gsl-build-rad` command. The PLY master is never published. The scene
+is private by default; the one-tap open link
+(`https://splat.coresapian.com/view/<scene-id>`) is printed, written to
+`visuals/published.json`, and recorded in `metadata.json` under
+`splat_library`. Publishing the same run again updates the same scene
+entry, never a duplicate. A finished run can also be published on its
+own, without retraining:
+
+```
+python orchestrator.py publish --output-dir output-phase7 --splat-transform-bin /path/to/splat-transform
+```
+
+Files travel to the Proxmox host (`--publish-pve-host`, default
+`root@192.168.0.10`) and are pushed into CT 103 (`--publish-ct-id`),
+where the splat-viewer `tools/publish.mjs` registers them. The machine
+running the publish therefore needs key-based ssh access to the
+Proxmox host.
 
 ## Mesh cleanup (Phase 7)
 After the mesh is fused and copied to `geometry/high_quality_mesh.ply`,
