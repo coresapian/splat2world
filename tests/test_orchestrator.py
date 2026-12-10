@@ -2337,7 +2337,6 @@ class DvltRescaleIntrinsicsTests(unittest.TestCase):
         self.assertAlmostEqual(float(cys[0]), 1080.87, places=4)
 
 
-
 class PublishToSplatLibraryTests(unittest.TestCase):
     """Publish stage: slug, record, PLY never published, failure surface."""
 
@@ -2396,7 +2395,6 @@ class PublishToSplatLibraryTests(unittest.TestCase):
                 ),
                 1,
             )
-
 
 if __name__ == "__main__":
     unittest.main()
