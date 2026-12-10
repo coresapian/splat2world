@@ -4006,6 +4006,9 @@ def _publish_upload(
     url = base_url.rstrip("/") + "/api/publish"
     headers = {
         "Authorization": f"Bearer {token}",
+        # Cloudflare bans the default Python-urllib signature at the
+        # edge (error 1010) before the request reaches the server.
+        "User-Agent": "splat2world-publish/1.0",
         "Content-Type": "application/octet-stream",
         "X-Scene-Id": scene_id,
         "X-File-Name": file_path.name,

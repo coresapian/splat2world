@@ -2397,6 +2397,47 @@ class PublishToSplatLibraryTests(unittest.TestCase):
             self.assertTrue(uploads[0][1]["final"])
             self.assertEqual(uploads[0][1]["token"], "unit-test")
 
+    def test_publish_upload_headers(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "scene.spz"
+            f.write_bytes(b"spz-bytes")
+            captured = {}
+
+            class _Resp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return b"{}"
+
+            def fake_urlopen(req):
+                captured["req"] = req
+                return _Resp()
+
+            with mock.patch.object(
+                orchestrator.urllib.request, "urlopen", fake_urlopen
+            ):
+                orchestrator._publish_upload(
+                    f,
+                    base_url="https://splat.coresapian.com",
+                    token="unit-test",
+                    scene_id="scene-x",
+                    name="Scene X",
+                    gaussians=5,
+                    first=True,
+                    final=True,
+                )
+            req = captured["req"]
+            self.assertEqual(req.full_url, "https://splat.coresapian.com/api/publish")
+            self.assertEqual(req.get_header("User-agent"), "splat2world-publish/1.0")
+            self.assertEqual(req.get_header("Authorization"), "Bearer unit-test")
+            self.assertEqual(req.get_header("X-scene-id"), "scene-x")
+            self.assertEqual(req.get_header("X-final"), "1")
+            self.assertEqual(req.get_header("X-first"), "1")
+
     def test_publish_token_resolution(self):
         with tempfile.TemporaryDirectory() as td:
             token_file = Path(td) / "publish-token"
