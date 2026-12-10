@@ -791,6 +791,22 @@ class ParsePlyHeaderTests(unittest.TestCase):
             self.assertEqual(header["vertex_count"], 999)
             self.assertEqual(header["face_count"], 0)
 
+    def test_parse_binary_ply_header_with_binary_body(self):
+        # A real binary PLY has non-ASCII body bytes immediately after
+        # end_header, inside the reader's first chunk; the header parse
+        # must stop at end_header instead of decoding the body.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scene.ply"
+            header_bytes = (
+                b"ply\nformat binary_little_endian 1.0\n"
+                b"element vertex 7\nelement face 3\nend_header\n"
+            )
+            path.write_bytes(header_bytes + bytes(range(256)) * 40)
+            header = parse_ply_header(path)
+            self.assertEqual(header["format"], "binary_little_endian")
+            self.assertEqual(header["vertex_count"], 7)
+            self.assertEqual(header["face_count"], 3)
+
     def test_parse_ply_header_rejects_non_ply(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "bad.ply"

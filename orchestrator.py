@@ -1837,6 +1837,13 @@ def parse_ply_header(path: Path) -> dict:
     """
     with open(path, "rb") as handle:
         raw = handle.read(65536)
+    # Only the header is text; a binary body follows it and must not be
+    # decoded. Cut the chunk at the end_header line before decoding,
+    # the same way read_ply_counts does.
+    marker = raw.find(b"end_header")
+    if marker != -1:
+        line_end = raw.find(b"\n", marker)
+        raw = raw[: line_end + 1] if line_end != -1 else raw
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
