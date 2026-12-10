@@ -1,0 +1,348 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[letterpaper,margin=0.8in,columnsep=0.25in]{geometry}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\usepackage{microtype}
+
+\title{GRAFT: Geometry Refined by Adjustment of\\
+Feed-Forward Trajectories}
+
+\author{David DeLaurier\\coresapian inc}
+\date{December 9, 2026}
+
+\begin{document}
+
+\twocolumn[
+  \begin{@twocolumnfalse}
+    \maketitle
+    \begin{abstract}
+Feed-forward reconstruction models predict camera poses in seconds, but used directly, with cameras held fixed, those poses train a worse 3D Gaussian Splatting (3DGS) model than their geometric agreement suggests. On a 153-frame 4K video from a DJI Mini 4 Pro, NVIDIA's D\'ej\`a View (DVLT) poses agree with a COLMAP reference to a median rotation error of $0.459^\circ$, yet the fixed-camera splat trained from them reaches 22.76\,dB median peak signal-to-noise ratio (PSNR) against COLMAP's 26.34\,dB, and the mesh fused from it carries 43.51\% of its triangles as floating debris, against 22.85\%. Removing the image-distortion difference between the two paths closes only about 8\% of the gap. We instead refine the predicted cameras: matching and triangulation at the predicted poses create the observation tracks the predictions lack, and iterated bundle adjustment over one shared radial camera refines focal length, principal point, and distortion jointly, with the principal point initialised at the image centre and distortion at zero. The refined splat reaches 27.77\,dB on training views and wins all 15 held-out views (26.48 vs.\ 25.77\,dB median), with debris at 21.02\%. We also report a one-line decode fix that makes 153-frame DVLT inference fit a 16\,GB graphics processing unit (GPU), and a GPU refinement engine we extended to refine radial distortion, reproducing the refined camera in 25.5\,s. On this scene, feed-forward poses earn their place as a bundle-adjustment seed, not as a replacement for bundle adjustment.
+    \end{abstract}
+  \end{@twocolumnfalse}
+]
+
+\section{Introduction}
+
+The failure this paper starts from is concrete. A feed-forward reconstruction model, DVLT \cite{dvlt}, predicts the cameras of a 153-frame 4K drone video whose poses agree with a COLMAP \cite{colmap} reference to a median of 0.17\% of scene extent in position and $0.459^\circ$ in rotation. Trained with those poses held fixed, a 3D Gaussian Splatting (3DGS) \cite{kerbl3dgs} model reaches 22.76\,dB median peak signal-to-noise ratio (PSNR), 3.58\,dB below the 26.34\,dB of the same trainer on COLMAP poses, and the mesh fused from it carries about twice COLMAP's share of floating debris. Sub-degree pose agreement, in other words, does not predict fixed-camera training quality.
+
+The gap we address is falsifiable and narrow: \emph{no step in the standard feed-forward-to-splat path repairs the residual error in predicted poses and intrinsics before training, and that residual, not image distortion and not the trainer, accounts for the fixed-camera deficit.} Published measurements point the same way: LoopMap \cite{loopmap} measures fixed-camera deficits of 4.84\,dB for VGGT-$\Omega$ poses and 1.72\,dB for its own poses on Mip-NeRF 360; VGGT-X \cite{vggtx} measures 6.29\,dB for na\"ive VGGT initialisation; Meza et al.\ \cite{meza} measure raw Depth Anything 3 poses averaging 17.50\,dB against COLMAP's 27.67\,dB.
+
+Our approach is one sentence: keep the feed-forward poses, but treat them as the initialisation for classical bundle adjustment (BA)---re-match features, triangulate observation tracks at the predicted cameras, and refine poses and a shared camera jointly---and only then train the splat, with cameras still fixed. Our contributions are:
+
+\begin{enumerate}
+\item \textbf{A decode-memory fix for DVLT at scene scale.} As released, DVLT's 153-frame inference runs out of memory in its decode head on a 16\,GB graphics processing unit (GPU). The cause is a wrapper default, \texttt{decode\_chunk\_size=None}, that disables the model's own chunked decoding. Setting it to 16 (one line) yields a complete single-pass run in 46.5\,s peaking at 4,509\,MiB allocated (Section~\ref{sec:decode}).
+\item \textbf{A DVLT-to-COLMAP converter}, including the finding that the converter must write one shared camera: per-image cameras make the trainer's dataset loader divide by views-per-camera minus one and fail at load time (Section~\ref{sec:convert}).
+\item \textbf{A Keystone-form refinement in COLMAP/pycolmap} (Section~\ref{sec:refine}): five rounds of re-triangulation and global BA over one shared radial camera, refining focal length, principal point, and distortion jointly from distortion $k=0$, with the principal point initialised at the image centre rather than at the predicted value, and with tracks created by re-matching because DVLT's dense points carry none. SIFT matching stands in for the published recipe's learned matcher.
+\item \textbf{A radial-distortion extension to the GPU Keystone engine} (Section~\ref{sec:gpukeystone}): the released VGGT-$\mu$ \cite{vggtmu} refinement code is pinhole-only, so we added an optional fourth calibration column carrying COLMAP's SIMPLE\_RADIAL coefficient through projection, unprojection, triangulation, and BA, with SIMPLE\_RADIAL model read/write. It refines distortion jointly, shows no regression on the ETH3D office scene, and reproduces the COLMAP-route refinement of this scene in 25.5\,s.
+\item \textbf{An end-to-end measurement with a held-out check} (Section~\ref{sec:experiments}): the raw-pose gap (3.58\,dB), an undistortion ablation that closes only about 8\% of it, the refined result that reverses it ($+1.43$\,dB on training views), and a held-out evaluation in which both paths train on the same 138 views and the refined path wins all 15 unseen views ($+0.71$\,dB median).
+\item \textbf{A debris-share statistic for fused meshes}, defined formally in Section~\ref{sec:protocol}, together with two analysis findings: borrowing a distortion coefficient fitted with a different focal length is an inconsistent $(f,k)$ pairing (Section~\ref{sec:coupling}), and a rotation-residual median can stay flat while the tail collapses, for a parameterisation reason we identify and label as interpretation (Section~\ref{sec:rotmedian}).
+\end{enumerate}
+
+The results preview is the abstract's: refinement moves the fixed-camera splat from 3.58\,dB below the COLMAP baseline to 1.43\,dB above it on training views and 0.71\,dB above it at the median on views neither splat trained on, and reduces mesh debris from 43.51\% to 21.02\%, below COLMAP's own 22.85\%. The claim throughout is the scoped one: on this scene, DVLT's poses are a BA seed, not a replacement for BA.
+
+\section{Related Work}
+
+\paragraph{Feed-forward reconstruction.} DVLT \cite{dvlt} predicts poses, per-pixel rays, depth, and confidence with a 117M-parameter looping, weight-tied transformer; the released checkpoint we use is valid for loop counts $K \in [8,16]$. VGGT \cite{vggt} and VGGT-$\Omega$ predict cameras, depth, point maps, and tracks; VGGT's tracker head emits multi-view tracks natively, and its official exporter offers a BA path (\texttt{demo\_colmap.py --use\_ba}) built on them. Pi3 \cite{pi3} and Depth Anything 3 \cite{da3} are further feed-forward pose and geometry predictors benchmarked in the works below. The mechanism-level fact that shapes our method: dense point-map predictors such as DVLT emit points \emph{without} observation tracks, and BA optimises points through their tracks, so a predicted dense cloud cannot be bundle-adjusted directly; tracks must be created first, by re-matching and triangulation at the predicted cameras. Where these models are used as fixed pose sources for splat training, the measured deficits are large (Section~1), which is the problem our pipeline addresses rather than a property any of these models claims to avoid.
+
+\paragraph{Refinement and bundle adjustment of predicted cameras.} Keystone \cite{keystone} takes only initial cameras from any source, discards the source's points, matches features with a learned matcher (LoMa-B), and iterates rounds of re-triangulation and global BA, with re-triangulation each round identified as the key ingredient. On ETH3D, Keystone lifts DVLT's pose accuracy from AUC@1$^\circ$ 17.1 to 80.5 (AUC@3$^\circ$/5$^\circ$: 50.9/65.6 $\rightarrow$ 92.5/95.4) and its 5\,cm recall from 66.3\% to 95.3\%; on distorted ETH3D imagery it refines radial distortion jointly from $k=0$, lifting DVLT's AUC@1$^\circ$ from 5.2 to 75.1. Two of its findings are load-bearing in our method: tight-threshold accuracy is limited by the intrinsics rather than the poses, so one shared camera with focal length and principal point refined jointly beats per-image intrinsics by a wide margin (for DVLT, AUC@1$^\circ$ after one round rises from 32.9 to 78.9); and predicted principal points should be started at the image centre, a change the Keystone repository reports as fixing DVLT on RD-Bench (AUC@3$^\circ$ 57.1 $\rightarrow$ 81.9). Meza et al.\ \cite{meza} run the same form of refinement end to end into splatting and report refined Depth Anything 3 splats past standard COLMAP on all six scenes they evaluate (e.g.\ kitchen 21.52 $\rightarrow$ 31.81\,dB against COLMAP's 31.37\,dB), at a refinement cost of a few minutes per scene. VGGT-$\mu$ \cite{vggtmu} provides a GPU reimplementation of Keystone-style refinement (about 5\,s per ETH3D scene, AUC@1/3/5$^\circ$ from 9.0/34.4/48.5 to roughly 83/93.4/95.8); in its released form its camera model is pinhole-only, which is why our phase-4 refinement ran in COLMAP and why Section~\ref{sec:gpukeystone} extends it. The delta of our work against this theme is not the recipe, which we adopt, but its instantiation and measurement for DVLT on a real splatting pipeline: a SIFT-based COLMAP implementation, a GPU implementation that refines distortion, and quality measured downstream in the splat and the mesh, not only in pose accuracy.
+
+\paragraph{Camera optimisation during splat training.} The alternative repair optimises cameras jointly with the Gaussians. LoopMap \cite{loopmap} reports, on Mip-NeRF 360 with a 3DGS-MCMC trainer, fixed-camera PSNR of 23.52\,dB for VGGT-$\Omega$ initialisation and 26.64\,dB for its own poses against 28.36\,dB for COLMAP; enabling camera optimisation during training narrows the deficits to 2.32\,dB and 0.28\,dB, though that protocol also fits each test camera to the frozen model before rendering, so the numbers are not fixed-test-camera numbers. VGGT-X \cite{vggtx} reports na\"ive VGGT initialisation at 21.10\,dB test PSNR against 27.39\,dB for COLMAP, rising to 26.28\,dB with joint pose optimisation during training, and observes that without pose optimisation the splat overfits its training views (26.41\,dB train against 22.37\,dB test in its MCMC configuration); 3R-GS adds a global epipolar track loss to the same end. We do not take this route, for three mechanism-level reasons: it requires modifying the trainer; several published protocols also fit test cameras, which our fixed-camera evaluation does not permit; and it produces no corrected camera model, so downstream consumers such as mesh fusion still run on inconsistent geometry. Pre-training refinement outputs refined cameras and points that every later stage reuses, which is the property our pipeline needs.
+
+\paragraph{Undistortion and distortion handling.} Solonets et al.\ \cite{solonets} show that focal length and radial distortion are inherently coupled, and that estimating them independently or sequentially lets errors in one propagate into the other; the correct procedures estimate them jointly from the same observations, which is what BA over a shared camera performs. This result directly indicts a step in our own phase-3 pipeline (Section~\ref{sec:coupling}), where a distortion coefficient fitted by COLMAP jointly with COLMAP's focal length was paired with DVLT's focal length. The delta of our work against this theme is empirical: we measure what that inconsistent pairing costs end to end (about 8\% of the gap recovered, Section~\ref{sec:mainresults}) and show the joint-estimation alternative recovering the pair $(f,k)$ from $k=0$.
+
+\paragraph{What is new in the combination.} None of the components above is ours: DVLT, the Keystone recipe, COLMAP, and the trainer are cited, existing work. What the combination adds, and what neither part has alone, is a set of coupling facts that only appear when the parts are joined, each measured in this paper: (i) the feed-forward model's points cannot enter BA at all until tracks are manufactured by re-matching, so the refinement's first step is dictated by the predictor's output format, not by the optimiser; (ii) the predictor's own principal point must be discarded and re-initialised at the image centre for the refinement to reach its accuracy, an interaction between the predictor's failure mode and the optimiser's initialisation; (iii) focal length and distortion must be estimated jointly from $k=0$ because the only available pre-fitted coefficient belongs to a different focal length; and (iv) two engineering facts without which the pipeline does not run at scene scale at all, the decode-chunking fix and the shared-camera converter constraint. The empirical claim that follows from the combination---that a few minutes of refinement move a feed-forward pose source from 3.58\,dB below a COLMAP baseline to above it on training views, held-out views, and mesh debris, on this scene---is the paper's result, and Sections~\ref{sec:experiments}--\ref{sec:discussion} separate what it shows from what it does not.
+
+\section{Method}
+
+\subsection{DVLT inference and the decode-memory fix}
+\label{sec:decode}
+
+We run DVLT at $K=16$ loop steps on the scene's frames, preprocessed by the model to $504 \times 280$. On 16 frames this is unremarkable (1.245\,s, 2,313\,MiB allocated). On all 153 frames, the released code fails: the recurrent loop completes, but the decode stage then attempts a 3.36\,GiB allocation with 12.60\,GiB already in use, and the run dies out of memory. Reading the model code shows why. The decode heads are per-frame independent (token attention within a frame, convolutions, per-sample normalisation); nothing in decode mixes frames, and the model already implements chunked decoding over the flattened frame axis. The inner model's default chunk size is 128, and the checkpoint configuration says 128, but the outer wrapper's constructor default is \texttt{decode\_chunk\_size=None}, which disables chunking entirely. Two cheaper hypotheses were tested and rejected on the full 153 frames before touching the default: allocator hygiene (\texttt{expandable\_segments}) eliminated fragmentation (reserved-but-unallocated memory fell from 4.03\,GiB to 171\,MiB) but the run still ran out of memory at 13.19\,GiB genuinely allocated; and freeing the loop's input tensors before decode recovered only about 0.64\,GiB, far short of the 3.36\,GiB decode allocation. Setting the wrapper default to 16,
+
+\begin{verbatim}
+- decode_chunk_size: Optional[int] = None,
++ decode_chunk_size: Optional[int] = 16,
+\end{verbatim}
+
+\noindent produces a complete single-pass run: 46.5\,s total (11.5\,s load, 20.5\,s predict), peak 4,509\,MiB allocated and 5,666\,MiB reserved, with full outputs (extrinsics, intrinsics, depth, confidence, world points) for all 153 frames. Chunking does not measurably change the results: the model is deterministic run-to-run unchunked (bit-exact on a 32-frame check), and chunked-versus-unchunked differences sit at numeric-noise level (extrinsics median $1.5\times10^{-5}$, depth median $3.8\times10^{-4}$), as expected when kernel reduction order changes with batch size in mixed-precision heads.
+
+\subsection{Conversion to a COLMAP model}
+\label{sec:convert}
+
+DVLT has no native COLMAP export, so we wrote a converter. It inverts DVLT's camera-to-world matrices into COLMAP world-to-camera form, rescales the predicted intrinsics from $504\times280$ to the full $3840\times2160$ frame, and builds a point cloud from DVLT's world points (stride-6 subsample, lowest-quartile confidence dropped, colours sampled from the source frames). The converted cloud carries no observation tracks, matching what DVLT provides; the splat trainer's point-cloud path needs positions and colours only.
+
+One correction in the converter matters. Our first version wrote one camera per image, carrying DVLT's per-frame intrinsics. The model loads cleanly in pycolmap, but the trainer's dataset loader iterates per camera and computes a view-timestamp normalisation of $1/(\text{views per camera} - 1)$; with one view per camera it divides by zero and training dies at dataset load. The converter therefore writes \emph{one shared PINHOLE camera} using the median DVLT intrinsics ($f_x$ 2802.70, $f_y$ 2802.58, $c_x$ 1916.65, $c_y$ 1080.87), mirroring the COLMAP reference's own single shared camera. Per-frame DVLT focal spread was 2755.9 to 2874.8\,px, so the shared value loses little. The converted 153-frame model verifies in unmodified pycolmap: 1 camera, 153 registered images, 450,406 points.
+
+\subsection{Keystone-form refinement with COLMAP and pycolmap}
+\label{sec:refine}
+
+The refinement follows the Keystone recipe \cite{keystone} with two substitutions, stated plainly. First, matching is COLMAP's SIFT with exhaustive pairing (11,628 pairs for 153 images; 4,048,130 matches in the database) rather than the learned LoMa matcher of the published recipe. Second, the engine is COLMAP 4.2.1 with pycolmap rather than Keystone's own code or the VGGT-$\mu$ GPU reimplementation. The VGGT-$\mu$ engine was inspected first: its low-level refinement entry point is generic, but in its released form its camera model is pinhole-only (calibration is focal length and principal point; no distortion parameter exists in the package, and it saves SIMPLE\_PINHOLE models), so it could not run a recipe whose central requirement is refining radial distortion jointly from $k=0$ on distorted frames; its shipped paths also refined only its own network's cameras. Section~\ref{sec:gpukeystone} removes that limitation.
+
+The initial model for refinement is built on the \emph{original, distorted} frames: DVLT's 153 poses, one shared SIMPLE\_RADIAL camera, focal length initialised at DVLT's median 2802.7\,px, principal point initialised at the image centre (1919.5, 1079.5) rather than DVLT's predicted principal point (1916.65, 1080.87), following the Keystone repository's DVLT finding, and distortion initialised at $k=0$. No COLMAP value is given to the refinement at any point.
+
+Each of five rounds then performs: (i) full re-triangulation of tracks from the verified match graph at the current cameras, with the triangulator's internal BA disabled so that all camera movement in a round comes from the explicit step; (ii) global BA refining poses, points, and the shared focal length, principal point, and radial distortion jointly; (iii) point filtering on a halving reprojection-error schedule (16, 8, 4, 4, 4\,px) with a minimum triangulation angle of $1.5^\circ$. A final re-triangulation at the frozen refined cameras produces the point set used downstream, replacing the 450,406-point DVLT cloud. The whole front end, feature extraction through undistortion of the refined model, took about four minutes of wall time on our machine.
+
+\subsection{The GPU Keystone distortion extension}
+\label{sec:gpukeystone}
+
+To remove the pinhole limitation of the GPU engine rather than route around it, we extended the VGGT-$\mu$ \cite{vggtmu} reconstruction code. Its camera calibration gains an optional fourth column, the radial coefficient $k$ of COLMAP's SIMPLE\_RADIAL model, whose projection convention we verified against COLMAP 4.2.1 itself before coding (a pycolmap round-trip): normalised coordinates project as $\mathbf{u} = f\,\mathbf{x}\,(1 + k\lVert\mathbf{x}\rVert^2) + \mathbf{c}$. Projection applies the distortion term; unprojection, which supplies the viewing rays used by triangulation and the match-consistency test, inverts it by a 10-step fixed-point iteration that is exact at $k=0$. BA gains a \texttt{refine\_calib="radial"} mode that refines focal length, principal point, and $k$ jointly, with the distorted analytic Jacobians; a pinhole input under this mode is padded with $k=0$, so the coefficient starts where the recipe requires. Model input/output follows the same split: a new reader loads SIMPLE\_PINHOLE and SIMPLE\_RADIAL text models (a purely pinhole model still returns the original three-column calibration, so the released behaviour is unchanged), and saving writes SIMPLE\_RADIAL whenever distortion is present. A synthetic test, a scene photographed through a $k=0.05$ lens by one shared camera and refined from a pinhole start, recovers the focal length within 0.04\%, $k$ as 0.05016 against a truth of 0.05, the principal point within 1.6\,px, and rotations to at most $0.109^\circ$; the test uses a non-coplanar camera path on purpose, because on a coplanar arc a free principal point trades against rotation in this engine (a property of the scene geometry, also present in its pre-existing modes, not of the distortion code). Section~\ref{sec:gpuresults} validates the extension on real data.
+
+\subsection{Splat training, TSDF protocol, and the debris statistic}
+\label{sec:protocol}
+
+All splats are trained with a FasterGS-style trainer (the nerficg implementation) using the COLMAP baseline run's own configuration, with exactly two changes per run: the model name and the dataset path. Training is 30,000 iterations, seed 0, image scale factor 0.5, and cameras are fixed in every run: the baseline configuration contains no pose optimisation, and the trainer does not refine cameras. Because the trainer reports no validation score, rendered quality is measured directly: each splat is rendered from its own training poses at scale 0.5 with full spherical-harmonics colour via gsplat, on 12 evenly spaced views, and compared against its own training photographs. The protocol was verified stable: re-rendering the COLMAP baseline in later phases reproduced its original numbers exactly. We flag the standing caveat that each splat is scored against its own path's photographs; the paths' undistortion targets are near-identical in the refined phases (Section~\ref{sec:mainresults}), and the held-out evaluation of Section~\ref{sec:heldout} exists precisely to remove the training-view confound.
+
+Meshes are fused with a truncated signed distance function (TSDF) stage at one fixed set of settings across all phases (scene-extent mode, voxel size equal to scene extent divided by 512 in each run's own units, opacity threshold 0.5, scale 0.5). Because the pose scale differs between paths, absolute counts are compared structurally, and our summary statistic is the \emph{debris share}. Formally, let the mesh's triangles be partitioned into connected components $C_1,\dots,C_n$ with triangle counts $T_i = |C_i|$ and $T_{\max} = \max_i T_i$. The debris share is
+\begin{equation}
+D \;=\; 100 \times \frac{\sum_{i:\, T_i \,<\, 0.001\, T_{\max}} T_i}{\sum_i T_i}\ \ (\%),
+\label{eq:debris}
+\end{equation}
+the percentage of triangles lying in components holding fewer than 0.1\% as many triangles as the largest component. $D$ ranges from 0\% (a single component, or no component below the threshold) upward toward 100\%, and lower is better; it is dimensionless and costs one connected-components pass over the fused mesh. Two properties follow from the definition and are stated so the statistic is not over-read: the largest component never counts as debris, however fragmented the rest of the mesh is, and components at or above the 0.1\% threshold other than the largest do not count either, so $D$ is a lower bound on the triangle share outside the largest component, not that share itself. We found no published equivalent of this statistic; it is reported alongside, never instead of, the standard PSNR and L1 measures, because the failure mode it names---a coherent main surface surrounded by a halo of unsupported fragments---is what inconsistent poses produce in fusion, and no standard rendering metric sees it.
+
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Scene and setup}
+
+The scene is a single real capture: 153 frames at $3840\times2160$ from a DJI Mini 4 Pro video. All experiments run on one consumer GPU (RTX 4060 Ti, 16,380\,MiB). The COLMAP reference model (binary, read directly) registers all 153 images with one shared SIMPLE\_RADIAL camera, $f = 2844.9$\,px, $k = 0.0292$, and 106,056 points; its splat, trained on COLMAP-undistorted images, is the baseline throughout. DVLT's released checkpoint covers $K \in [8,16]$; we use $K=16$. Every training run uses 30,000 iterations and seed 0; each configuration is run once, so we report no seed variance, and we instead verified the measurement chain's determinism directly (re-rendering earlier splats in later phases reproduced their scores exactly, per view). Unless stated otherwise, a PSNR figure is the median over the views of the stated evaluation set, with the mean and range given alongside; pose residuals are medians, 90th percentiles, and maxima over the 153 cameras after the stated alignment. The phase chain of Section~\ref{sec:mainresults} is the ablation of this paper: each phase changes exactly one component of the path from predictions to splat (image distortion handling, then camera refinement, then the refinement engine), at identical training settings.
+
+\subsection{Pose accuracy of the raw predictions}
+
+After a Umeyama similarity alignment (scale included) of DVLT's camera centres to the COLMAP reference over all 153 frames, the global scale factor is 4.2640: DVLT is not in COLMAP units out of the box, but one global scale aligns it. Position residuals are a median of 0.17\% of the full scene extent (90th percentile 0.27\%, maximum 0.31\%), and rotation residuals a median of $0.459^\circ$ (90th percentile $0.645^\circ$, maximum $1.126^\circ$). DVLT's median focal length is 2802.7\,px, about 1.5\% below COLMAP's 2844.9\,px. By geometric measures these poses are close. The next sections show what ``close'' costs at fixed cameras.
+
+\subsection{Main results: the phase chain as ablation}
+\label{sec:mainresults}
+
+Table~\ref{tab:psnr} collects the pipeline phases. Phase 2 trains on the original distorted frames under DVLT's pinhole model, the only option DVLT's output directly supports, and trails COLMAP by 3.58\,dB. Phase 3 changes one component, the distortion handling: the frames are undistorted with a DVLT-intrinsics pinhole model (DVLT poses and median focal length 2802.7\,px), which requires one coefficient DVLT does not predict, the radial distortion $k$, borrowed from COLMAP's estimate for the same lens ($k=0.0292$); the consequences of that borrowing are analysed in Section~\ref{sec:coupling}. Undistortion gains only $+0.29$\,dB, closing about 8\% of the gap. Phase 4 changes the next component, the cameras: poses and initial points are replaced by the refined model of Section~\ref{sec:refine}, undistorted at the refined focal length. The undistortion targets of the two paths are now near-identical (refined: $3776\times2123$ at $f=2846.5$; COLMAP: $3775\times2123$ at $f=2844.9$), making this the closest to a like-for-like comparison of the phases. The refined splat finishes at 27.77\,dB, 1.43\,dB above the COLMAP baseline, and its worst of the 12 sampled views (26.21\,dB) exceeds the baseline's median. The final row changes only the refinement engine, to the GPU engine of Section~\ref{sec:gpukeystone}, and is detailed in Section~\ref{sec:gpuresults}: 28.09\,dB under the identical protocol.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Rendered quality under the fixed protocol of Section~\ref{sec:protocol}: each splat rendered from its own training poses, 12 views, against its own training photographs. All runs: 30,000 iterations, seed 0, scale 0.5, cameras fixed. Each DVLT row changes exactly one component relative to the row above. The GPU-refined row carries one disclosed asymmetry: COLMAP's undistorter moved a subset of its cameras by up to $0.047^\circ$ (median 0), against at most $2.4\times10^{-6}$ degrees for the phase-4 model under the same undistorter (Section~\ref{sec:gpuresults}).}
+\label{tab:psnr}
+\begin{tabular}{lcccc}
+\toprule
+Splat & PSNR med.\ (dB) & PSNR mean (dB) & Range (dB) & Mean L1 \\
+\midrule
+COLMAP baseline & 26.34 & 26.43 & 25.46--27.78 & 0.0316 \\
+DVLT, raw poses (phase 2) & 22.76 & 23.12 & 20.37--25.64 & 0.0462 \\
+DVLT, $+$undistortion (phase 3) & 23.05 & 23.30 & 20.61--25.84 & 0.0452 \\
+DVLT, $+$refinement, COLMAP engine (phase 4) & 27.77 & 27.55 & 26.21--28.56 & 0.0277 \\
+DVLT, $+$refinement, GPU engine & \textbf{28.09} & \textbf{27.94} & --- & \textbf{0.0265} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\footnotesize
+\caption{Training runs. Initial points: COLMAP sparse points; DVLT dense points (phases 2--3); re-triangulated points from the refined cameras (phase 4 and the GPU-engine run, whose points are the GPU refinement's own triangulated set).}
+\label{tab:training}
+\begin{tabular}{lcccc}
+\toprule
+Run & Time (s) & Final Gaussians & Peak VRAM (GiB) & Initial points \\
+\midrule
+COLMAP baseline & 1297.4 & 3,254,775 & 3.86 & 106,056 \\
+DVLT phase 2 & 1134.6 & 2,705,322 & 3.31 & 450,406 \\
+DVLT phase 3 & 1118.3 & 2,635,256 & 3.24 & 450,406 \\
+DVLT phase 4 & 1490.9 & 3,845,181 & 4.51 & 125,753 \\
+DVLT, GPU-refined & 2768 & 3,779,089 & 4.40 & 46,643 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The phase-4 run is slower per iteration and ends with more Gaussians than the other full-set runs (Table~\ref{tab:training}), consistent with a better-registered and denser usable initialisation, not with any settings difference: the configuration diff against the baseline is exactly the model name and dataset path in every phase. The GPU-refined run's longer training time (2,768\,s) at a similar Gaussian count is reported as measured; the reports do not attribute it, and neither do we.
+
+\subsection{What the COLMAP-route refinement did}
+
+Table~\ref{tab:rounds} shows the refinement converging. Round 1's BA does almost all of the work: mean reprojection error falls from 2.96 to 0.95\,px, focal length moves from 2802.7 to 2845.15\,px, and distortion from 0 to 0.0270. Round 2's tighter filter trims the point set from 166,208 to 128,264 and finishes the camera; rounds 3--5 move the focal length by 0.4\,px in total. The final model holds 125,753 points with 892,971 observations at 1.01\,px mean reprojection error, against the COLMAP reference's own 0.95\,px.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Refinement rounds (COLMAP route). Each round re-triangulates at the current cameras, then bundle-adjusts. Camera values after each BA; the final row is the closing re-triangulation at frozen cameras. The takeaway: round 1 performs the camera correction; later rounds trim points.}
+\label{tab:rounds}
+\begin{tabular}{lccccc}
+\toprule
+Stage & Points & Obs. & Reproj.\ (px) & Focal (px) & $k$ \\
+\midrule
+Round 1, triangulated & 166,208 & 883,585 & 2.956 & 2802.70 & 0.0000 \\
+Round 1, adjusted & 166,208 & 883,585 & 0.955 & 2845.15 & 0.0270 \\
+Round 2, adjusted & 128,264 & 904,970 & 1.089 & 2846.85 & 0.0278 \\
+Round 3, adjusted & 125,733 & 893,126 & 1.013 & 2846.56 & 0.0282 \\
+Round 4, adjusted & 125,730 & 893,005 & 1.013 & 2846.51 & 0.0283 \\
+Round 5, adjusted & 125,753 & 892,991 & 1.012 & 2846.48 & 0.0283 \\
+Final re-triangulation & 125,753 & 892,971 & 1.012 & 2846.48 & 0.0283 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\small
+\caption{The shared SIMPLE\_RADIAL camera ($3840\times2160$) in the three models, with the GPU engine's refined camera added. Neither refinement was given the COLMAP column. The GPU row's principal point and coefficient are its own estimates from the same $k=0$, centre-initialised start.}
+\label{tab:camera}
+\begin{tabular}{lcccc}
+\toprule
+Value & DVLT input & Refined (COLMAP) & Refined (GPU) & COLMAP reference \\
+\midrule
+Focal length (px) & 2802.70 & 2846.48 & \textbf{2846.62} & 2844.94 \\
+Principal point $c_x$ (px) & 1919.50 & 1932.93 & 1933.11 & 1920.00 \\
+Principal point $c_y$ (px) & 1079.50 & 1076.83 & 1070.77 & 1080.00 \\
+Radial distortion $k$ & 0.0000 & 0.0283 & \textbf{0.029771} & 0.02917 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+The refined camera (Table~\ref{tab:camera}) lands 1.54\,px (0.05\%) from COLMAP's focal length, having started 42\,px (1.5\%) away, and its jointly estimated distortion lands next to COLMAP's own. The one real difference is the principal point: both refinements place it off centre (COLMAP route: (1932.93, 1076.83), about 13\,px; GPU route: (1933.11, 1070.77)), where COLMAP's model holds it at exactly the image centre, that is, COLMAP's original run did not refine the principal point. Section~\ref{sec:rotmedian} returns to this.
+
+Pose residuals against the COLMAP reference improve across the distribution (Table~\ref{tab:poses}): position median 0.17\% $\rightarrow$ 0.101\% of scene extent, 90th percentile 0.27\% $\rightarrow$ 0.160\%, maximum 0.31\% $\rightarrow$ 0.243\%; rotation 90th percentile $0.645^\circ \rightarrow 0.576^\circ$ and maximum $1.126^\circ \rightarrow 0.584^\circ$ for the COLMAP route, with the GPU route in the same band (0.477/0.598/$0.607^\circ$ median/p90/max). The rotation median is the exception, and is discussed below.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Pose residuals against the COLMAP reference after Umeyama alignment (scale included). Positions are percentages of the reference scene extent. Both refinements start from the raw DVLT row and land in the same band; the rotation median is the one statistic that does not improve (Section~\ref{sec:rotmedian}).}
+\label{tab:poses}
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{3}{c}{Position (\% of extent)} & \multicolumn{3}{c}{Rotation (deg)} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7}
+Model & Med. & p90 & Max & Med. & p90 & Max \\
+\midrule
+DVLT raw & 0.17 & 0.27 & 0.31 & 0.459 & 0.645 & 1.126 \\
+DVLT refined (COLMAP route) & \textbf{0.101} & \textbf{0.160} & \textbf{0.243} & 0.470 & \textbf{0.576} & \textbf{0.584} \\
+DVLT refined (GPU route) & \textbf{0.101} & 0.161 & 0.244 & 0.477 & 0.598 & 0.607 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{The GPU refinement, validated}
+\label{sec:gpuresults}
+
+The extension of Section~\ref{sec:gpukeystone} was validated in three steps. First, no regression: with distortion support present but a pinhole input, the engine re-ran the ETH3D office scene from its December benchmark and scored AUC@1/3/5$^\circ$ of 63.90/84.41/90.16 against the recorded 62.41/83.63/89.62, inside the recorded run-to-run matching noise of about 1--1.6 points, with the unrefined initial AUC bit-identical to the recorded one; the package's full test suite, including the synthetic $k$-recovery test, passes. Second, the distortion proof on this scene: starting from the identical phase-4 input (DVLT poses, $f=2802.7$, principal point at image centre, $k=0$, original distorted frames), the GPU engine---LoMa features, 20 partners per image, five rounds---refined the shared camera to $f=2846.62$\,px and $k=0.029771$ (Table~\ref{tab:camera}), 0.005\% and 0.0015 respectively from the COLMAP route's values, with pose agreement in the same band (Table~\ref{tab:poses}). The refinement itself took 25.5\,s (172.5\,s including feature extraction and matching), against about four minutes for the COLMAP route's whole front end, at a peak of 10,801\,MiB. Third, the downstream check: undistorted and trained under the phase-4 protocol with a configuration diff of model name and dataset path only, its splat scores 28.09\,dB median (27.94 mean, L1 0.0265), the best row of Table~\ref{tab:psnr}, with the COLMAP baseline re-rendered in the same run reproducing 26.34\,dB exactly.
+
+Three caveats belong to this result and are reported with it. (i) Its mean reprojection error, 1.74\,px, is a mean over LoMa observations, against 1.01\,px over SIFT observations for the COLMAP route; LoMa keypoints were detected at a 1024-px long side and scaled by 3.75 to the 3840-px originals, so 1.74\,px at full size is 0.46\,px at detection scale, and the two means are not over comparable observations---the camera and pose quantities, which are what the refinement exists to produce, are the comparable ones, and they match. (ii) The full verified match pool (4,008,866 matches over 1,711 pairs) exceeded the card's memory in the first BA round, so the pool was subsampled to $2^{20}$ matches (seed 0, about 610 verified matches per pair) for the reported run---the same kind of sampling the engine itself applies to two-view tracks, applied one step earlier. (iii) COLMAP's undistorter moved a subset of this model's cameras by up to $0.047^\circ$ of rotation (median 0, translations bit-exact) where the phase-4 model moved by at most $2.4\times10^{-6}$ degrees under the same undistorter and settings; converting the input to binary first reproduced the same deltas, so it is not a text-format artefact. The effect is an order of magnitude below the pose differences in play, but it is an asymmetry in the comparison and is recorded rather than smoothed over.
+
+\subsection{Held-out evaluation}
+\label{sec:heldout}
+
+The results above score each splat against its own training views, which leaves open the possibility that the refined path's advantage is training-view memorisation, the failure mode VGGT-X \cite{vggtx} diagnoses for fixed-pose splats. We therefore ran a held-out evaluation. Every 10th frame of the 153 in image order (frames 10, 20, \dots, 150; 15 views, evenly spread through the video) was held out; both paths' existing undistorted models were filtered to the remaining 138 views (held-out cameras deregistered, orphaned points pruned), only the 138 training images were copied into each training dataset, and both splats were retrained at the identical settings (COLMAP subset: 1,295.9\,s, 3,255,055 Gaussians, 105,552 initial points; refined-DVLT subset: 1,493.3\,s, 3,866,526 Gaussians, 124,600 initial points). Verification in the run confirmed 138 registered images, 138 files on disk, and zero held-out filenames in each training dataset. Each splat was then rendered from the 15 held-out cameras, from its own path's pose estimate for those views, against its own path's undistorted held-out photographs, at the same render settings as the main protocol. No BA setting, threshold, or checkpoint was selected on the held-out views; the split and the protocol were fixed before the runs.
+
+The refined-DVLT splat wins \textbf{all 15 of 15} held-out views, by margins from $+0.53$ to $+2.45$\,dB (minimum $+0.53$, median $+0.71$, maximum $+2.45$\,dB): median 26.48\,dB against COLMAP's 25.77\,dB, mean 26.25 against 25.41\,dB, mean L1 0.0328 against 0.0359. The training-view scores of the same two splats expose the expected asymmetry without the memorisation pattern: refined DVLT fits its training views harder (27.62 vs.\ 26.38\,dB median) and drops more to held-out views ($-1.14$ vs.\ $-0.61$\,dB at the median), but it wins on both sets, and its held-out score (26.48\,dB) exceeds COLMAP's training-view score (26.38\,dB). A path that memorises wins on training views and loses on unseen views; this path does not. The size of the win on unseen views is about 0.7--0.8\,dB, smaller than the 1.43\,dB training-view figure, and it survives the check.
+
+One protocol property must be stated plainly, and is repeated in the limitations: pose estimation in both paths used all 153 frames (COLMAP's original model, and the phase-4 refinement, were built on the full set), exactly as in standard novel-view-synthesis benchmarks; only the splats were restricted to the 138 training views. This is a held-out-\emph{views} result, not a held-out-\emph{scenes} result. Held-out views in a continuous video also sit between neighbouring training views, so this measures interpolation to unseen views along the same trajectory, no more and no less.
+
+\subsection{TSDF debris}
+
+Table~\ref{tab:tsdf} applies the debris statistic of Section~\ref{sec:protocol} (Eq.~\ref{eq:debris}). The raw-DVLT mesh's main body is comparably coherent to COLMAP's (its largest component is even a slightly larger share of triangles), but 43.51\% of its triangles are debris, about double COLMAP's 22.85\%: the mesh-level fingerprint of the same pose and distortion misfit the PSNR gap shows, since depths rendered from slightly-off poses fuse into a main surface plus a halo of fragments. Undistortion reduces debris to 38.85\%. The refined mesh is the same size class as COLMAP's (189,579 vs.\ 187,899 triangles, where phases 2--3 produced 2--2.6$\times$ larger meshes), has the fewest components of the four, and its debris share of 21.02\% is below COLMAP's own 22.85\%, with fusion settings deliberately unchanged. On the held-out phase's subset-trained splats the ordering holds: refined DVLT 19.46\% against COLMAP 22.41\%, close to both paths' full-set figures. The GPU-refined splat was not put through the TSDF stage, so no debris figure is reported for it.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{TSDF fusion at identical settings for all meshes. Debris share $D$ (Eq.~\ref{eq:debris}): triangles in components smaller than 0.1\% of the largest component; lower is better. The refined path is the only one below the COLMAP baseline.}
+\label{tab:tsdf}
+\begin{tabular}{lccccc}
+\toprule
+Mesh & Vertices & Triangles & Components & Largest share (\%) & Debris $D$ (\%) \\
+\midrule
+COLMAP baseline & 144,571 & 187,899 & 9,453 & 28.6 & 22.85 \\
+DVLT phase 2 & 385,890 & 484,675 & 32,300 & 33.8 & 43.51 \\
+DVLT phase 3 & 314,847 & 405,809 & 24,200 & 38.7 & 38.85 \\
+DVLT phase 4 (refined) & 143,048 & 189,579 & 8,861 & 30.1 & \textbf{21.02} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Compute and timing}
+
+Table~\ref{tab:compute} reports the front-end cost of each path on the single RTX 4060 Ti (16,380\,MiB) used for every experiment. The refined path's front end is short in both engine variants: 46.5\,s of DVLT inference, then either about four minutes of COLMAP-route refinement or 25.5\,s of GPU refinement (172.5\,s including its feature extraction and matching). Training then costs the same order as the baseline's (Tables~\ref{tab:training} and the subset times in Section~\ref{sec:heldout}). We do not report a COLMAP front-end wall time for this scene, because the reference model predates this investigation and was not re-run; the comparison we can stand behind is the quality one, and the front-end cost of the refined path in absolute terms.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{Per-stage compute on one RTX 4060 Ti (16,380\,MiB). Training times for the full-set runs are in Table~\ref{tab:training}; the held-out subset trainings took 1,295.9\,s (COLMAP) and 1,493.3\,s (refined DVLT). No COLMAP front-end time is reported, because the reference model was not re-run (see Limitations).}
+\label{tab:compute}
+\begin{tabular}{llc}
+\toprule
+Stage & Path & Time \\
+\midrule
+DVLT inference, 153 frames, $K=16$ & both & 46.5\,s \\
+Refinement, extraction through undistortion & COLMAP route & $\sim$4\,min \\
+Refinement only & GPU route & 25.5\,s \\
+Features $+$ matching $+$ refinement & GPU route & 172.5\,s \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Why undistortion was not the answer}
+\label{sec:coupling}
+
+Phase 3 was designed as the fair-comparison fix: remove the one structural asymmetry (the COLMAP path trains on undistorted images, the raw DVLT path cannot) and the gap should shrink to its pose-error core. It shrank by 8\%. Two facts explain the small return. First, the residual after undistortion is pose and intrinsics error, which no image treatment touches: at the training resolution of $1920\times1080$, a half-degree rotation error is several pixels at the frame edges, and with cameras fixed the trainer cannot absorb any of it. Second, the undistortion itself was built on an inconsistent camera: the focal length passed through unchanged at DVLT's 2802.7\,px, and the borrowed distortion coefficient $k=0.0292$ had been estimated by COLMAP jointly with its own focal length of 2844.9\,px. By the coupling result of Solonets et al.\ \cite{solonets}, a distortion coefficient is only meaningful paired with the focal length it was estimated with; pairing COLMAP's $k$ with DVLT's focal length misfits at some radii even where it compensates at others. Both refinements avoid the pairing problem entirely by estimating $f$ and $k$ jointly from the same tracks, starting from $k=0$, and their recovered pairs (2846.48, 0.0283) and (2846.62, 0.029771) are self-consistent by construction.
+
+We note for completeness that no published study we found isolates the PSNR cost of a systematic $\sim$1.5\% focal error at fixed poses, so the focal term's individual contribution to the 3.29\,dB phase-3 gap cannot be attributed from the literature; the arithmetic is suggestive (a 1.5\% focal error displaces a point at the edge of a 1920-wide frame by roughly 14\,px radially, more than the median rotation error displaces most points), but the decomposition of the gap between focal error, rotation tail, and initial-point consistency is not something our phases isolate, and we do not claim it.
+
+\subsection{The flat rotation median}
+\label{sec:rotmedian}
+
+Refinement halved the rotation-error tail (maximum $1.126^\circ \rightarrow 0.584^\circ$ on the COLMAP route, $0.607^\circ$ on the GPU route) and improved positions everywhere, yet the rotation \emph{median} did not move ($0.459^\circ \rightarrow 0.470^\circ$ and $0.477^\circ$). We offer the following as an interpretation, not a measurement. A principal-point shift and a small camera rotation are near-equivalent parameterisations: 13\,px at $f=2846$ is about $0.26^\circ$. Both refined models express part of the scene geometry as a principal point about 13\,px off centre, where COLMAP's model, which never refined its principal point, expresses the same geometry as camera rotation. Comparing the two models' rotations after alignment then shows a near-constant residual of the size we observe, even though the refined models' reprojection errors (1.01\,px over SIFT observations; 1.74\,px over LoMa observations at a different detection scale) are at COLMAP's level (0.95\,px) and the downstream training result, the arbiter we trust more than either parameterisation, favours the refined models. Resolving the anomaly directly, for example by re-running a refinement with the principal point held at centre and comparing reprojection and training outcomes, is future work; we flag it rather than explain it away.
+
+\subsection{What the result does and does not show}
+
+The refined models are, by construction, bundle-adjusted models seeded by DVLT. Nothing in our results shows DVLT's raw poses replacing classical estimation: the raw poses lose by 3.58\,dB. What the results show is that the seed is strong: both refinements converged quickly (the COLMAP route by its second round), recovered a self-consistent camera that matches COLMAP's estimates to 0.05\% in focal length without seeing them, and produced splats that beat the COLMAP-pose splat on training views, on unseen views, and (for the COLMAP route) on mesh debris, on this scene. This aligns with the independent evidence of Keystone \cite{keystone} and Meza et al.\ \cite{meza} that refinement, not initialisation accuracy, is the deciding step, and with Keystone's observation that tight-threshold accuracy is limited by intrinsics: the single largest camera movement in our refinements was the focal correction the raw predictions needed most.
+
+The practical consequence for a splatting pipeline is that the classical front end changes role rather than disappearing: feature matching and BA are still doing the decisive work, but they now start from feed-forward poses instead of from scratch, and the whole front end costs under five minutes on consumer hardware for a 153-frame scene---or, with the GPU engine, 25.5\,s of refinement after the same 46.5\,s of inference.
+
+\section{Limitations}
+
+\begin{itemize}
+\item \textbf{Single scene, scoped claims.} All results are one 153-frame outdoor video from one device (DJI Mini 4 Pro), one lens, and one continuous flight trajectory. The scene does not cover indoor environments, ground-level still-photo collections, large-scale outdoor reconstruction, dynamic content, low-texture surfaces, or near-pure-rotation camera motion, and no claim in this paper extends to those cases. Whether the refined path's advantage, or its size, transfers is an open empirical question; a second, different scene is the follow-up that would begin to answer it.
+\item \textbf{Held-out views, not held-out scenes.} In the held-out evaluation, pose estimation in both paths used all 153 frames; only the splats were restricted to the 138 training views. This matches standard benchmark practice and treats both paths identically, but it is weaker than re-deriving poses from the training subset alone, and it says nothing about unseen scenes. Held-out views are also interpolations along a continuous trajectory, not extrapolations or a separate capture.
+\item \textbf{Matcher substitution in the COLMAP route.} The published Keystone recipe matches with a learned matcher (LoMa); our COLMAP-route implementation uses SIFT exhaustive matching, and the GPU route uses LoMa. The recipe's structure is unchanged in both, but match quality, and therefore each refinement's ceiling, may differ from the published implementation in either direction; the two routes' reprojection errors are moreover means over different observations and are not directly comparable (Section~\ref{sec:gpuresults}).
+\item \textbf{Rotation-median anomaly unresolved.} The interpretation in Section~\ref{sec:rotmedian} is consistent with the evidence but not proven; the controlled experiment that would settle it has not been run.
+\item \textbf{Checkpoint range.} The released DVLT checkpoint is valid only for loop counts $K \in [8,16]$; all our DVLT results are at $K=16$, and nothing here speaks to behaviour outside the released range.
+\item \textbf{Own-metric caveat.} The debris-share statistic (Eq.~\ref{eq:debris}) is our own and has no published equivalent we could find, so debris comparisons are internal to this study's fixed fusion settings, not comparable to other works' mesh evaluations. It is a lower bound on the triangle share outside the largest component, by construction.
+\item \textbf{Single run per configuration.} Each training configuration was run once (seed 0). We verified the render protocol's determinism by exact reproduction, but we measured no seed variance and ran no matched-compute control (for example, giving the baseline the refinement's wall time as extra training iterations); the phase-4 and GPU-refined trainings in fact ran longer than the baseline's, at identical iteration counts and settings.
+\item \textbf{No COLMAP front-end timing.} The COLMAP reference model predates this investigation and was not re-run, so we make no measured claim about front-end time saved, only about the refined path's absolute cost.
+\end{itemize}
+
+\section{Conclusion}
+
+On a real 153-frame 4K scene, DVLT's raw poses, used with fixed cameras, trail a COLMAP-pose splat by 3.58\,dB and double its TSDF debris share. The deficit is not primarily an image-distortion artefact: removing the distortion difference recovers only about 8\% of it. A Keystone-form refinement of the DVLT cameras---re-matching, re-triangulation, and BA over one shared radial camera with focal length, principal point, and distortion estimated jointly---reverses the result in both of our implementations: 27.77\,dB (COLMAP route) and 28.09\,dB (GPU route) against COLMAP's 26.34\,dB on training views, a win on all 15 held-out views for the COLMAP route (26.48 vs.\ 25.77\,dB median), and debris of 21.02\% against COLMAP's 22.85\%. The front end that achieves this costs 46.5\,s of feed-forward inference and either about four minutes of COLMAP-route refinement or 25.5\,s of GPU refinement on a consumer GPU. Feed-forward poses are best understood, on this evidence, as a seed: fast, geometrically close, and one short classical refinement away from beating the pipeline they were meant to replace, on the one scene measured.
+
+\begin{thebibliography}{99}
+
+\bibitem{dvlt} NVIDIA. \emph{D\'ej\`a View (DVLT)}. Project and code: \url{https://github.com/nv-tlabs/dvlt}; weights: \url{https://huggingface.co/nvidia/dvlt}. arXiv:2605.30215.
+
+\bibitem{colmap} \emph{COLMAP} structure-from-motion and multi-view stereo software, version 4.2.1 (with pycolmap 4.2.1).
+
+\bibitem{kerbl3dgs} Kerbl, B. et al. \emph{3D Gaussian Splatting for Real-Time Radiance Field Rendering}. ACM Transactions on Graphics, 2023.
+
+\bibitem{vggt} \emph{VGGT: Visual Geometry Grounded Transformer}. Code: \url{https://github.com/facebookresearch/vggt}.
+
+\bibitem{pi3} \emph{Pi3}. Feed-forward visual geometry model; benchmarked in \cite{meza,loopmap,keystone}.
+
+\bibitem{da3} \emph{Depth Anything 3}. Feed-forward geometry model; benchmarked in \cite{meza}.
+
+\bibitem{keystone} Aung, S. et al. \emph{Proper Refinement Matters More Than Accurate SfM Initialization} (Keystone). arXiv:2611.39121. Code: \url{https://github.com/sithu31296/keystone}.
+
+\bibitem{vggtmu} \emph{VGGT-$\mu$}. \url{https://pypi.org/project/vggtmu/1.1.1/}.
+
+\bibitem{meza} Meza, J. et al. \emph{Benchmarking Efficient \& Effective Camera Pose Estimation Strategies for Novel View Synthesis}. arXiv:2603.20428.
+
+\bibitem{loopmap} Pan, L. et al. \emph{LoopMap}. arXiv:2612.10865. Code: \url{https://github.com/facebookresearch/loopmap}.
+
+\bibitem{vggtx} Liu, Y. et al. \emph{VGGT-X}. arXiv:2509.25191. Code: \url{https://github.com/Linketic/VGGT-X}.
+
+\bibitem{solonets} Solonets, A. et al. \emph{Global Focal and Radial Distortion Averaging from Radial Fundamental Matrices}. WACV 2026.
+
+\end{thebibliography}
+
+\end{document}
