@@ -20,3 +20,12 @@ open3d>=0.18
 pycolmap>=3.10
 torch>=2.4
 plyfile>=1.0
+
+# splat-packages 0.1.0 (gaussio + gausscam), extracted 2026-12-07 into
+# the standalone coresapian/splat-packages repo. tsdf_mesh.py,
+# orchestrator.py, validate.py and mvtracker_adapter.py import it, so
+# the Python that runs any of them must have it installed. Released
+# pin (private GitHub repo, git over SSH):
+#   pip install "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@v0.1.0"
+# Development, with a sibling checkout of splat-packages:
+#   pip install -e ../splat-packages

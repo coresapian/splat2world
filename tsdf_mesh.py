@@ -60,54 +60,65 @@ import json
 import math
 from pathlib import Path
 
+import gausscam
+import gaussio
 
-def _load_splat(path: Path):
-    """Load a standard 3DGS PLY: means, scales, rotations, opacities, colours.
+# Extracted 2026-12-07 into the standalone splat-packages repo
+# (gaussio/gausscam 0.1.0); these aliases keep every old name
+# working for existing callers, including SPHERE on ai-gpu.
+_load_splat = gaussio.load_splat
+# _cameras stays local too: it must call the fixed local
+# _cam_from_world_matrix below; gausscam 0.1.0 reader calls
+# its own unfixed copy and would return 3x4 matrices.
+def _cameras(scene_dir: Path, scale_factor: float):
+    """Undistorted COLMAP cameras + poses from the scene's sparse model.
 
-    Returns a dict of torch tensors on CUDA. Uses only the property
-    layout every 3DGS trainer export shares (x/y/z, scale_*, rot_*,
-    opacity, f_dc_*), which is the layout the FasterGS export writes.
+    Returns a list of dicts with the intrinsic matrix K (scaled), image
+    size, and the world-to-camera transform, in image name order.
     """
     import numpy as np
-    import torch
-    from plyfile import PlyData
+    import pycolmap
 
-    ply = PlyData.read(str(path))
-    vertex = ply["vertex"]
-    names = set(vertex.data.dtype.names or ())
-    required = {"x", "y", "z", "opacity",
-                "scale_0", "scale_1", "scale_2",
-                "rot_0", "rot_1", "rot_2", "rot_3",
-                "f_dc_0", "f_dc_1", "f_dc_2"}
-    missing = required - names
-    if missing:
-        raise ValueError(f"splat PLY is missing properties: {sorted(missing)}")
-
-    def column(name):
-        return torch.tensor(
-            np.asarray(vertex[name], dtype=np.float32)
+    sparse = scene_dir / "sparse" / "0"
+    if not sparse.is_dir():
+        sparse = scene_dir / "sparse"
+    reconstruction = pycolmap.Reconstruction(str(sparse))
+    views = []
+    for image in reconstruction.images.values():
+        camera = image.camera
+        if camera.model.name != "PINHOLE":
+            raise ValueError(
+                f"camera {camera.camera_id} is {camera.model.name}, "
+                "expected PINHOLE (run COLMAP image_undistorter first)"
+            )
+        fx, fy, cx, cy = camera.params
+        width = int(round(camera.width * scale_factor))
+        height = int(round(camera.height * scale_factor))
+        K = np.array(
+            [[fx * scale_factor, 0.0, cx * scale_factor],
+             [0.0, fy * scale_factor, cy * scale_factor],
+             [0.0, 0.0, 1.0]],
+            dtype=np.float64,
         )
-
-    means = torch.stack([column("x"), column("y"), column("z")], dim=1)
-    scales = torch.exp(torch.stack(
-        [column("scale_0"), column("scale_1"), column("scale_2")], dim=1))
-    quats = torch.stack(
-        [column("rot_0"), column("rot_1"), column("rot_2"), column("rot_3")],
-        dim=1)
-    quats = quats / quats.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    opacities = torch.sigmoid(column("opacity"))
-    colours = 0.5 + 0.28209479177387814 * torch.stack(
-        [column("f_dc_0"), column("f_dc_1"), column("f_dc_2")], dim=1)
-    colours = colours.clamp(0.0, 1.0)
-    return {
-        "means": means.cuda(),
-        "scales": scales.cuda(),
-        "quats": quats.cuda(),
-        "opacities": opacities.cuda(),
-        "colours": colours.cuda(),
-    }
+        world_to_cam = _cam_from_world_matrix(image)
+        views.append(
+            {
+                "name": image.name,
+                "K": K,
+                "width": width,
+                "height": height,
+                "world_to_cam": world_to_cam,
+            }
+        )
+    views.sort(key=lambda view: view["name"])
+    if not views:
+        raise ValueError(f"no images in COLMAP reconstruction at {sparse}")
+    return views
 
 
+# Merge note 2026-12-10: _cam_from_world_matrix stays local for
+# now; gausscam 0.1.0 predates the 2026-12-09 fix below that pads
+# a pycolmap 3x4 matrix to 4x4. Port it to splat-packages first.
 def _cam_from_world_matrix(image):
     """World-to-camera matrix for one pycolmap image, across API shapes.
 
@@ -169,52 +180,6 @@ def _robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
     else:
         robust = float((centres.max(axis=0) - centres.min(axis=0)).max())
     return robust, raw
-
-
-def _cameras(scene_dir: Path, scale_factor: float):
-    """Undistorted COLMAP cameras + poses from the scene's sparse model.
-
-    Returns a list of dicts with the intrinsic matrix K (scaled), image
-    size, and the world-to-camera transform, in image name order.
-    """
-    import numpy as np
-    import pycolmap
-
-    sparse = scene_dir / "sparse" / "0"
-    if not sparse.is_dir():
-        sparse = scene_dir / "sparse"
-    reconstruction = pycolmap.Reconstruction(str(sparse))
-    views = []
-    for image in reconstruction.images.values():
-        camera = image.camera
-        if camera.model.name != "PINHOLE":
-            raise ValueError(
-                f"camera {camera.camera_id} is {camera.model.name}, "
-                "expected PINHOLE (run COLMAP image_undistorter first)"
-            )
-        fx, fy, cx, cy = camera.params
-        width = int(round(camera.width * scale_factor))
-        height = int(round(camera.height * scale_factor))
-        K = np.array(
-            [[fx * scale_factor, 0.0, cx * scale_factor],
-             [0.0, fy * scale_factor, cy * scale_factor],
-             [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
-        world_to_cam = _cam_from_world_matrix(image)
-        views.append(
-            {
-                "name": image.name,
-                "K": K,
-                "width": width,
-                "height": height,
-                "world_to_cam": world_to_cam,
-            }
-        )
-    views.sort(key=lambda view: view["name"])
-    if not views:
-        raise ValueError(f"no images in COLMAP reconstruction at {sparse}")
-    return views
 
 
 def main(argv: list[str] | None = None) -> int:

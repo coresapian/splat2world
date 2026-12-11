@@ -127,6 +127,8 @@ from pathlib import Path
 
 import shared_parsers
 
+import gaussio
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -1826,6 +1828,9 @@ def _unavailable_vram(cfg: Config, reason: str) -> dict:
 # whether a run was good and by how much.
 
 
+# Merge note 2026-12-10: parse_ply_header stays local for now;
+# gaussio 0.1.0 predates the 2026-12-09 end_header fix kept
+# below. Port that fix to splat-packages before aliasing.
 def parse_ply_header(path: Path) -> dict:
     """Parse a PLY file header. Returns format and element counts.
 

@@ -49,6 +49,8 @@ from pathlib import Path
 
 import shared_parsers
 
+import gaussio
+
 PASS = "PASS"
 WARN = "WARN"
 FAIL = "FAIL"
@@ -106,35 +108,10 @@ class Report:
 # ---------------------------------------------------------------------------
 
 
-def parse_ply_header(path: Path) -> dict | None:
-    """Return {'vertex': int, 'face': int, 'format': str} or None.
-
-    Reads only the header (up to end_header, capped). A file that does
-    not start with the PLY magic, or has no end_header in the first
-    64 KB, is not a PLY this harness can judge and returns None.
-    """
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(65536)
-    except OSError:
-        return None
-    if not raw.startswith(b"ply"):
-        return None
-    header_end = raw.find(b"end_header")
-    if header_end == -1:
-        return None
-    header = raw[:header_end].decode("ascii", errors="replace")
-    result: dict = {"vertex": 0, "face": 0, "format": ""}
-    for line in header.splitlines():
-        parts = line.split()
-        if len(parts) == 3 and parts[0] == "format":
-            result["format"] = parts[1]
-        if len(parts) == 3 and parts[0] == "element":
-            if parts[1] == "vertex":
-                result["vertex"] = int(parts[2]) if parts[2].isdigit() else 0
-            if parts[1] == "face":
-                result["face"] = int(parts[2]) if parts[2].isdigit() else 0
-    return result
+# Extracted 2026-12-07 into splat-packages (gaussio 0.1.0): the
+# lenient contract (None on unreadable/non-PLY) is gaussio's
+# parse_ply_header_lenient; alias keeps the old name working.
+parse_ply_header = gaussio.parse_ply_header_lenient
 
 
 def parse_glb_header(path: Path) -> dict | None:
