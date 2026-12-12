@@ -343,7 +343,12 @@ def sparse_dir(cfg: Config) -> Path:
 
 
 def sparse_model_dir(cfg: Config) -> Path:
-    """First COLMAP sparse model: sparse/0 (images.bin or images.txt here)."""
+    """COLMAP sparse model every downstream stage consumes: sparse/0.
+
+    On the colmap path, select_largest_colmap_model runs right after the
+    mapper and swaps the largest mapper model into this slot, so sparse/0
+    is not necessarily the model the mapper numbered 0.
+    """
     return sparse_dir(cfg) / "0"
 
 
@@ -1932,6 +1937,74 @@ def count_colmap_registered_images(model_dir_path: Path) -> int:
     raise FileNotFoundError(
         f"COLMAP sparse model has neither images.bin nor images.txt: {model_dir_path}"
     )
+
+
+def select_largest_colmap_model(cfg: Config) -> dict:
+    """Make the mapper's largest model the one downstream stages consume.
+
+    COLMAP's mapper can fragment a scene into several models under
+    sparse/ (numbered 0, 1, ...): on ETH3D exhibition_hall it wrote a
+    complete 68-image model as model 1 and a 2-image fragment as model 0,
+    and the pipeline, which consumes sparse/0 unconditionally, trained on
+    the fragment and failed its own quality gate. This runs on the colmap
+    path only, right after the mapper: every model folder is counted with
+    count_colmap_registered_images (the count comes from the model itself,
+    never from folder-name ordering), and the model with the most
+    registered images is swapped into the sparse/0 slot. The swap exchanges
+    the two folders' names, so the passed-over models stay on disk
+    untouched, under the selected model's old number, for inspection. A
+    single model, or model 0 already being the largest, changes nothing.
+    Ties go to the lowest model number. Raises RuntimeError when every
+    model has zero registered images, and FileNotFoundError when the
+    mapper left no readable model at all.
+    """
+    root = sparse_dir(cfg)
+    models: list[tuple[Path, int]] = []
+    if root.is_dir():
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            try:
+                models.append((entry, count_colmap_registered_images(entry)))
+            except FileNotFoundError:
+                continue
+    if not models:
+        raise FileNotFoundError(
+            f"COLMAP mapper left no readable sparse model under {root}"
+        )
+    selected, selected_count = max(models, key=lambda item: item[1])
+    counts = {model.name: count for model, count in models}
+    if selected_count == 0:
+        raise RuntimeError(
+            f"COLMAP mapper registered zero images in every sparse model "
+            f"under {root}: {counts}"
+        )
+    target = sparse_model_dir(cfg)
+    swapped = selected != target
+    if swapped:
+        if target.exists():
+            swap_slot = root / ".largest-model-swap"
+            if swap_slot.exists():
+                raise RuntimeError(
+                    f"cannot swap COLMAP models: {swap_slot} already exists"
+                )
+            target.rename(swap_slot)
+            selected.rename(target)
+            swap_slot.rename(selected)
+        else:
+            selected.rename(target)
+    print(
+        f"[colmap_mapper] selected sparse model {selected.name} with "
+        f"{selected_count} registered images as sparse/0 "
+        f"(models found: {counts})",
+        flush=True,
+    )
+    return {
+        "selected_model": selected.name,
+        "registered_images": selected_count,
+        "models": counts,
+        "swapped": swapped,
+    }
 
 
 def quality_thresholds(cfg: Config) -> dict:
@@ -3820,6 +3893,14 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             cwd=cwd,
             vram_monitor=vram_monitor if stage == "fastergs_train" else None,
         )
+        if stage == "colmap_mapper":
+            # The mapper may have fragmented the scene into several
+            # models; put the largest into the sparse/0 slot every later
+            # stage consumes (see select_largest_colmap_model). Only the
+            # colmap path has a colmap_mapper stage, so the dvlt-refined
+            # path, whose model is built into sparse/0 directly, is
+            # unaffected.
+            select_largest_colmap_model(cfg)
 
     # Export: the trained splat and the TSDF mesh move into the output layout.
     for source, target, label in (

@@ -53,6 +53,8 @@ from orchestrator import (  # noqa: E402
     collision_out_path,
     configured_segmentation_objects,
     count_colmap_registered_images,
+    select_largest_colmap_model,
+    sparse_dir,
     ensure_quality_passed,
     images_dir,
     mesh_glb_out_path,
@@ -850,6 +852,100 @@ class ColmapRegisteredCountTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(FileNotFoundError):
                 count_colmap_registered_images(Path(tmp))
+
+
+def write_model_fixture(cfg, name: str, registered: int) -> Path:
+    """A fake mapper model under sparse/<name> with a marker file.
+
+    The images.bin header carries the registered count, exactly what
+    count_colmap_registered_images reads; the marker file's content
+    identifies which physical model a folder holds, so tests can prove a
+    swap moved contents rather than rewriting them.
+    """
+    model = sparse_dir(cfg) / name
+    model.mkdir(parents=True, exist_ok=True)
+    (model / "images.bin").write_bytes(struct.pack("<Q", registered))
+    (model / "marker.txt").write_text(f"model-{name}", encoding="utf-8")
+    return model
+
+
+class ColmapModelSelectionTests(unittest.TestCase):
+    def test_single_model_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            write_model_fixture(cfg, "0", 12)
+            result = select_largest_colmap_model(cfg)
+            self.assertEqual(result["selected_model"], "0")
+            self.assertEqual(result["registered_images"], 12)
+            self.assertFalse(result["swapped"])
+            model = sparse_model_dir(cfg)
+            self.assertEqual(count_colmap_registered_images(model), 12)
+            self.assertEqual(
+                (model / "marker.txt").read_text(encoding="utf-8"), "model-0"
+            )
+
+    def test_largest_model_not_zero_is_selected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            write_model_fixture(cfg, "0", 2)
+            write_model_fixture(cfg, "1", 68)
+            write_model_fixture(cfg, "2", 10)
+            result = select_largest_colmap_model(cfg)
+            self.assertEqual(result["selected_model"], "1")
+            self.assertEqual(result["registered_images"], 68)
+            self.assertTrue(result["swapped"])
+            # sparse/0 now holds model 1's contents.
+            model0 = sparse_model_dir(cfg)
+            self.assertEqual(count_colmap_registered_images(model0), 68)
+            self.assertEqual(
+                (model0 / "marker.txt").read_text(encoding="utf-8"), "model-1"
+            )
+            # The passed-over fragment is preserved untouched under the
+            # selected model's old number, and model 2 is untouched.
+            fragment = sparse_dir(cfg) / "1"
+            self.assertEqual(count_colmap_registered_images(fragment), 2)
+            self.assertEqual(
+                (fragment / "marker.txt").read_text(encoding="utf-8"), "model-0"
+            )
+            other = sparse_dir(cfg) / "2"
+            self.assertEqual(count_colmap_registered_images(other), 10)
+            self.assertEqual(
+                (other / "marker.txt").read_text(encoding="utf-8"), "model-2"
+            )
+
+    def test_largest_model_zero_is_a_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            write_model_fixture(cfg, "0", 68)
+            write_model_fixture(cfg, "1", 2)
+            result = select_largest_colmap_model(cfg)
+            self.assertEqual(result["selected_model"], "0")
+            self.assertFalse(result["swapped"])
+            self.assertEqual(
+                (sparse_model_dir(cfg) / "marker.txt").read_text(encoding="utf-8"),
+                "model-0",
+            )
+            self.assertEqual(
+                (sparse_dir(cfg) / "1" / "marker.txt").read_text(encoding="utf-8"),
+                "model-1",
+            )
+
+    def test_zero_image_model_is_never_selected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            write_model_fixture(cfg, "0", 0)
+            write_model_fixture(cfg, "1", 5)
+            result = select_largest_colmap_model(cfg)
+            self.assertEqual(result["selected_model"], "1")
+            self.assertEqual(count_colmap_registered_images(sparse_model_dir(cfg)), 5)
+
+    def test_all_models_empty_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            write_model_fixture(cfg, "0", 0)
+            write_model_fixture(cfg, "1", 0)
+            with self.assertRaises(RuntimeError):
+                select_largest_colmap_model(cfg)
 
 
 class QualityCheckTests(unittest.TestCase):
