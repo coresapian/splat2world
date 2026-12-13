@@ -8,6 +8,8 @@ Automated, fully local, open-source pipeline that converts iPhone 15 Pro Max vid
 
 Primary path: COLMAP → FasterGS training (NeRFICG framework) → TSDF depth fusion mesh → VCAR → splat-transform → hybrid export.
 
+Feed-forward front end (2026-12-12): `fourk4world_adapter.py` runs 4K4World (3-9 still images, 5 preferred, no per-scene training) and exports into the same output layout (`visuals/scene.ply` master, `web/scene.spz` web copy, rendered videos, `metadata.json` with a `front_end` key). Measured on the RTX 4060 Ti 16 GB target with five 5712x3213 phone images: 1,347,328 Gaussians, 6.13 s of feed-forward reconstruction; the 4K4World default three-base field-of-view mode ran out of graphics memory on this card, so the adapter defaults to the single-base mode and never retries in another mode. See USAGE.md.
+
 Target hardware: NVIDIA RTX 4060 Ti 16 GB.
 
 Full design: [ENGINEERING_PLAN.md](ENGINEERING_PLAN.md) (v2.1, 2026-11-29)

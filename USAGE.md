@@ -368,3 +368,32 @@ no outputs to check.
 - **No Blender or Unreal automation.** The outputs are files ready to
   import. Importing them, and any manual cleanup, happens in Blender and
   Unreal as normal.
+
+## 4K4World feed-forward front end
+
+`fourk4world_adapter.py` is an alternative front end for scenes where a
+handful of still photos is enough and per-scene training is not wanted.
+It runs a 4K4World checkout's `infer.py` with the Python of 4K4World's
+own conda environment, then exports into the splat2world layout:
+`visuals/scene.ply` (master), `web/scene.spz` (default web copy, when
+`--splat-transform` is given), `interpolation.mp4`, `spiral.mp4`, and
+`metadata.json` carrying one extra top-level key, `front_end`.
+
+```
+python fourk4world_adapter.py \
+  --input /path/to/3-to-9-images \
+  --output-dir output \
+  --fourk4world-dir /path/to/4K4World \
+  --python /path/to/4k4world-env/bin/python \
+  --splat-transform /path/to/splat-transform
+```
+
+Rules it follows, same as the orchestrator: a missing tool stops the
+run before anything executes and names the tool; a non-zero stage or a
+missing expected output stops the run; nothing is substituted or
+retried in another mode. `--fov-mode` defaults to `none` because the
+4K4World default `three-base` mode ran out of graphics memory on the
+RTX 4060 Ti 16 GB in the measured 2026-12-12 run (five 5712x3213 phone
+images, 1,347,328 Gaussians in single-base mode). Scenes over
+2,000,000 Gaussians additionally require a streamed RAD copy for the
+viewer; the adapter refuses to ship SPZ alone for such a scene.

@@ -39,6 +39,7 @@ test = [
 [project.scripts]
 splat2world = "orchestrator:main"
 splat2world-validate = "validate:main"
+splat2world-4k4world = "fourk4world_adapter:main"
 
 [tool.setuptools]
-py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api"]
+py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter"]
