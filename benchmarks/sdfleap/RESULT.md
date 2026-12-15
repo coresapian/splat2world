@@ -114,3 +114,70 @@ Published scenes (private, no demo flag, no grants; orientation and frameBox cop
 Render checks (headless Chrome on the Mac against a staging copy of the same built viewer, identical files, stub auth): the TSDF coloured scene shows the copper dragon on the black table and backdrop, the blobby fused surroundings near-black as in the photos; the SDFleap coloured scene (after the chunk fix) shows the copper dragon, scaled and detailed, on its black plate, with the grey un coloured support geometry below the plate, which is the part no camera sees. Screenshots on the Muse VM: ~/workspace/mesh-ply-viewer-evidence/sdfleap-dragon-coloured.png and ~/workspace/mesh-ply-viewer-evidence/tsdf-dragon-coloured.png; each is also its scene's thumbnail. Live after publish: both coloured view pages return 200; their files return 403 logged out; the logged-out library still lists only the two public demo splats; the two grey scenes are unchanged (view pages 200, stored files still hashing to 2d63d492... and 2f10adf6...).
 
 The coloured files are display copies. The scored meshes remain the grey originals above; F1 78.99 and F1 24.51 were measured on those, not on the coloured copies (whose geometry is verified identical, so the scores describe the same shapes).
+# Large scene: Tanks and Temples Barn
+
+Licences: Tanks and Temples data is provided by the Tanks and Temples benchmark (Intelligent Systems Lab, Knapitsch et al.) for research use; the GOF package is from ZehaoYu/gaussian-opacity-fields on Hugging Face. SDFleap's licence line is at the top of this file.
+
+## Dataset
+
+- GOF package: `TNT_GOF.zip` (7,633 MB) from the Hugging Face dataset ZehaoYu/gaussian-opacity-fields, downloaded over the resolve CDN link. Only the Barn scene was extracted (the zip holds all six training scenes), giving `data/tnt/Barn/` in the SDFleap clone: 410 images and GOF's COLMAP model in `sparse/0` (single PINHOLE camera, 1954x1090), plus GOF's own `Barn_COLMAP_SfM.log`.
+- Ground-truth companion files from tanksandtemples.org, downloaded with gdown 6.5.2 (installed into the sdfleap env for this) from the per-file links: `Barn_COLMAP_SfM.log` (camera poses), `Barn_trans.txt` (alignment), `Barn.json` (crop file). The laser ground-truth point cloud itself is a separate, harder story; see the evaluation section below. The official log was renamed to `Barn_COLMAP_SfM.log.official` before copying in, so GOF's log was not overwritten; the two logs have different MD5 hashes (GOF f6d2bcd8b31fbe611536094183d12288, official 04470da69984417d2eb5b13029805864), confirming they are genuinely different files.
+- The binary COLMAP model was converted to TXT in place with `colmap model_converter --output_type TXT`, per the SDFleap README.
+- Byte verification before claiming: SHA-256 read pass over all 424 staged files (410 images, 9 sparse model files, 5 ground truth / log files), recorded in `barn/input-sha256.txt` on ai-gpu; 1.9 GB total. The COLMAP model registers exactly the 410 staged images.
+- The `tnteval` environment was installed with `./setup.sh --tnt-eval-only` (exit 0) for the evaluation.
+
+## GPU claim
+
+`sdfleap-bench-barn` via gpu-claim.sh at 07:21 MST on 2026-12-15 (10 hour window), after a fresh live check: claims folder empty, card idle at 274 MiB, no compute processes, SPHERE driver not running. Provisional budget 12,288 MiB, solo; the large configuration was unmeasured, so the dragon peak does not carry over. Measured peaks are recorded per side below and replace the provisional budget.
+
+## Side A: SDFleap (Barn)
+
+Command: `python scripts/reconstruct.py --scan data/tnt/Barn --config configs/tnt.json --out out/tnt/Barn`
+- rc=0, wall 6,917 s. Tool-reported stages: pretrain 20.399 s, background pretrain 6.661 s, rgb 39.199 s, main (200,000 steps) 6,706.233 s, mesh extraction 0.153 s, total_seconds 6,818.190 (the remainder, about 46 s, is the prepare stage: Depth Anything 3 inference over the 410 views, free-space carving and Poisson reconstruction).
+- VRAM mode: `[prepare] vram_mode=low (explicit, gpu=16.0 GiB)`, the same in the DA3 and train stages (auto-selected for a 16 GB card). Peak VRAM measured 7,489 MiB (1 s polling).
+- Outputs: out/tnt/Barn/mesh.ply (138,033 vertices / 275,680 faces, at the config's mesh_res 512 over the full scene cube), mesh_pretrain.ply (60,831 / 121,596), final.msgpack. The evaluation below re-extracts the mesh from the snapshot over the ground-truth cube at resolution 2048 (scripts/eval_tnt/extract.py), which is the number that counts.
+
+## Side B: splat2world (Barn)
+
+FasterGS training through the NeRFICG adapter with the orchestrator's generated config (Colmap dataset on the Barn scan, IMAGE_SCALE_FACTOR 0.5, 30,000 iterations), then the repo's tsdf_mesh.py, then the orchestrator's Phase 7 cleanup on the exported mesh. Layout substitution as on dragon, for the same reason: GOF's sparse/0 model is a single PINHOLE camera (1954x1090) over undistorted images, so work-barn/scene_undistorted is a symlink to the scan directory. Same images, same poses as Side A.
+- Training: 202,747 Gaussians at initialisation, 880,827 in the final splat. Wall about 391 s from file timestamps (config written 09:21:55, final.ply 09:28:26); the trainer self-reported peak 1.17 GiB allocated. Whole-card 1 s polling peaked at 1,813 MiB on the training leg.
+- The first TSDF attempt failed before starting: the harness shell did not have the fgsbench env bin on PATH, so torch's JIT loader could not find ninja (`RuntimeError: Ninja is required to load C++ extensions`). Rerun as run_sideb_tsdf_barn.py with the env bin on PATH and TORCH_CUDA_ARCH_LIST=8.9 (the pin the dragon TSDF leg needed): TSDF 110.4 s, cleanup 0.75 s, TSDF-leg polling peak 723 MiB.
+- Raw TSDF mesh: 958,586 vertices / 1,339,384 faces. Cleanup: 58,851 components to 7; outlier removal dropped 60,806 vertices, small-component removal dropped 410,952 vertices. Exported mesh: 486,828 vertices / 851,529 faces.
+- Side B peak VRAM overall: 1,813 MiB.
+
+## Evaluation
+
+### The ground-truth problem (found and fixed 2026-12-15)
+
+The first Side A eval run completed and printed `Barn tau=0.01 P=0.0001 R=0.0000 F=0.0000`. That zero was a data error, not a measurement, and it is not recorded as a result. Diagnosis, in order:
+- The `Barn.ply` first staged (288 MB, from the tanksandtemples.org "Results on Training Data" table's Reconstruction link) is the organisers' COLMAP dense reconstruction point cloud, not the laser-scanned ground truth. The SDFleap README's ground truth is the training-data ground-truth package (the `trainingdata` / meta_train zip), whose `Barn.ply` is the laser scan.
+- A nearest-neighbour probe confirmed nothing aligns with the wrong file: with the eval's own gof_to_gt transform, median mesh-to-"GT" distances were 16.6 m (Side B) and 9.8 m (Side A); with the inverse transform, 3.8 m and 3.0 m. Neither is an alignment; the file is simply the wrong point cloud.
+- Both direct Drive routes to the real ground truth were quota-blocked by Google for hours: the meta_train zip (the file the Neuralangelo and CLMAP docs point at) returned "Too many users have viewed or downloaded this file recently", and the single-scene ground-truth file failed public-link retrieval. A retry loop (harness/gt_retry.sh) retried both every 10 minutes; attempts 1 to 20+ all failed the same way (logs/gt-retry.log). Hugging Face mirrors of Tanks and Temples were checked (hongliu6, alexxxcr, nvs-bench, PhucInAI, ShawnHugging) and Zenodo and ModelScope were searched; all hold image sets and COLMAP models only, no laser ground truth.
+- The route that worked: the meta_train zip was copied into a Google Drive account (a copy is a new file, so the original's download quota does not apply) and the copy was downloaded instead. The 6,253,118,539-byte download dropped its connection at 3,805,542,917 bytes, but the zip stores Barn first, so every Barn entry was complete in the partial file. The six Barn files were extracted by parsing the zip local headers directly, and every file's CRC32 was verified against the archive's own checksum before use. `Barn.ply` from the package: 344,152,660 bytes, 12,746,387 points, SHA-256 57366de305144818c3f60a7776602cdda615fabc17b6865d9d1291b57fb18dcc (identical on the download machine and on ai-gpu after transfer). The package's `Barn_trans.txt` and `Barn.json` are byte-identical to the ones staged earlier, and its `Barn_COLMAP_SfM.log` has the same MD5 as the staged `Barn_COLMAP_SfM.log.official`, so only `Barn.ply` had been wrong. The wrong point cloud was moved out of the scan folder to barn/gt-dl/Barn-colmap-reconstruction.ply so it cannot be picked up as ground truth again. The Drive copy was trashed after the transfer verified.
+- Alignment was verified before evaluating, with the eval's own gof_to_gt (scripts/eval_tnt/align.py): GOF sparse points under the transform sit a median 0.108 m from the laser scan (the mean is much larger because COLMAP points include distant background the laser scan does not cover). Restricted to vertices inside the ground-truth bounds, Side A's mesh sits a median 0.040 m from the scan and Side B's a median 0.171 m, so both meshes are in the frame the eval expects.
+- Because the cube in extract.py is built from the ground-truth bounds, both mesh_gof.ply files produced against the wrong file are void; they were kept under the name mesh_gof_wronggt.ply and regenerated as below. The GPU claim was released while waiting for the ground truth and re-taken briefly (fresh live check first) for the Side A extract.
+
+### Extracts (against the real laser ground truth)
+
+- Side A: `python scripts/eval_tnt/extract.py --run out/tnt/Barn --gt_root data/tnt`, rc=0, wall 12 s, peak VRAM 2,908 MiB (1 s polling). Printed `Barn: 40330287 faces`; mesh_gof.ply is 20,182,272 vertices / 40,330,287 faces.
+- Side B: harness/run_sideb_extract_barn.py (the geometrically identical cube crop of the cleaned TSDF mesh; it needed shapely, mapbox-earcut and rtree installed into the sdfleap env, and its cube-crop self-test passes). Cropped mesh: 30,335 vertices / 56,864 faces. The contrast is the finding in miniature: inside the ground-truth cube, Side B's TSDF mesh has very little geometry.
+
+### Scores (scripts/eval_tnt/run_eval.py, tnteval env, unchanged)
+
+The eval JIT-builds the nvdiffrast torch extensions on first use; in a non-activated shell that needs the env bin on PATH (ninja), CUDA_HOME=/usr/local/cuda (system CUDA 13.0), and CPATH/LIBRARY_PATH covering the env include and lib dirs (EGL headers and libEGL for the GL plugin). With those set, both runs completed. Side B's first attempt died at 13:41 when the tmux server exited mid-scan (its socket vanished; no error in the eval itself) and was rerun in a fresh session.
+
+- Side A (SDFleap): `Barn tau=0.01 P=0.3542 R=0.3633 F=0.3587`, rc=0, wall 547 s. tnt_eval.json: precision 0.3542, recall 0.3633, fscore 0.3587 (full precision 0.3587087739604336).
+- Side B (splat2world): `Barn tau=0.01 P=0.0860 R=0.0580 F=0.0692`, rc=0, wall 1,385 s. tnt_eval.json: precision 0.0860 (0.08596623243412697), recall 0.0580 (0.057964957439633), fscore 0.0692 (0.06924182324429212).
+
+### Barn head-to-head
+
+| | SDFleap | splat2world |
+| --- | --- | --- |
+| F1 (tau 0.01) | 0.3587 | 0.0692 |
+| Precision | 0.3542 | 0.0860 |
+| Recall | 0.3633 | 0.0580 |
+| Wall time, reconstruction | 6,917 s | about 502 s (train 391 + TSDF 110 + cleanup 0.75) |
+| Peak VRAM | 7,489 MiB | 1,813 MiB |
+| Mesh in the GT cube | 20,182,272 v / 40,330,287 f | 30,335 v / 56,864 f |
+
+On Barn the dragon ordering holds and widens: SDFleap's F1 is about 5.2 times splat2world's (on dragon it was about 3.2 times). The mechanism is visible in the cube counts: the TSDF fusion of the FasterGS splat covers the barn itself very thinly (56,864 faces inside the cube, recall 0.058), while SDFleap's signed-distance field fills the cube with a dense surface. Both scores sit well below the paper's Barn numbers, which were produced on an RTX 5090 with the full training budget; here SDFleap ran in its low-VRAM mode on a 16 GB RTX 4060 Ti. Caveats: one scene; both sides share GOF's COLMAP model as poses; the eval's own ICP refinement and virtual-scan sampling are part of both numbers.
