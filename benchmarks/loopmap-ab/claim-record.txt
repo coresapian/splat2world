@@ -1,0 +1,5 @@
+job: loopmap-ab-test
+chat: 53bbca7d-5fe3-4fb7-aca9-6fa07a110eef
+budget_mib: 16380 (provisional full card, solo, unmeasured)
+started: 2026-12-13T19:15:22-07:00
+note: provisional budget recorded here, claim file itself is written by gpu-claim.sh (epoch format for the SPHERE scheduler). Unclaimed DimOS processes using about 1362 MiB count toward card total in peak measurement.

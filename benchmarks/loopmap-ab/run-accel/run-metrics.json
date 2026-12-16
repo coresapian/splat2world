@@ -1,0 +1,32 @@
+{
+  "frames": 153,
+  "input_tensor_shape": [
+    153,
+    3,
+    288,
+    512
+  ],
+  "wall_seconds_total": 80.55,
+  "wall_seconds_load": 20.1,
+  "wall_seconds_loop": 39.63,
+  "k_stop": 5,
+  "stopped": true,
+  "executed_steps": 5,
+  "signals": [
+    1.2063263654708862,
+    0.3591943383216858,
+    0.22197163105010986,
+    0.13016878068447113
+  ],
+  "refinement_steps_primary": 5,
+  "torch_peak_gpu_allocated_mib": 3819.1,
+  "torch_peak_gpu_reserved_mib": 5430.0,
+  "peak_host_rss_mib": 9503.4,
+  "points_in_primary": 153,
+  "npz": "/home/data/nvme1/loopmap-ab/run-accel/scene.npz",
+  "ply_points": 22560768,
+  "accelerated_inference": "AcceleratedInference(preset='balanced', budget=0.01, dense_token_threshold=53248, min_sampled_keys=2560, warm_start_kmeans=True, fused_encoder=True, precache_bf16_weights=True, seed=31)",
+  "memory_efficient_inference": "MemoryEfficientInference(chunk_tokens=65536, host_offload_above_patches=0, quantize_weights=True)",
+  "has_w8a16_weights": true,
+  "repo_commit": "08f4522114d45e253822280084aba8336fad9a29"
+}

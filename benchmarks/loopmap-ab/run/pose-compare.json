@@ -1,0 +1,21 @@
+{
+  "matched_frames": 153,
+  "umeyama_scale_loopmap_to_colmap": 3.9727,
+  "scene_extent_colmap_centres": 11.8999,
+  "position_resid_median_pct_extent": 0.143,
+  "position_resid_p90_pct_extent": 0.22,
+  "position_resid_max_pct_extent": 0.268,
+  "rotation_diff_deg_median": 0.378,
+  "rotation_diff_deg_p90": 0.454,
+  "rotation_diff_deg_max": 0.529,
+  "loopmap_focal_512_median": [
+    378.55,
+    379.14
+  ],
+  "loopmap_focal_fullres_equiv_median": [
+    2839.1,
+    2843.5
+  ],
+  "colmap_ref_focal": 2844.9,
+  "colmap_ref_model": "SIMPLE_RADIAL"
+}

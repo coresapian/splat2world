@@ -1,0 +1,28 @@
+{
+  "frames": 153,
+  "input_tensor_shape": [
+    153,
+    3,
+    288,
+    512
+  ],
+  "wall_seconds_total": 167.96,
+  "wall_seconds_load": 17.09,
+  "wall_seconds_loop": 129.15,
+  "k_stop": 5,
+  "stopped": true,
+  "executed_steps": 5,
+  "signals": [
+    1.1910829544067383,
+    0.35491234064102173,
+    0.22365723550319672,
+    0.1293695569038391
+  ],
+  "refinement_steps_primary": 5,
+  "torch_peak_gpu_allocated_mib": 8097.9,
+  "torch_peak_gpu_reserved_mib": 11852.0,
+  "peak_host_rss_mib": 9503.0,
+  "points_in_primary": 153,
+  "npz": "/home/data/nvme1/loopmap-ab/run/scene.npz",
+  "ply_points": 22560768
+}

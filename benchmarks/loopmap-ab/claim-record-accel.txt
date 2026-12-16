@@ -1,0 +1,13 @@
+job: loopmap-accel
+name: loopmap-accel
+budget_mib: 12046
+card: NVIDIA GeForce RTX 4060 Ti 16380 MiB
+start: 2026-12-16T08:36:39-07:00
+frames: 153 (frames153, staged fast drive, probe-read OK)
+checkpoint: loopmap_ckpt/model.safetensors 4584798212 bytes, probe-read OK
+unclaimed_gpu_processes: Xorg 160 MiB + gnome-shell 24 MiB (desktop, 245 MiB total at preflight, no compute apps)
+mode: solo, no paired jobs
+repo: c9000a8 -> 08f4522
+release: 2026-12-16T08:38:54-07:00
+measured_process_peak_mib: 5628
+result: total 80.55s (baseline 167.96s), loop 39.63s (baseline 129.15s), K_stop 5

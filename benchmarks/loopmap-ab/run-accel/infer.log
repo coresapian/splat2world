@@ -1,0 +1,99 @@
+=== START 2026-12-16T08:36:39-07:00 ===
+frames: 153
+loaded tensor: (153, 3, 288, 512)
+accelerated_inference: AcceleratedInference(preset='balanced', budget=0.01, dense_token_threshold=53248, min_sampled_keys=2560, warm_start_kmeans=True, fused_encoder=True, precache_bf16_weights=True, seed=31)
+memory_efficient_inference: MemoryEfficientInference(chunk_tokens=65536, host_offload_above_patches=0, quantize_weights=True)
+has_w8a16_weights: True
+checkpoint loaded in 20.1s
+K_stop=5 stopped=True executed_steps=5 signals=[1.2063263654708862, 0.3591943383216858, 0.22197163105010986, 0.13016878068447113]
+{
+  "frames": 153,
+  "input_tensor_shape": [
+    153,
+    3,
+    288,
+    512
+  ],
+  "wall_seconds_total": 80.55,
+  "wall_seconds_load": 20.1,
+  "wall_seconds_loop": 39.63,
+  "k_stop": 5,
+  "stopped": true,
+  "executed_steps": 5,
+  "signals": [
+    1.2063263654708862,
+    0.3591943383216858,
+    0.22197163105010986,
+    0.13016878068447113
+  ],
+  "refinement_steps_primary": 5,
+  "torch_peak_gpu_allocated_mib": 3819.1,
+  "torch_peak_gpu_reserved_mib": 5430.0,
+  "peak_host_rss_mib": 9503.4,
+  "points_in_primary": 153,
+  "npz": "/home/data/nvme1/loopmap-ab/run-accel/scene.npz",
+  "ply_points": 22560768,
+  "accelerated_inference": "AcceleratedInference(preset='balanced', budget=0.01, dense_token_threshold=53248, min_sampled_keys=2560, warm_start_kmeans=True, fused_encoder=True, precache_bf16_weights=True, seed=31)",
+  "memory_efficient_inference": "MemoryEfficientInference(chunk_tokens=65536, host_offload_above_patches=0, quantize_weights=True)",
+  "has_w8a16_weights": true,
+  "repo_commit": "08f4522114d45e253822280084aba8336fad9a29"
+}
+RUN_LOOPMAP_ACCEL_DONE
+INFER_RC=0
+=== COLMAP EXPORT 2026-12-16T08:38:01-07:00 ===
+Wrote run-accel/colmap.zip
+EXPORT_RC=0
+cameras.bin
+frames.bin
+images.bin
+points3D.bin
+rigs.bin
+=== POSE COMPARE vs COLMAP 2026-12-16T08:38:08-07:00 ===
+loopmap: cameras 153 images 153 reg 153 points 100000
+ref: cameras 1 images 153 reg 153 points 106056
+ref camera: SIMPLE_RADIAL params [2844.935, 1920.0, 1080.0, 0.029] size 3840 x 2160
+matched 153 frames by stem
+{
+  "matched_frames": 153,
+  "umeyama_scale_loopmap_to_colmap": 3.9737,
+  "scene_extent_colmap_centres": 11.8999,
+  "position_resid_median_pct_extent": 0.143,
+  "position_resid_p90_pct_extent": 0.217,
+  "position_resid_max_pct_extent": 0.273,
+  "rotation_diff_deg_median": 0.364,
+  "rotation_diff_deg_p90": 0.445,
+  "rotation_diff_deg_max": 0.542,
+  "loopmap_focal_512_median": [
+    378.76,
+    379.47
+  ],
+  "loopmap_focal_fullres_equiv_median": [
+    2840.7,
+    2846.0
+  ],
+  "colmap_ref_focal": 2844.9,
+  "colmap_ref_model": "SIMPLE_RADIAL"
+}
+POSE_RC=0
+=== POSE COMPARE accel vs old LoopMap 2026-12-16T08:38:09-07:00 ===
+{
+  "matched_frames": 153,
+  "umeyama_scale_accel_to_old": 1.0003,
+  "scene_extent_old_centres": 2.8413,
+  "position_resid_median_pct_extent": 0.015,
+  "position_resid_p90_pct_extent": 0.023,
+  "position_resid_max_pct_extent": 0.054,
+  "rotation_diff_deg_median": 0.033,
+  "rotation_diff_deg_p90": 0.046,
+  "rotation_diff_deg_max": 0.064,
+  "accel_focal_median": [
+    378.76,
+    379.47
+  ],
+  "old_focal_median": [
+    378.55,
+    379.14
+  ]
+}
+POSE_OLD_RC=0
+=== DONE 2026-12-16T08:38:09-07:00 ===
