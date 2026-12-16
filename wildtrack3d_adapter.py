@@ -618,6 +618,7 @@ def classify_gaussians(
         "per_object": per_object,
         "views_in_frame": views_in_frame,
         "views_any": views_any,
+        "fraction_any": fraction_any,
         "per_object_counts": per_object_counts,
     }
 
@@ -1123,6 +1124,7 @@ def cmd_track(args: argparse.Namespace) -> int:
         "prompts": prompts,
         "n_objects": len(objects),
         "redetect_every": redetect_every,
+        "smooth_window": int(args.smooth_window),
         "detection_events": detection_events,
         "track_seconds": track_seconds,
         "track_fps": track_fps,
@@ -1187,6 +1189,59 @@ def cmd_warp_masks(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def depth_band_for_record(
+    record: dict, margin: float, use_smoothed: bool = False
+) -> tuple[tuple[float, float] | None, str]:
+    """Metric depth band (low, high) for one frame record, plus its method.
+
+    With a rotation stored (tracks.json schema 2) the band is the true
+    extent of the rotated box along the camera axis: the z range of
+    its eight corners, widened by the margin. That is much tighter
+    than the original rule for anything not facing the camera — a
+    standing person's old band was set by their height (±1.09 m with
+    margin) even though their depth extent is their width. Records
+    without a rotation fall back to that rule: half the largest
+    dimension each way. Returns (None, "none") when the record has no
+    usable centre or size.
+    """
+    center = record.get("center_m")
+    dims = record.get("dims_m")
+    if use_smoothed:
+        center = record.get("center_m_smoothed", center)
+        dims = record.get("dims_m_smoothed", dims)
+    center = _finite_vec(center, 3)
+    dims = _finite_vec(dims, 3)
+    if center is None or dims is None:
+        return None, "none"
+    rotation = _rotation_or_none(record.get("rotation"))
+    if rotation is not None:
+        R = np.asarray(rotation, dtype=float)
+        c = np.asarray(center, dtype=float)
+        d = np.abs(np.asarray(dims, dtype=float))
+        signs = np.array(
+            [[sx, sy, sz] for sx in (-0.5, 0.5) for sy in (-0.5, 0.5) for sz in (-0.5, 0.5)]
+        )
+        corners = c + (R @ (signs * d).T).T
+        z = corners[:, 2]
+        return (float(z.min()) - margin, float(z.max()) + margin), "box_corners"
+    half = 0.5 * float(np.max(np.abs(dims))) + margin
+    return (float(center[2]) - half, float(center[2]) + half), "max_dim"
+
+
+def expected_centroid_colmap(
+    center_m: list[float], image: dict, scale: float
+) -> list[float]:
+    """A camera-frame metric centre placed in COLMAP world coordinates.
+
+    COLMAP poses map world to camera as X_cam = R X_world + t, so the
+    inverse places the centre: X_world = R^T (scale * X_cam - t).
+    """
+    rot = qvec_to_rotmat(image["qvec"])
+    cam = np.asarray(center_m, dtype=float) * scale
+    world = rot.T @ (cam - np.asarray(image["tvec"], dtype=float))
+    return world.tolist()
+
+
 def cmd_prune(args: argparse.Namespace) -> int:
     model_dir = Path(args.model)
     cameras = read_cameras_bin(model_dir / "cameras.bin")
@@ -1203,6 +1258,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     masks_root = Path(args.masks_dir)
     masks_by_object: dict[int, dict[str, np.ndarray]] = {}
     bands: dict[int, dict[str, tuple[float, float] | None]] = {}
+    band_methods = {"box_corners": 0, "max_dim": 0, "none": 0}
     for object_record in tracks["objects"]:
         object_index = int(object_record["index"])
         object_dir = masks_root / f"object_{object_index}"
@@ -1214,13 +1270,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
             if not mask_path.is_file():
                 raise RuntimeError(f"missing warped mask {mask_path}")
             per_image[name] = read_png_gray(mask_path) > 0
-            center = frame_record["center_m"]
-            dims = frame_record["dims_m"]
-            if center is None or dims is None or not np.isfinite(center[2]):
-                band_by_image[name] = None
-            else:
-                half = 0.5 * float(np.max(np.abs(dims))) + args.band_margin
-                band_by_image[name] = (float(center[2]) - half, float(center[2]) + half)
+            band, method = depth_band_for_record(
+                frame_record, args.band_margin, use_smoothed=args.use_smoothed
+            )
+            band_by_image[name] = band
+            band_methods[method] += 1
         masks_by_object[object_index] = per_image
         bands[object_index] = band_by_image
 
@@ -1248,6 +1302,16 @@ def cmd_prune(args: argparse.Namespace) -> int:
         positions, images, cameras, masks_by_object, bands, args.min_views, args.min_fraction
     )
     dynamic = result["dynamic"]
+    fraction_any = result["fraction_any"]
+    eligible = (result["views_in_frame"] >= args.min_views) & (result["views_any"] >= args.min_views)
+    borderline = {
+        "band": 0.1,
+        "just_below_threshold": int(
+            (eligible & ~dynamic & (fraction_any >= args.min_fraction - 0.1)).sum()
+        ),
+        "just_above_threshold": int((dynamic & (fraction_any < args.min_fraction + 0.1)).sum()),
+    }
+    image_by_name = {im["name"]: im for im in images}
     report = {
         "splat": str(args.splat),
         "gaussians_total": int(len(positions)),
@@ -1257,6 +1321,8 @@ def cmd_prune(args: argparse.Namespace) -> int:
         "min_fraction": args.min_fraction,
         "band_margin_m": args.band_margin,
         "depth_scale": depth_scale,
+        "band_methods": band_methods,
+        "borderline": borderline,
         "views_in_frame_median": float(np.median(result["views_in_frame"])),
         "objects": [],
     }
@@ -1267,14 +1333,39 @@ def cmd_prune(args: argparse.Namespace) -> int:
         keep = result["per_object"][object_index]
         target = isolation_dir / f"object_{object_index}.ply"
         write_gaussian_ply(target, properties, vertices[keep])
-        report["objects"].append(
-            {
-                "index": object_index,
-                "prompt": object_record["prompt_box"]["prompt"],
-                "gaussians_isolated": int(keep.sum()),
-                "file": str(target),
-            }
-        )
+        entry = {
+            "index": object_index,
+            "prompt": object_record["prompt_box"]["prompt"],
+            "gaussians_isolated": int(keep.sum()),
+            "file": str(target),
+        }
+        # Self-check: the isolated cluster's own shape, against what
+        # the tracker said the object was. Extents compare directly
+        # after the depth scale; the centroid needs the reference
+        # frame's pose to land in COLMAP world coordinates.
+        kept_positions = positions[keep]
+        finite_records = [
+            r for r in object_record["frames"]
+            if _finite_vec(r.get("center_m"), 3) is not None and _finite_vec(r.get("dims_m"), 3) is not None
+        ]
+        if len(kept_positions) and finite_records:
+            centroid = kept_positions.mean(axis=0)
+            extents = kept_positions.max(axis=0) - kept_positions.min(axis=0)
+            median_record = finite_records[len(finite_records) // 2]
+            median_dims = np.median(
+                np.asarray([r["dims_m"] for r in finite_records], dtype=float), axis=0
+            )
+            expected_centroid = expected_centroid_colmap(
+                median_record["center_m"], image_by_name[median_record["image"]], scale
+            )
+            entry["centroid_colmap"] = centroid.tolist()
+            entry["extents_colmap"] = extents.tolist()
+            entry["expected_centroid_colmap"] = expected_centroid
+            entry["centroid_distance_colmap"] = float(
+                np.linalg.norm(centroid - np.asarray(expected_centroid, dtype=float))
+            )
+            entry["expected_extents_colmap"] = (median_dims * scale).tolist()
+        report["objects"].append(entry)
     Path(args.report).parent.mkdir(parents=True, exist_ok=True)
     Path(args.report).write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print(
@@ -1332,6 +1423,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="when the tracked mask area of the latest frame falls under this fraction of the running median, re-detect at the next segment boundary instead of waiting for the interval")
     track.add_argument("--redetect-match-iou", type=float, default=0.3,
                        help="a fresh detection belongs to an already-tracked object when its box overlaps that object's last known box by at least this intersection over union")
+    track.add_argument("--smooth-window", type=int, default=0,
+                       help="also write center_m_smoothed and dims_m_smoothed per frame: a centred moving average over this many frames (0 = off; 3 or 5 is typical). Raw values are always kept.")
     track.add_argument("--preview", action="store_true")
     track.set_defaults(func=cmd_track)
 
@@ -1353,6 +1446,8 @@ def main(argv: list[str] | None = None) -> int:
     prune.add_argument("--min-views", type=int, default=3)
     prune.add_argument("--min-fraction", type=float, default=0.6)
     prune.add_argument("--band-margin", type=float, default=0.3)
+    prune.add_argument("--use-smoothed", action="store_true",
+                       help="build depth bands from center_m_smoothed / dims_m_smoothed when tracks.json has them (see track --smooth-window)")
     prune.add_argument("--depth-dir", type=Path, default=None,
                        help="folder of WildTrack3D depth .npy files, used to estimate the COLMAP-to-metric scale for the depth bands")
     prune.set_defaults(func=cmd_prune)

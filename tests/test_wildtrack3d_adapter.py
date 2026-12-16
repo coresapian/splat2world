@@ -556,3 +556,38 @@ def test_smooth_vectors():
     assert out2[1] is None                     # missing stays missing
     assert adapter.smooth_vectors(series, 0) == series   # off = identity
     assert adapter.smooth_vectors(series, 1) == series
+
+
+def test_depth_band_from_box_corners():
+    record = {"center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6],
+              "rotation": np.eye(3).tolist()}
+    band, method = adapter.depth_band_for_record(record, margin=0.3)
+    assert method == "box_corners"
+    assert np.allclose(band, [2.0 - 0.3 - 0.3, 2.0 + 0.3 + 0.3])  # z extent is dims[2]=0.6
+    # The old rule on the same record is far looser (set by the height).
+    old_half = 0.5 * 1.5 + 0.3
+    assert band[1] - band[0] < 2 * old_half
+    # Rotated 90 degrees about Y: the depth extent becomes the width.
+    th = np.pi / 2
+    ry = np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+    band2, _ = adapter.depth_band_for_record({**record, "rotation": ry.tolist()}, margin=0.0)
+    assert np.allclose(band2, [2.0 - 0.25, 2.0 + 0.25])
+    # No rotation stored (schema 1): fall back to the original rule.
+    band3, method3 = adapter.depth_band_for_record(
+        {"center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6]}, margin=0.3)
+    assert method3 == "max_dim" and np.allclose(band3, [2.0 - old_half, 2.0 + old_half])
+    # Missing centre: no band.
+    assert adapter.depth_band_for_record({"center_m": None, "dims_m": [1, 1, 1]}, 0.3) == (None, "none")
+    # Smoothed values win when asked for.
+    rec = {"center_m": [0.0, 0.0, 9.0], "dims_m": [1.0, 1.0, 1.0],
+           "center_m_smoothed": [0.0, 0.0, 2.0], "dims_m_smoothed": [0.5, 1.5, 0.6],
+           "rotation": np.eye(3).tolist()}
+    band4, _ = adapter.depth_band_for_record(rec, margin=0.0, use_smoothed=True)
+    assert np.allclose(band4, [1.7, 2.3])
+
+
+def test_expected_centroid_colmap():
+    image = {"qvec": np.array([1.0, 0.0, 0.0, 0.0]), "tvec": np.array([0.0, 0.0, 0.0])}
+    assert np.allclose(adapter.expected_centroid_colmap([0.0, 0.0, 2.0], image, 2.0), [0.0, 0.0, 4.0])
+    moved = {"qvec": np.array([1.0, 0.0, 0.0, 0.0]), "tvec": np.array([1.0, 0.0, 0.0])}
+    assert np.allclose(adapter.expected_centroid_colmap([0.0, 0.0, 2.0], moved, 2.0), [-1.0, 0.0, 4.0])
