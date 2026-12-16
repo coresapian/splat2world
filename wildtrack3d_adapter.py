@@ -1,0 +1,970 @@
+#!/usr/bin/env python3
+"""WildTrack3D adapter for splat2world: dynamic-object masks, pruning, isolation.
+
+WildTrack3D tracks objects prompted on the first frame of a video through
+every following frame, and reports, per frame and per object: a pixel mask,
+a presence score, a metric 3D centre and a metric 3D size, plus a metric
+depth map. This adapter turns those outputs into the three things the
+splat2world pipeline can act on:
+
+1. ``track`` (run with the WildTrack3D Python, the only subcommand that
+   imports the model): detect the prompted object classes on the first of
+   the pipeline's extracted frames, track every detected object through
+   all frames, and write
+     - ``masks_colmap/<image name>.png``: COLMAP feature-extraction masks
+       (white = usable pixels, black = tracked dynamic object; COLMAP
+       ignores black pixels, so the object never enters the sparse point
+       cloud that seeds training),
+     - ``masks_sfm/<image name>.png``: the same dynamic region in the
+       NeRFICG Colmap dataset's ``sfm_masks`` convention (white = dynamic
+       region), for any mask-aware consumer of the undistorted dataset,
+     - ``masks_by_object/object_<i>/<image name>.png``: one mask per
+       tracked object (white = that object),
+     - ``depth/<frame stem>.npy``: the model's metric depth map per frame,
+     - ``tracks.json``: per object, per frame score / centre / size /
+       mask pixel count, plus the frame-0 prompt boxes.
+
+2. ``warp-masks`` (plain Python + NumPy): the pipeline undistorts its
+   images before training, which changes the camera intrinsics. This
+   warps every per-object mask from the original frames into the
+   undistorted frames, using the two COLMAP models' cameras, so the
+   masks line up pixel-for-pixel with the training images and with the
+   undistorted poses the pruning step uses. The warp is the standard
+   undistortion map: for each undistorted pixel, go to normalised
+   coordinates with the undistorted camera, apply the original camera's
+   distortion model, project with the original camera, sample nearest.
+
+3. ``prune`` (plain Python + NumPy): after training, remove the
+   Gaussians that belong to the tracked dynamic objects from the trained
+   splat, and write each tracked object on its own as an isolated splat.
+   A Gaussian counts as belonging to object ``i`` in one view when its
+   centre projects inside object ``i``'s (warped) mask in that view AND
+   its camera-space depth in that view is inside the object's tracked
+   depth band for that frame (tracked centre depth plus/minus half the
+   object's largest size plus a margin). The depth band is what stops a
+   wall behind a walking person, which also projects into the person's
+   mask, from being deleted. A Gaussian is pruned when it belongs to any
+   object in at least ``--min-fraction`` of the views where it projects
+   inside the image (and in at least ``--min-views`` views in total).
+   Isolation keeps, per object, the Gaussians that belong to that object
+   under the same rule.
+
+No step substitutes another tool or falls back silently: a missing
+checkpoint, an undetected prompt class, an unsupported camera model, or
+a mask/frame count mismatch stops the run with a named error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# PNG, 8-bit greyscale, standard library only
+# ---------------------------------------------------------------------------
+
+
+def write_png_gray(path: Path, image: np.ndarray) -> None:
+    """Write a 2D uint8 array as a greyscale PNG (filter 0 rows)."""
+    if image.ndim != 2 or image.dtype != np.uint8:
+        raise ValueError(f"write_png_gray needs a 2D uint8 array, got {image.shape} {image.dtype}")
+    height, width = image.shape
+    raw = b"".join(b"\x00" + image[row].tobytes() for row in range(height))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        out = struct.pack(">I", len(data)) + kind + data
+        return out + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, level=6))
+        + chunk(b"IEND", b"")
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
+def read_png_gray(path: Path) -> np.ndarray:
+    """Read a PNG back as a 2D uint8 array.
+
+    Supports the files this module writes, plus ordinary 8-bit greyscale
+    and RGB/RGBA PNGs with filter types 0-4 (COLMAP and ffmpeg write
+    those). Colour files are reduced to their first channel, which is
+    exact for the greyscale masks every producer here writes.
+    """
+    data = path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"not a PNG file: {path}")
+    pos = 8
+    width = height = None
+    bit_depth = colour_type = None
+    idat = bytearray()
+    palette = None
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        kind = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
+        if kind == b"IHDR":
+            width, height, bit_depth, colour_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", body
+            )
+            if interlace != 0:
+                raise ValueError(f"interlaced PNG not supported: {path}")
+            if bit_depth != 8:
+                raise ValueError(f"only 8-bit PNG supported, got bit depth {bit_depth}: {path}")
+        elif kind == b"PLTE":
+            palette = np.frombuffer(body, dtype=np.uint8).reshape(-1, 3)
+        elif kind == b"IDAT":
+            idat.extend(body)
+        elif kind == b"IEND":
+            break
+        pos += 12 + length
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour_type]
+    raw = zlib.decompress(bytes(idat))
+    stride = width * channels
+    out = np.zeros((height, stride), dtype=np.uint8)
+    prev = np.zeros(stride, dtype=np.uint8)
+    offset = 0
+    for row in range(height):
+        filt = raw[offset]
+        line = np.frombuffer(raw[offset + 1 : offset + 1 + stride], dtype=np.uint8).astype(np.int32)
+        offset += 1 + stride
+        if filt == 0:
+            recon = line
+        elif filt == 1:
+            recon = line.copy()
+            for i in range(channels, stride):
+                recon[i] += recon[i - channels]
+        elif filt == 2:
+            recon = line + prev.astype(np.int32)
+        elif filt == 3:
+            recon = line.copy()
+            for i in range(stride):
+                left = recon[i - channels] if i >= channels else 0
+                recon[i] += (int(left) + int(prev[i])) // 2
+        elif filt == 4:
+            recon = line.copy()
+            for i in range(stride):
+                a = int(recon[i - channels]) if i >= channels else 0
+                b = int(prev[i])
+                c = int(prev[i - channels]) if i >= channels else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                recon[i] += pr
+        else:
+            raise ValueError(f"unknown PNG filter {filt} in {path}")
+        recon = (recon % 256).astype(np.uint8)
+        out[row] = recon
+        prev = recon
+    image = out.reshape(height, width, channels)
+    if colour_type == 3:  # palette indices -> first palette channel is exact for grey palettes
+        if palette is None:
+            raise ValueError(f"palette PNG without a palette: {path}")
+        return palette[image[:, :, 0]][:, :, 0]
+    return image[:, :, 0]
+
+
+# ---------------------------------------------------------------------------
+# COLMAP binary models
+# ---------------------------------------------------------------------------
+
+# model id -> (name, number of parameters)
+CAMERA_MODELS = {
+    0: ("SIMPLE_PINHOLE", 3),
+    1: ("PINHOLE", 4),
+    2: ("SIMPLE_RADIAL", 4),
+    3: ("RADIAL", 5),
+    4: ("OPENCV", 8),
+    5: ("OPENCV_FISHEYE", 8),
+    6: ("FULL_OPENCV", 12),
+    7: ("FOV", 5),
+    8: ("SIMPLE_RADIAL_FISHEYE", 4),
+    9: ("RADIAL_FISHEYE", 5),
+    10: ("THIN_PRISM_FISHEYE", 12),
+}
+
+
+def read_cameras_bin(path: Path) -> dict[int, dict]:
+    cameras: dict[int, dict] = {}
+    with open(path, "rb") as handle:
+        (count,) = struct.unpack("<Q", handle.read(8))
+        for _ in range(count):
+            camera_id, model_id, width, height = struct.unpack("<iiQQ", handle.read(24))
+            name, n_params = CAMERA_MODELS[model_id]
+            params = np.frombuffer(handle.read(8 * n_params), dtype=np.float64).copy()
+            cameras[camera_id] = {
+                "model": name,
+                "width": int(width),
+                "height": int(height),
+                "params": params,
+            }
+    return cameras
+
+
+def read_images_bin(path: Path) -> list[dict]:
+    images: list[dict] = []
+    with open(path, "rb") as handle:
+        blob = handle.read()
+    offset = 0
+
+    def take(fmt: str) -> tuple:
+        nonlocal offset
+        size = struct.calcsize(fmt)
+        values = struct.unpack_from(fmt, blob, offset)
+        offset += size
+        return values
+
+    (count,) = take("<Q")
+    for _ in range(count):
+        (image_id,) = take("<i")
+        qvec = np.array(take("<4d"), dtype=np.float64)
+        tvec = np.array(take("<3d"), dtype=np.float64)
+        (camera_id,) = take("<i")
+        name_bytes = bytearray()
+        while blob[offset] != 0:
+            name_bytes.append(blob[offset])
+            offset += 1
+        offset += 1  # NUL terminator
+        (n_points,) = take("<Q")
+        offset += n_points * (8 + 8 + 8)  # x, y (float64 each), point3D id (int64)
+        images.append(
+            {
+                "id": image_id,
+                "name": name_bytes.decode("utf-8"),
+                "camera_id": camera_id,
+                "qvec": qvec,
+                "tvec": tvec,
+            }
+        )
+    return images
+
+
+def read_points3d_bin(path: Path) -> list[dict]:
+    """Sparse points: position plus (image id, point2D index) observations."""
+    points: list[dict] = []
+    with open(path, "rb") as handle:
+        blob = handle.read()
+    offset = 0
+
+    def take(fmt: str) -> tuple:
+        nonlocal offset
+        size = struct.calcsize(fmt)
+        values = struct.unpack_from(fmt, blob, offset)
+        offset += size
+        return values
+
+    (count,) = take("<Q")
+    for _ in range(count):
+        (point_id,) = take("<q")
+        xyz = np.array(take("<3d"), dtype=np.float64)
+        (rgb_r, rgb_g, rgb_b) = take("<3B")
+        (error,) = take("<d")
+        (track_length,) = take("<Q")
+        track = []
+        for _ in range(track_length):
+            image_id, point2d_idx = take("<ii")
+            track.append((image_id, point2d_idx))
+        points.append({"id": point_id, "xyz": xyz, "track": track})
+    return points
+
+
+def read_images_bin_with_points(path: Path) -> list[dict]:
+    """Images including their 2D point coordinates (needed for depth sampling)."""
+    images: list[dict] = []
+    with open(path, "rb") as handle:
+        blob = handle.read()
+    offset = 0
+
+    def take(fmt: str) -> tuple:
+        nonlocal offset
+        size = struct.calcsize(fmt)
+        values = struct.unpack_from(fmt, blob, offset)
+        offset += size
+        return values
+
+    (count,) = take("<Q")
+    for _ in range(count):
+        (image_id,) = take("<i")
+        qvec = np.array(take("<4d"), dtype=np.float64)
+        tvec = np.array(take("<3d"), dtype=np.float64)
+        (camera_id,) = take("<i")
+        name_bytes = bytearray()
+        while blob[offset] != 0:
+            name_bytes.append(blob[offset])
+            offset += 1
+        offset += 1
+        (n_points,) = take("<Q")
+        xys = np.zeros((n_points, 2), dtype=np.float64)
+        point_ids = np.zeros(n_points, dtype=np.int64)
+        for i in range(n_points):
+            x, y, pid = take("<2dq")
+            xys[i] = (x, y)
+            point_ids[i] = pid
+        images.append(
+            {
+                "id": image_id,
+                "name": name_bytes.decode("utf-8"),
+                "camera_id": camera_id,
+                "qvec": qvec,
+                "tvec": tvec,
+                "xys": xys,
+                "point3d_ids": point_ids,
+            }
+        )
+    return images
+
+
+def estimate_depth_scale(
+    images_with_points: list[dict],
+    cameras: dict[int, dict],
+    points: list[dict],
+    depth_dir: Path,
+) -> dict:
+    """Scale between COLMAP units and WildTrack3D metric depth.
+
+    For every sparse point, in every image that observes it: the point's
+    camera-space depth in COLMAP units, and the WildTrack3D depth map
+    value at the point's pixel (the depth map is in the original frame's
+    pixel grid at its own resolution; coordinates are scaled, which is
+    approximate under strong distortion but robust in the median over
+    thousands of points). The scale is the median ratio, and the spread
+    of the ratios is the depth-consistency measure.
+    """
+    points_by_id = {p["id"]: p for p in points}
+    ratios: list[float] = []
+    abs_rel: list[float] = []
+    colmap_depths: list[float] = []
+    model_depths: list[float] = []
+    for image in images_with_points:
+        depth_path = depth_dir / f"{Path(image['name']).stem}.npy"
+        if not depth_path.is_file():
+            continue
+        depth = np.load(depth_path)
+        dh, dw = depth.shape
+        camera = cameras[image["camera_id"]]
+        width, height = camera["width"], camera["height"]
+        rot = qvec_to_rotmat(image["qvec"])
+        for (x, y), point_id in zip(image["xys"], image["point3d_ids"]):
+            if point_id < 0 or point_id not in points_by_id:
+                continue
+            xyz = points_by_id[point_id]["xyz"]
+            cam = rot @ xyz + image["tvec"]
+            if cam[2] <= 0:
+                continue
+            du = int(round(x * (dw - 1) / max(width - 1, 1)))
+            dv = int(round(y * (dh - 1) / max(height - 1, 1)))
+            model_depth = float(depth[dv, du])
+            if model_depth <= 0 or not np.isfinite(model_depth):
+                continue
+            ratios.append(float(cam[2]) / model_depth)
+            abs_rel.append(abs(float(cam[2]) - model_depth) / model_depth)
+            colmap_depths.append(float(cam[2]))
+            model_depths.append(model_depth)
+    if len(ratios) < 50:
+        raise RuntimeError(
+            f"only {len(ratios)} usable sparse-point depth samples; cannot estimate the COLMAP-to-metric scale"
+        )
+    ratios_arr = np.array(ratios)
+    scale = float(np.median(ratios_arr))
+    colmap_arr = np.array(colmap_depths)
+    model_arr = np.array(model_depths)
+    aligned = model_arr * scale
+    rel_after = np.abs(colmap_arr - aligned) / np.maximum(aligned, 1e-9)
+    pearson = float(np.corrcoef(colmap_arr, model_arr)[0, 1]) if len(ratios_arr) > 2 else None
+    return {
+        "scale_colmap_per_metre": scale,
+        "n_samples": int(len(ratios_arr)),
+        "ratio_p25": float(np.percentile(ratios_arr, 25)),
+        "ratio_p75": float(np.percentile(ratios_arr, 75)),
+        "median_abs_relative_error_raw": float(np.median(abs_rel)),
+        "pearson_correlation": pearson,
+        "median_abs_relative_error_after_scale_alignment": float(np.median(rel_after)),
+        "fraction_within_25_percent_after_alignment": float((rel_after < 0.25).mean()),
+    }
+
+
+def qvec_to_rotmat(qvec: np.ndarray) -> np.ndarray:
+    """COLMAP quaternion (w, x, y, z) -> 3x3 rotation matrix (world to camera is R, t as stored)."""
+    w, x, y, z = qvec
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def camera_intrinsics(camera: dict) -> tuple[float, float, float, float]:
+    """(fx, fy, cx, cy) for the supported camera models."""
+    params = camera["params"]
+    if camera["model"] == "SIMPLE_PINHOLE" or camera["model"] == "SIMPLE_RADIAL" or camera["model"] == "RADIAL":
+        f, cx, cy = params[0], params[1], params[2]
+        return f, f, cx, cy
+    fx, fy, cx, cy = params[0], params[1], params[2], params[3]
+    return fx, fy, cx, cy
+
+
+def distort_normalised(camera: dict, x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Apply the camera's distortion model to normalised coordinates."""
+    model = camera["model"]
+    params = camera["params"]
+    if model in ("SIMPLE_PINHOLE", "PINHOLE"):
+        return x, y
+    if model == "SIMPLE_RADIAL":
+        k = params[3]
+        r2 = x * x + y * y
+        scale = 1.0 + k * r2
+        return x * scale, y * scale
+    if model == "RADIAL":
+        k1, k2 = params[3], params[4]
+        r2 = x * x + y * y
+        scale = 1.0 + k1 * r2 + k2 * r2 * r2
+        return x * scale, y * scale
+    if model == "OPENCV":
+        k1, k2, p1, p2 = params[4], params[5], params[6], params[7]
+        k3 = params[8] if len(params) > 8 else 0.0
+        r2 = x * x + y * y
+        radial = 1.0 + k1 * r2 + k2 * r2**2 + k3 * r2**3
+        xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+        yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+        return xd, yd
+    raise ValueError(f"unsupported camera model for mask warping: {model}")
+
+
+def warp_mask(source_mask: np.ndarray, source_camera: dict, target_camera: dict) -> np.ndarray:
+    """Warp a boolean mask from the source camera's images into the target camera's.
+
+    Both cameras must share the image size (COLMAP's image undistorter
+    keeps it). For every target pixel: normalised coordinates from the
+    target camera, distortion from the source camera, projection with
+    the source camera, nearest-neighbour sample.
+    """
+    if (source_camera["width"], source_camera["height"]) != (
+        target_camera["width"],
+        target_camera["height"],
+    ):
+        raise ValueError(
+            "mask warping needs equal image sizes, got "
+            f"{source_camera['width']}x{source_camera['height']} -> "
+            f"{target_camera['width']}x{target_camera['height']}"
+        )
+    width, height = target_camera["width"], target_camera["height"]
+    tfx, tfy, tcx, tcy = camera_intrinsics(target_camera)
+    sfx, sfy, scx, scy = camera_intrinsics(source_camera)
+    rows, cols = np.mgrid[0:height, 0:width]
+    x = (cols.astype(np.float64) - tcx) / tfx
+    y = (rows.astype(np.float64) - tcy) / tfy
+    xd, yd = distort_normalised(source_camera, x, y)
+    u = np.round(sfx * xd + scx).astype(np.int64)
+    v = np.round(sfy * yd + scy).astype(np.int64)
+    valid = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    warped = np.zeros((height, width), dtype=bool)
+    warped[valid] = source_mask[v[valid], u[valid]]
+    return warped
+
+
+# ---------------------------------------------------------------------------
+# Gaussian PLY files (binary little endian, properties from the header)
+# ---------------------------------------------------------------------------
+
+_PLY_DTYPES = {
+    "char": "i1",
+    "uchar": "u1",
+    "short": "i2",
+    "ushort": "u2",
+    "int": "i4",
+    "uint": "u4",
+    "float": "f4",
+    "double": "f8",
+}
+
+
+def read_gaussian_ply(path: Path) -> tuple[list[tuple[str, str]], np.ndarray]:
+    """Return (vertex properties, structured vertex array) of a PLY file."""
+    with open(path, "rb") as handle:
+        header = bytearray()
+        while not header.endswith(b"end_header\n"):
+            byte = handle.read(1)
+            if not byte:
+                raise ValueError(f"PLY header never ends: {path}")
+            header.extend(byte)
+        body_start = handle.tell()
+    lines = header.decode("ascii").splitlines()
+    if "format binary_little_endian 1.0" not in lines:
+        raise ValueError(f"only binary little endian PLY is supported: {path}")
+    count = None
+    properties: list[tuple[str, str]] = []
+    in_vertex = False
+    for line in lines:
+        parts = line.split()
+        if parts[:2] == ["element", "vertex"]:
+            count = int(parts[2])
+            in_vertex = True
+        elif parts and parts[0] == "element":
+            in_vertex = False
+        elif in_vertex and parts and parts[0] == "property":
+            if parts[1] == "list":
+                raise ValueError(f"list properties are not supported in a Gaussian PLY: {path}")
+            properties.append((parts[2], parts[1]))
+    if count is None:
+        raise ValueError(f"no vertex element in PLY: {path}")
+    dtype = np.dtype([(name, "<" + _PLY_DTYPES[kind]) for name, kind in properties])
+    vertices = np.fromfile(path, dtype=dtype, count=count, offset=body_start)
+    if len(vertices) != count:
+        raise ValueError(f"PLY body is short: {path} ({len(vertices)} of {count} vertices)")
+    return properties, vertices
+
+
+def write_gaussian_ply(path: Path, properties: list[tuple[str, str]], vertices: np.ndarray) -> None:
+    header = (
+        "ply\nformat binary_little_endian 1.0\n"
+        f"element vertex {len(vertices)}\n"
+        + "".join(f"property {kind} {name}\n" for name, kind in properties)
+        + "end_header\n"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(header.encode("ascii"))
+        vertices.tofile(handle)
+
+
+# ---------------------------------------------------------------------------
+# Pruning / isolation by projection into tracked masks
+# ---------------------------------------------------------------------------
+
+
+def project_into_views(
+    positions: np.ndarray, images: list[dict], cameras: dict[int, dict]
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Per view: (pixel u, pixel v, camera-space z) for every position."""
+    projections = []
+    for image in images:
+        camera = cameras[image["camera_id"]]
+        fx, fy, cx, cy = camera_intrinsics(camera)
+        rot = qvec_to_rotmat(image["qvec"])
+        cam = positions @ rot.T + image["tvec"]
+        z = cam[:, 2]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            u = fx * cam[:, 0] / z + cx
+            v = fy * cam[:, 1] / z + cy
+        projections.append((u, v, z))
+    return projections
+
+
+def classify_gaussians(
+    positions: np.ndarray,
+    images: list[dict],
+    cameras: dict[int, dict],
+    masks_by_object: dict[int, dict[str, np.ndarray]],
+    bands: dict[int, dict[str, tuple[float, float] | None]],
+    min_views: int,
+    min_fraction: float,
+) -> dict:
+    """Count, per Gaussian, the views where it belongs to each object.
+
+    Returns a dict with boolean arrays: ``dynamic`` (belongs to any
+    object under the rule) and ``per_object`` (object index -> boolean
+    array), plus the raw count arrays for the report.
+    """
+    n = len(positions)
+    views_in_frame = np.zeros(n, dtype=np.int64)
+    views_any = np.zeros(n, dtype=np.int64)
+    per_object_counts = {i: np.zeros(n, dtype=np.int64) for i in masks_by_object}
+    projections = project_into_views(positions, images, cameras)
+    for image, (u, v, z) in zip(images, projections):
+        camera = cameras[image["camera_id"]]
+        width, height = camera["width"], camera["height"]
+        in_frame = (z > 0) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+        views_in_frame += in_frame
+        if not in_frame.any():
+            continue
+        ui = np.clip(u.astype(np.int64), 0, width - 1)
+        vi = np.clip(v.astype(np.int64), 0, height - 1)
+        hit_any = np.zeros(n, dtype=bool)
+        for object_index, per_image in masks_by_object.items():
+            mask = per_image.get(image["name"])
+            if mask is None:
+                continue
+            band = bands.get(object_index, {}).get(image["name"])
+            in_mask = in_frame & mask[vi, ui]
+            if band is not None:
+                low, high = band
+                in_mask &= (z >= low) & (z <= high)
+            per_object_counts[object_index] += in_mask
+            hit_any |= in_mask
+        views_any += hit_any
+    with np.errstate(divide="ignore", invalid="ignore"):
+        fraction_any = np.where(views_in_frame > 0, views_any / np.maximum(views_in_frame, 1), 0.0)
+    dynamic = (views_in_frame >= min_views) & (views_any >= min_views) & (fraction_any >= min_fraction)
+    per_object = {}
+    for object_index, counts in per_object_counts.items():
+        with np.errstate(divide="ignore", invalid="ignore"):
+            fraction = np.where(views_in_frame > 0, counts / np.maximum(views_in_frame, 1), 0.0)
+        per_object[object_index] = (
+            (views_in_frame >= min_views) & (counts >= min_views) & (fraction >= min_fraction)
+        )
+    return {
+        "dynamic": dynamic,
+        "per_object": per_object,
+        "views_in_frame": views_in_frame,
+        "views_any": views_any,
+        "per_object_counts": per_object_counts,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: track (the only one that imports the model)
+# ---------------------------------------------------------------------------
+
+
+def _iou(a: np.ndarray, b: np.ndarray) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def cmd_track(args: argparse.Namespace) -> int:
+    if args.wildtrack_src is not None:
+        sys.path.insert(0, str(args.wildtrack_src))
+    import time
+
+    from PIL import Image
+
+    from wilddet3d.tracker import WildTrack3D, default_intrinsics, draw_tracks, write_video
+
+    image_paths = sorted(
+        p for p in Path(args.images).iterdir() if p.suffix.lower() in (".jpg", ".jpeg", ".png")
+    )
+    if not image_paths:
+        raise RuntimeError(f"no images found in {args.images}")
+    frames = [np.asarray(Image.open(p).convert("RGB")) for p in image_paths]
+    height, width = frames[0].shape[:2]
+    for frame, path in zip(frames, image_paths):
+        if frame.shape[:2] != (height, width):
+            raise RuntimeError(f"frame size mismatch: {path} is {frame.shape}, expected {(height, width)}")
+    K = default_intrinsics(height, width)
+    model = WildTrack3D.from_checkpoint(str(args.checkpoint))
+    prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
+    det = model.detect(frames[0], K, texts=prompts, score_threshold=args.score_threshold)
+    order = np.argsort(-np.asarray(det["scores"], dtype=float))
+    boxes: list[np.ndarray] = []
+    box_records: list[dict] = []
+    for idx in order:
+        box = np.asarray(det["boxes2d"][idx], dtype=float)
+        if any(_iou(box, kept) > 0.7 for kept in boxes):
+            continue
+        boxes.append(box)
+        box_records.append(
+            {
+                "box_xyxy": box.tolist(),
+                "score": float(det["scores"][idx]),
+                "prompt": prompts[int(det["class_ids"][idx])],
+                "center_m": np.asarray(det["center"][idx], dtype=float).tolist(),
+                "dims_m": np.asarray(det["dims"][idx], dtype=float).tolist(),
+            }
+        )
+        if len(boxes) >= args.max_objects:
+            break
+    if not boxes:
+        raise RuntimeError(
+            f"frame-0 detection found no object for prompts {prompts} "
+            f"at score threshold {args.score_threshold} in {image_paths[0]}"
+        )
+    boxes_arr = np.stack(boxes)
+    started = time.time()
+    results = model.track(frames, boxes_arr, K, fps=args.fps)
+    track_seconds = time.time() - started
+
+    out = Path(args.out)
+    (out / "masks_colmap").mkdir(parents=True, exist_ok=True)
+    (out / "masks_sfm").mkdir(parents=True, exist_ok=True)
+    (out / "depth").mkdir(parents=True, exist_ok=True)
+    objects: list[dict] = []
+    for object_index in range(len(boxes)):
+        (out / "masks_by_object" / f"object_{object_index}").mkdir(parents=True, exist_ok=True)
+        objects.append(
+            {
+                "index": object_index,
+                "prompt_box": box_records[object_index],
+                "frames": [],
+            }
+        )
+    for frame_index, (result, image_path) in enumerate(zip(results, image_paths)):
+        union = np.zeros((height, width), dtype=bool)
+        for object_index in range(len(boxes)):
+            mask = result["masks"][object_index] if result["masks"] is not None else np.zeros((height, width), dtype=bool)
+            mask = np.asarray(mask, dtype=bool)
+            union |= mask
+            write_png_gray(
+                out / "masks_by_object" / f"object_{object_index}" / f"{image_path.name}.png",
+                (mask.astype(np.uint8)) * 255,
+            )
+            center = result["center"][object_index] if result["center"] is not None else [float("nan")] * 3
+            dims = result["dims"][object_index] if result["dims"] is not None else [float("nan")] * 3
+            objects[object_index]["frames"].append(
+                {
+                    "image": image_path.name,
+                    "score": float(result["score"][object_index]),
+                    "center_m": np.asarray(center, dtype=float).tolist(),
+                    "dims_m": np.asarray(dims, dtype=float).tolist(),
+                    "mask_px": int(mask.sum()),
+                }
+            )
+        # COLMAP convention: white pixels are used, black are ignored.
+        write_png_gray(out / "masks_colmap" / f"{image_path.name}.png", ((~union).astype(np.uint8)) * 255)
+        # NeRFICG sfm_masks convention (see compute_segmentation_masks):
+        # the file holds the segmented region itself, white = region.
+        write_png_gray(out / "masks_sfm" / f"{image_path.name}.png", (union.astype(np.uint8)) * 255)
+        if result.get("depth") is not None:
+            np.save(out / "depth" / f"{image_path.stem}.npy", np.asarray(result["depth"], dtype=np.float32))
+    if args.preview:
+        write_video(
+            str(out / "tracked_preview.mp4"),
+            draw_tracks(frames, results, K, labels=[f"object_{i}" for i in range(len(boxes))], show_depth=True),
+            fps=max(1, int(round(args.fps))),
+        )
+    summary = {
+        "images_dir": str(args.images),
+        "n_frames": len(frames),
+        "frame_size": [height, width],
+        "fps": args.fps,
+        "prompts": prompts,
+        "n_objects": len(boxes),
+        "track_seconds": track_seconds,
+        "track_fps": len(frames) / track_seconds if track_seconds > 0 else None,
+        "objects": objects,
+    }
+    (out / "tracks.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(
+        f"[wildtrack_track] {len(frames)} frames, {len(boxes)} object(s), "
+        f"{track_seconds:.1f}s ({summary['track_fps']:.2f} fps)",
+        flush=True,
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: warp-masks
+# ---------------------------------------------------------------------------
+
+
+def cmd_warp_masks(args: argparse.Namespace) -> int:
+    source_cameras = read_cameras_bin(Path(args.model_original) / "cameras.bin")
+    target_cameras = read_cameras_bin(Path(args.model_undistorted) / "cameras.bin")
+    source_images = {im["name"]: im for im in read_images_bin(Path(args.model_original) / "images.bin")}
+    target_images = read_images_bin(Path(args.model_undistorted) / "images.bin")
+    masks_in = Path(args.masks_in)
+    masks_out = Path(args.masks_out)
+    object_dirs = sorted(d for d in masks_in.iterdir() if d.is_dir())
+    if not object_dirs:
+        raise RuntimeError(f"no per-object mask folders in {masks_in}")
+    warped_count = 0
+    for image in target_images:
+        name = image["name"]
+        source_image = source_images.get(name)
+        if source_image is None:
+            raise RuntimeError(f"image {name} is in the undistorted model but not the original model")
+        source_camera = source_cameras[source_image["camera_id"]]
+        target_camera = target_cameras[image["camera_id"]]
+        for object_dir in object_dirs:
+            source_path = object_dir / f"{name}.png"
+            if not source_path.is_file():
+                raise RuntimeError(f"missing mask for {name} in {object_dir}")
+            mask = read_png_gray(source_path) > 0
+            warped = warp_mask(mask, source_camera, target_camera)
+            write_png_gray(masks_out / object_dir.name / f"{name}.png", warped.astype(np.uint8) * 255)
+            warped_count += 1
+    print(f"[wildtrack_warp] warped {warped_count} masks for {len(target_images)} images", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: prune
+# ---------------------------------------------------------------------------
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    model_dir = Path(args.model)
+    cameras = read_cameras_bin(model_dir / "cameras.bin")
+    images = read_images_bin(model_dir / "images.bin")
+    images.sort(key=lambda im: im["name"])
+    tracks = json.loads(Path(args.tracks).read_text(encoding="utf-8"))
+    frames_by_image: dict[str, int] = {}
+    # tracks.json objects carry per-frame records in frame order; the
+    # pipeline's frame order is the sorted image name order.
+    frame_names = [entry["image"] for entry in tracks["objects"][0]["frames"]] if tracks["objects"] else []
+    for position, name in enumerate(frame_names):
+        frames_by_image[name] = position
+
+    masks_root = Path(args.masks_dir)
+    masks_by_object: dict[int, dict[str, np.ndarray]] = {}
+    bands: dict[int, dict[str, tuple[float, float] | None]] = {}
+    for object_record in tracks["objects"]:
+        object_index = int(object_record["index"])
+        object_dir = masks_root / f"object_{object_index}"
+        per_image: dict[str, np.ndarray] = {}
+        band_by_image: dict[str, tuple[float, float] | None] = {}
+        for frame_record in object_record["frames"]:
+            name = frame_record["image"]
+            mask_path = object_dir / f"{name}.png"
+            if not mask_path.is_file():
+                raise RuntimeError(f"missing warped mask {mask_path}")
+            per_image[name] = read_png_gray(mask_path) > 0
+            center = frame_record["center_m"]
+            dims = frame_record["dims_m"]
+            if center is None or dims is None or not np.isfinite(center[2]):
+                band_by_image[name] = None
+            else:
+                half = 0.5 * float(np.max(np.abs(dims))) + args.band_margin
+                band_by_image[name] = (float(center[2]) - half, float(center[2]) + half)
+        masks_by_object[object_index] = per_image
+        bands[object_index] = band_by_image
+
+    properties, vertices = read_gaussian_ply(Path(args.splat))
+    positions = np.stack([vertices["x"], vertices["y"], vertices["z"]], axis=1).astype(np.float64)
+
+    # The tracked centres and sizes are metric; COLMAP world units are
+    # arbitrary. Estimate the conversion from the sparse points and the
+    # WildTrack3D depth maps, then express every depth band in COLMAP
+    # units. Without depth maps the scale is taken as 1 (right for a
+    # metric pose source) and the report says so.
+    depth_scale = {"scale_colmap_per_metre": 1.0, "estimated": False}
+    if args.depth_dir is not None:
+        images_with_points = read_images_bin_with_points(model_dir / "images.bin")
+        points = read_points3d_bin(model_dir / "points3D.bin")
+        depth_scale = estimate_depth_scale(images_with_points, cameras, points, Path(args.depth_dir))
+        depth_scale["estimated"] = True
+    scale = float(depth_scale["scale_colmap_per_metre"])
+    for object_index in bands:
+        for name, band in list(bands[object_index].items()):
+            if band is not None:
+                bands[object_index][name] = (band[0] * scale, band[1] * scale)
+
+    result = classify_gaussians(
+        positions, images, cameras, masks_by_object, bands, args.min_views, args.min_fraction
+    )
+    dynamic = result["dynamic"]
+    report = {
+        "splat": str(args.splat),
+        "gaussians_total": int(len(positions)),
+        "gaussians_dynamic": int(dynamic.sum()),
+        "gaussians_kept_after_prune": int((~dynamic).sum()),
+        "min_views": args.min_views,
+        "min_fraction": args.min_fraction,
+        "band_margin_m": args.band_margin,
+        "depth_scale": depth_scale,
+        "views_in_frame_median": float(np.median(result["views_in_frame"])),
+        "objects": [],
+    }
+    write_gaussian_ply(Path(args.pruned_out), properties, vertices[~dynamic])
+    isolation_dir = Path(args.isolation_dir)
+    for object_record in tracks["objects"]:
+        object_index = int(object_record["index"])
+        keep = result["per_object"][object_index]
+        target = isolation_dir / f"object_{object_index}.ply"
+        write_gaussian_ply(target, properties, vertices[keep])
+        report["objects"].append(
+            {
+                "index": object_index,
+                "prompt": object_record["prompt_box"]["prompt"],
+                "gaussians_isolated": int(keep.sum()),
+                "file": str(target),
+            }
+        )
+    Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(
+        f"[wildtrack_prune] {report['gaussians_dynamic']} of {report['gaussians_total']} Gaussians "
+        f"classified dynamic and removed; pruned splat at {args.pruned_out}",
+        flush=True,
+    )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: depth-check
+# ---------------------------------------------------------------------------
+
+
+def cmd_depth_check(args: argparse.Namespace) -> int:
+    model_dir = Path(args.model)
+    cameras = read_cameras_bin(model_dir / "cameras.bin")
+    images = read_images_bin_with_points(model_dir / "images.bin")
+    points = read_points3d_bin(model_dir / "points3D.bin")
+    stats = estimate_depth_scale(images, cameras, points, Path(args.depth_dir))
+    stats["estimated"] = True
+    print(json.dumps(stats, indent=2), flush=True)
+    if args.report is not None:
+        Path(args.report).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.report).write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="wildtrack3d_adapter", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    track = sub.add_parser("track", help="detect and track objects over a folder of frames")
+    track.add_argument("--images", required=True, type=Path)
+    track.add_argument("--out", required=True, type=Path)
+    track.add_argument("--checkpoint", required=True, type=Path)
+    track.add_argument("--wildtrack-src", type=Path, default=None)
+    track.add_argument("--prompts", default="person,construction worker,vehicle")
+    track.add_argument("--fps", type=float, default=2.0)
+    track.add_argument("--score-threshold", type=float, default=0.3)
+    track.add_argument("--max-objects", type=int, default=8)
+    track.add_argument("--preview", action="store_true")
+    track.set_defaults(func=cmd_track)
+
+    warp = sub.add_parser("warp-masks", help="warp per-object masks into the undistorted model")
+    warp.add_argument("--model-original", required=True, type=Path)
+    warp.add_argument("--model-undistorted", required=True, type=Path)
+    warp.add_argument("--masks-in", required=True, type=Path)
+    warp.add_argument("--masks-out", required=True, type=Path)
+    warp.set_defaults(func=cmd_warp_masks)
+
+    prune = sub.add_parser("prune", help="remove tracked dynamic Gaussians from a trained splat")
+    prune.add_argument("--splat", required=True, type=Path)
+    prune.add_argument("--model", required=True, type=Path)
+    prune.add_argument("--masks-dir", required=True, type=Path)
+    prune.add_argument("--tracks", required=True, type=Path)
+    prune.add_argument("--pruned-out", required=True, type=Path)
+    prune.add_argument("--isolation-dir", required=True, type=Path)
+    prune.add_argument("--report", required=True, type=Path)
+    prune.add_argument("--min-views", type=int, default=3)
+    prune.add_argument("--min-fraction", type=float, default=0.6)
+    prune.add_argument("--band-margin", type=float, default=0.3)
+    prune.add_argument("--depth-dir", type=Path, default=None,
+                       help="folder of WildTrack3D depth .npy files, used to estimate the COLMAP-to-metric scale for the depth bands")
+    prune.set_defaults(func=cmd_prune)
+
+    depth_check = sub.add_parser("depth-check", help="compare WildTrack3D depth maps against a COLMAP sparse model")
+    depth_check.add_argument("--model", required=True, type=Path)
+    depth_check.add_argument("--depth-dir", required=True, type=Path)
+    depth_check.add_argument("--report", type=Path, default=None)
+    depth_check.set_defaults(func=cmd_depth_check)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

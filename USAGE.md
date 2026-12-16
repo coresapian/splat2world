@@ -137,6 +137,14 @@ Every option, with its default and what it means in plain English:
 | `--vcar-config` | (required with `--segment`) | The prompt configuration file in VCAR's own comma-separated format: one row per object, naming the scene and the object and giving one prompt (text, points, or a box) for it. See SETUP.md section 7. |
 | `--vcar-data-root` | (required with `--segment`) | The folder holding one scene folder per scene named in the configuration, each with the trained model, source images, camera reconstruction, and ground-truth masks in VCAR's layout. See SETUP.md section 7. |
 | `--vcar-api-url` | `http://localhost:8000` | Where VCAR's SAM3 service is listening. Start the service by hand before the run (SETUP.md section 7); the orchestrator does not start it. |
+| `--wildtrack` | off | Turn on the WildTrack3D dynamic-object stage: track the prompted classes through the extracted frames, mask them out of COLMAP feature extraction, and prune their Gaussians from the trained splat, writing one isolated splat per tracked object. See WILDTRACK3D_ADAPTER.md. |
+| `--wildtrack-python-bin` | `python` | The Python that runs WildTrack3D (it must have the wilddet3d package and its dependencies installed). |
+| `--wildtrack-checkpoint` | (required with `--wildtrack`) | The WildTrack3D checkpoint file. |
+| `--wildtrack-src` | none | A WildTrack3D repository checkout whose folder is put first on the track stage's module path. |
+| `--wildtrack-prompts` | `person,construction worker,vehicle` | Comma-separated object classes to detect on the first frame and track. |
+| `--wildtrack-min-views` | `3` | Pruning rule: a Gaussian must belong to a tracked object in at least this many views to be removed. |
+| `--wildtrack-min-fraction` | `0.6` | Pruning rule: and in at least this fraction of the views where it projects inside the image. |
+| `--wildtrack-band-margin` | `0.3` | Metres added to both sides of each tracked object's depth band in the pruning rule. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |
 | `--quality-min-mesh-faces` | `1000` | Phase 4: the smallest face count the high-quality mesh may have, for the same reason as the vertex floor. |

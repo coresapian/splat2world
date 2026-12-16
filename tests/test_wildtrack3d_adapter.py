@@ -1,0 +1,333 @@
+"""Tests for the WildTrack3D adapter and its orchestrator integration.
+
+The adapter's model-facing half (the ``track`` subcommand) needs the
+WildTrack3D checkpoint and a graphics card, so it is not exercised here;
+everything downstream of it is pure NumPy + standard library and is
+pinned here: the PNG codec, the COLMAP binary model readers, the mask
+warp, the depth-scale estimation, and the Gaussian classification rule.
+The orchestrator tests pin the stage wiring: masks reach COLMAP feature
+extraction only when the stage is enabled, and the stage order is
+track -> poses -> undistort -> warp -> train -> prune.
+"""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import orchestrator
+import wildtrack3d_adapter as adapter
+from orchestrator import Config, _base_metadata, _planned_stages, build_colmap_commands
+
+
+# ---------------------------------------------------------------------------
+# Helpers: COLMAP binary model writers (mirror of the readers' format)
+# ---------------------------------------------------------------------------
+
+
+def write_cameras_bin(path: Path, cameras: dict[int, tuple[str, int, int, list[float]]]) -> None:
+    model_ids = {name: mid for mid, (name, _n) in adapter.CAMERA_MODELS.items()}
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<Q", len(cameras)))
+        for camera_id, (name, width, height, params) in cameras.items():
+            handle.write(struct.pack("<iiQQ", camera_id, model_ids[name], width, height))
+            handle.write(struct.pack(f"<{len(params)}d", *params))
+
+
+def write_images_bin(path: Path, images: list[dict]) -> None:
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<Q", len(images)))
+        for image in images:
+            handle.write(struct.pack("<i", image.get("id", 1)))
+            handle.write(struct.pack("<4d", *image["qvec"]))
+            handle.write(struct.pack("<3d", *image["tvec"]))
+            handle.write(struct.pack("<i", image["camera_id"]))
+            handle.write(image["name"].encode("utf-8") + b"\x00")
+            points = image.get("points", [])
+            handle.write(struct.pack("<Q", len(points)))
+            for x, y, pid in points:
+                handle.write(struct.pack("<2dq", x, y, pid))
+
+
+def write_points3d_bin(path: Path, points: list[dict]) -> None:
+    with open(path, "wb") as handle:
+        handle.write(struct.pack("<Q", len(points)))
+        for point in points:
+            handle.write(struct.pack("<q", point["id"]))
+            handle.write(struct.pack("<3d", *point["xyz"]))
+            handle.write(struct.pack("<3B", 128, 128, 128))
+            handle.write(struct.pack("<d", 0.0))
+            track = point["track"]
+            handle.write(struct.pack("<Q", len(track)))
+            for image_id, point2d_idx in track:
+                handle.write(struct.pack("<ii", image_id, point2d_idx))
+
+
+def pinhole_camera(width=100, height=100, f=100.0):
+    return {"model": "PINHOLE", "width": width, "height": height, "params": np.array([f, f, width / 2, height / 2])}
+
+
+# ---------------------------------------------------------------------------
+# PNG codec
+# ---------------------------------------------------------------------------
+
+
+def test_png_roundtrip(tmp_path):
+    image = (np.arange(37 * 53, dtype=np.uint32).reshape(37, 53) % 251).astype(np.uint8)
+    path = tmp_path / "mask.png"
+    adapter.write_png_gray(path, image)
+    back = adapter.read_png_gray(path)
+    assert back.shape == image.shape
+    assert (back == image).all()
+
+
+# ---------------------------------------------------------------------------
+# COLMAP model readers
+# ---------------------------------------------------------------------------
+
+
+def test_colmap_bin_readers_roundtrip(tmp_path):
+    write_cameras_bin(tmp_path / "cameras.bin", {1: ("OPENCV", 1920, 1080, [1000.0, 1001.0, 960.0, 540.0, 0.1, -0.05, 0.001, 0.002])})
+    write_images_bin(
+        tmp_path / "images.bin",
+        [
+            {
+                "id": 7,
+                "qvec": (1.0, 0.0, 0.0, 0.0),
+                "tvec": (0.5, -0.25, 3.0),
+                "camera_id": 1,
+                "name": "frame_000001.jpg",
+                "points": [(10.0, 20.0, 42), (30.0, 40.0, -1)],
+            }
+        ],
+    )
+    write_points3d_bin(
+        tmp_path / "points3D.bin",
+        [{"id": 42, "xyz": (1.0, 2.0, 3.0), "track": [(7, 0)]}],
+    )
+    cameras = adapter.read_cameras_bin(tmp_path / "cameras.bin")
+    assert cameras[1]["model"] == "OPENCV"
+    assert cameras[1]["width"] == 1920
+    images = adapter.read_images_bin(tmp_path / "images.bin")
+    assert images[0]["name"] == "frame_000001.jpg"
+    assert images[0]["tvec"].tolist() == [0.5, -0.25, 3.0]
+    images_wp = adapter.read_images_bin_with_points(tmp_path / "images.bin")
+    assert images_wp[0]["xys"].tolist() == [[10.0, 20.0], [30.0, 40.0]]
+    assert images_wp[0]["point3d_ids"].tolist() == [42, -1]
+    points = adapter.read_points3d_bin(tmp_path / "points3D.bin")
+    assert points[0]["xyz"].tolist() == [1.0, 2.0, 3.0]
+    assert points[0]["track"] == [(7, 0)]
+
+
+# ---------------------------------------------------------------------------
+# Mask warping
+# ---------------------------------------------------------------------------
+
+
+def test_warp_identity_for_same_camera():
+    camera = pinhole_camera()
+    mask = np.zeros((100, 100), dtype=bool)
+    mask[30:40, 60:70] = True
+    warped = adapter.warp_mask(mask, camera, camera)
+    assert (warped == mask).all()
+
+
+def test_warp_radial_distortion_moves_offcentre_point_outward():
+    source = {"model": "SIMPLE_RADIAL", "width": 100, "height": 100, "params": np.array([100.0, 50.0, 50.0, 0.2])}
+    target = pinhole_camera()
+    mask = np.zeros((100, 100), dtype=bool)
+    mask[48:53, 75:86] = True  # a block right of centre in the distorted (source) image
+    warped = adapter.warp_mask(mask, source, target)
+    rows, cols = np.nonzero(warped)
+    # Positive radial distortion pushes source content outward, so in the
+    # undistorted (target) image the same content sits closer to the
+    # centre: the block's outer edge moves from column 85 to column 84,
+    # its inner edge stays at 75, and it keeps all five rows.
+    assert cols.max() == 84
+    assert cols.min() == 75
+    assert rows.min() == 48 and rows.max() == 52
+    assert len(cols) == 50
+
+
+# ---------------------------------------------------------------------------
+# Depth scale estimation
+# ---------------------------------------------------------------------------
+
+
+def test_depth_scale_recovers_known_scale(tmp_path):
+    depth_dir = tmp_path / "depth"
+    depth_dir.mkdir()
+    camera = pinhole_camera()
+    cameras = {1: camera}
+    points = []
+    observations = []
+    depth = np.zeros((100, 100), dtype=np.float32)
+    pid = 0
+    for i, xn in enumerate(np.linspace(-0.3, 0.3, 10)):
+        for j, yn in enumerate((-0.25, -0.15, -0.05, 0.05, 0.15, 0.25)):
+            pid += 1
+            model_depth = 2.0 + float((i + j) % 4)
+            z_colmap = model_depth * 2.5
+            xyz = (xn * z_colmap, yn * z_colmap, z_colmap)
+            u = 100.0 * xn + 50.0
+            v = 100.0 * yn + 50.0
+            depth[int(round(v)), int(round(u))] = model_depth
+            points.append({"id": pid, "xyz": xyz, "track": [(1, len(observations))]})
+            observations.append((u, v, pid))
+    np.save(depth_dir / "frame_000001.npy", depth)
+    images = [
+        {
+            "id": 1,
+            "name": "frame_000001.jpg",
+            "camera_id": 1,
+            "qvec": np.array([1.0, 0.0, 0.0, 0.0]),
+            "tvec": np.zeros(3),
+            "xys": np.array([[u, v] for u, v, _ in observations]),
+            "point3d_ids": np.array([pid for _, _, pid in observations]),
+        }
+    ]
+    stats = adapter.estimate_depth_scale(images, cameras, points, depth_dir)
+    assert stats["n_samples"] == len(observations)
+    assert stats["scale_colmap_per_metre"] == pytest.approx(2.5)
+    assert stats["pearson_correlation"] == pytest.approx(1.0)
+    assert stats["fraction_within_25_percent_after_alignment"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Gaussian classification (the prune / isolation rule)
+# ---------------------------------------------------------------------------
+
+
+def _classify_fixture():
+    cameras = {1: pinhole_camera()}
+    images = [
+        {"id": 1, "name": "a.jpg", "camera_id": 1, "qvec": np.array([1.0, 0, 0, 0]), "tvec": np.zeros(3)},
+        {"id": 2, "name": "b.jpg", "camera_id": 1, "qvec": np.array([1.0, 0, 0, 0]), "tvec": np.zeros(3)},
+    ]
+    mask = np.zeros((100, 100), dtype=bool)
+    mask[40:61, 40:61] = True
+    masks = {0: {"a.jpg": mask, "b.jpg": mask}}
+    bands = {0: {"a.jpg": (4.0, 6.0), "b.jpg": (4.0, 6.0)}}
+    positions = np.array(
+        [
+            [0.0, 0.0, 5.0],   # inside mask, inside band -> dynamic
+            [0.0, 0.0, 20.0],  # inside mask, behind the band (a wall) -> kept
+            [2.0, 0.0, 5.0],   # inside band depth, outside mask -> kept
+            [0.0, 0.0, -5.0],  # behind the camera -> kept
+        ]
+    )
+    return positions, images, cameras, masks, bands
+
+
+def test_classify_gaussians_rule():
+    positions, images, cameras, masks, bands = _classify_fixture()
+    result = adapter.classify_gaussians(positions, images, cameras, masks, bands, min_views=2, min_fraction=0.6)
+    assert result["dynamic"].tolist() == [True, False, False, False]
+    assert result["per_object"][0].tolist() == [True, False, False, False]
+
+
+def test_gaussian_ply_roundtrip(tmp_path):
+    properties = [("x", "float"), ("y", "float"), ("z", "float"), ("opacity", "float")]
+    dtype = np.dtype([(name, "<f4") for name, _ in properties])
+    vertices = np.zeros(3, dtype=dtype)
+    vertices["x"] = [1.0, 2.0, 3.0]
+    vertices["opacity"] = [0.5, 0.6, 0.7]
+    path = tmp_path / "scene.ply"
+    adapter.write_gaussian_ply(path, properties, vertices)
+    props_back, vertices_back = adapter.read_gaussian_ply(path)
+    assert props_back == properties
+    assert vertices_back["x"].tolist() == [1.0, 2.0, 3.0]
+    assert vertices_back["opacity"].tolist() == pytest.approx([0.5, 0.6, 0.7])
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator wiring
+# ---------------------------------------------------------------------------
+
+
+def make_cfg(root: Path, **overrides) -> Config:
+    values = dict(
+        input_path=root / "input.mp4",
+        output_dir=root / "output",
+        work_dir=root / "work",
+        nerficg_dir=root / "nerficg",
+    )
+    values.update(overrides)
+    return Config(**values)
+
+
+def test_wildtrack_disabled_by_default(tmp_path):
+    cfg = make_cfg(tmp_path)
+    assert cfg.wildtrack_enabled is False
+    extractor = build_colmap_commands(cfg)[0]
+    assert "--ImageReader.mask_path" not in extractor
+    stages = [name for name, _cmd, _cwd in _planned_stages(cfg, "video")]
+    assert "wildtrack_track" not in stages
+    metadata = _base_metadata(cfg, True, {})
+    assert "wildtrack" not in metadata
+
+
+def test_wildtrack_enabled_wiring(tmp_path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.write_bytes(b"weights")
+    cfg = make_cfg(
+        tmp_path,
+        wildtrack_enabled=True,
+        wildtrack_checkpoint=checkpoint,
+        pose_source="colmap",
+    )
+    extractor = build_colmap_commands(cfg)[0]
+    assert "--ImageReader.mask_path" in extractor
+    mask_path = extractor[extractor.index("--ImageReader.mask_path") + 1]
+    assert mask_path == str(orchestrator.wildtrack_masks_colmap_dir(cfg))
+    stages = [name for name, _cmd, _cwd in _planned_stages(cfg, "video")]
+    assert stages.index("wildtrack_track") < stages.index("colmap_feature_extractor")
+    assert stages.index("wildtrack_warp_masks") > stages.index("colmap_image_undistorter")
+    assert stages.index("wildtrack_warp_masks") < stages.index("fastergs_train")
+    prune = orchestrator.build_wildtrack_prune_command(cfg)
+    assert prune[2] == "prune"
+    assert str(orchestrator.splat_out_path(cfg)) in prune
+    metadata = _base_metadata(cfg, True, {})
+    assert metadata["wildtrack"] == {"status": "not run"}
+
+
+def test_wildtrack_validation(tmp_path):
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_min_fraction=0.0)
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_min_views=0)
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_band_margin=-0.1)
+    cfg = make_cfg(tmp_path, wildtrack_enabled=True)
+    with pytest.raises(ValueError):
+        orchestrator._require_wildtrack_settings(cfg)
+
+
+def test_wildtrack_cli(tmp_path):
+    cfg, dry_run = orchestrator._parse_args(
+        [
+            "--input",
+            str(tmp_path / "in.mp4"),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--nerficg-dir",
+            str(tmp_path / "nerficg"),
+            "--wildtrack",
+            "--wildtrack-checkpoint",
+            str(tmp_path / "model.ckpt"),
+            "--wildtrack-prompts",
+            "person,vehicle",
+            "--dry-run",
+        ]
+    )
+    assert dry_run is True
+    assert cfg.wildtrack_enabled is True
+    assert cfg.wildtrack_prompts == "person,vehicle"
+    assert cfg.wildtrack_checkpoint == tmp_path / "model.ckpt"
