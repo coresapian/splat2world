@@ -811,6 +811,35 @@ def union_collapsed(
     return latest < fraction * reference
 
 
+def smooth_vectors(
+    values: list[list[float] | None], window: int
+) -> list[list[float] | None]:
+    """Centred moving average over a series of vectors (None = missing).
+
+    The window truncates at the ends. A position stays None when its
+    own value is missing; a position with too few valid neighbours
+    (under half the window) keeps its raw value. Used for the optional
+    centre/size smoothing in tracks.json: raw values are always kept,
+    smoothed ones are added beside them.
+    """
+    if window <= 1:
+        return list(values)
+    half = window // 2
+    out: list[list[float] | None] = []
+    for i, value in enumerate(values):
+        if value is None:
+            out.append(None)
+            continue
+        lo = max(0, i - half)
+        hi = min(len(values), i + half + 1)
+        neighbours = [v for v in values[lo:hi] if v is not None]
+        if len(neighbours) < max(2, window // 2):
+            out.append(list(value))
+            continue
+        out.append(np.mean(np.asarray(neighbours, dtype=float), axis=0).tolist())
+    return out
+
+
 def select_prompt_boxes(
     det: dict,
     prompts: list[str],
@@ -1058,6 +1087,13 @@ def cmd_track(args: argparse.Namespace) -> int:
                 collapse = True
         frames_since_detect += seg_end - pos
         pos = seg_end
+    if args.smooth_window and args.smooth_window > 1:
+        for obj in objects:
+            smoothed_centres = smooth_vectors([f["center_m"] for f in obj["frames"]], args.smooth_window)
+            smoothed_dims = smooth_vectors([f["dims_m"] for f in obj["frames"]], args.smooth_window)
+            for record, centre, dims in zip(obj["frames"], smoothed_centres, smoothed_dims):
+                record["center_m_smoothed"] = centre
+                record["dims_m_smoothed"] = dims
     track_fps = n_frames / track_seconds if track_seconds > 0 else None
     if args.preview:
         late_intake = any(e["new_objects"] > 0 for e in detection_events[1:])

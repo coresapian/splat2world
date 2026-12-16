@@ -544,3 +544,15 @@ def test_intrinsics_wiring(tmp_path):
         make_cfg(tmp_path, wildtrack_intrinsics="1000,1000,960")
     with pytest.raises(ValueError):
         make_cfg(tmp_path, wildtrack_intrinsics="-5,1000,960,540")
+
+
+def test_smooth_vectors():
+    series = [[0.0, 0.0, 2.0], [0.3, 0.0, 2.1], [0.0, 0.0, 1.9], [3.0, 0.0, 2.0]]
+    out = adapter.smooth_vectors(series, 3)
+    assert np.allclose(out[1], [0.1, 0.0, 2.0])   # mean of the three neighbours
+    assert np.allclose(out[3], [1.5, 0.0, 1.95])  # truncated window at the end
+    with_none = [[1.0, 1.0, 1.0], None, [1.2, 1.0, 1.0]]
+    out2 = adapter.smooth_vectors(with_none, 3)
+    assert out2[1] is None                     # missing stays missing
+    assert adapter.smooth_vectors(series, 0) == series   # off = identity
+    assert adapter.smooth_vectors(series, 1) == series
