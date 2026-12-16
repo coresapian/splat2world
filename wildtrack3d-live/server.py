@@ -94,6 +94,15 @@ def load_model():
         t0 = time.time()
         MODEL = WildTrack3D.from_checkpoint(CKPT)
         PROVENANCE = dict(getattr(MODEL, 'provenance', {}) or {})
+        try:
+            import hashlib
+            digest = hashlib.sha256()
+            with open(CKPT, 'rb') as handle:
+                for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b''):
+                    digest.update(chunk)
+            PROVENANCE['checkpoint_sha256'] = digest.hexdigest()
+        except Exception:
+            pass
         say(f'model loaded in {time.time() - t0:.1f} s: {PROVENANCE}')
     except Exception as exc:  # noqa: BLE001
         MODEL_ERROR = f'{type(exc).__name__}: {exc}'
@@ -125,6 +134,109 @@ def euler_deg(R):
     return [round(float(yaw), 1), round(float(pitch), 1), round(float(roll), 1)]
 
 
+# ----------------------------------------------------------------------------------- 3D box display
+BOX_EDGES = [
+    (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
+    (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
+]
+OBJECT_COLOURS = [
+    (255, 99, 71), (80, 200, 120), (90, 140, 255), (255, 190, 60),
+    (200, 110, 255), (80, 210, 220), (255, 120, 180), (160, 220, 90),
+]
+
+
+def box_corners_cam(center, dims, R):
+    """The eight corners of a tracked box in camera space.
+
+    Corner index = (x>0) + 2*(y>0) + 4*(z>0), matching BOX_EDGES.
+    dims are (width, height, length) along the object's own axes.
+    """
+    c = np.asarray(center, dtype=np.float64)
+    d = np.abs(np.asarray(dims, dtype=np.float64))
+    rot = np.asarray(R, dtype=np.float64)
+    signs = np.array([[sx, sy, sz] for sz in (-0.5, 0.5) for sy in (-0.5, 0.5) for sx in (-0.5, 0.5)])
+    corners = c + (rot @ (signs * d).T).T
+    ordered = np.zeros_like(corners)
+    for i, (sx, sy, sz) in enumerate(signs):
+        j = (1 if sx > 0 else 0) + 2 * (1 if sy > 0 else 0) + 4 * (1 if sz > 0 else 0)
+        ordered[j] = corners[i]
+    return ordered
+
+
+def overlay_wireframes(frame_rgb, result, K):
+    """Draw the projected 3D wireframe boxes over an annotated frame (item 13).
+
+    The upstream draw_tracks output (2D boxes and labels) stays; this
+    adds the measured 3D box itself: its eight corners projected
+    through the camera intrinsics, edges joined, in a per-object
+    colour. An edge is skipped when either end sits behind the camera.
+    """
+    if result.get('center') is None or result.get('R') is None:
+        return frame_rgb
+    from PIL import Image, ImageDraw
+    img = Image.fromarray(frame_rgb)
+    draw = ImageDraw.Draw(img)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    for i in range(len(result['score'])):
+        center, dims, R = result['center'][i], result['dims'][i], result['R'][i]
+        if not (np.isfinite(center).all() and np.isfinite(dims).all() and np.isfinite(R).all()):
+            continue
+        corners = box_corners_cam(center, dims, R)
+        colour = OBJECT_COLOURS[i % len(OBJECT_COLOURS)]
+        pts = []
+        for p in corners:
+            if p[2] <= 0.05:
+                pts.append(None)
+            else:
+                pts.append((fx * p[0] / p[2] + cx, fy * p[1] / p[2] + cy))
+        for a, b in BOX_EDGES:
+            if pts[a] is not None and pts[b] is not None:
+                draw.line([pts[a], pts[b]], fill=colour, width=3)
+        anchor = next((p for p in pts if p is not None), None)
+        if anchor is not None:
+            draw.ellipse([anchor[0] - 4, anchor[1] - 4, anchor[0] + 4, anchor[1] + 4], fill=colour)
+    return np.asarray(img)
+
+
+def colourise_depth(depth):
+    """A depth map as an RGB image: near is red, far is blue, invalid black (item 15).
+
+    Normalised per frame between the 2nd and 98th percentile of the
+    finite depths, so the colours are comparable within a frame, not
+    across frames; the annotated view carries the metric readout.
+    """
+    d = np.asarray(depth, dtype=np.float64)
+    out = np.zeros((*d.shape, 3), dtype=np.uint8)
+    finite = np.isfinite(d) & (d > 0)
+    if finite.sum() < 10:
+        return out
+    lo, hi = np.percentile(d[finite], [2, 98])
+    if hi <= lo:
+        hi = lo + 1e-6
+    t = np.zeros(d.shape, dtype=np.float64)
+    t[finite] = np.clip((d[finite] - lo) / (hi - lo), 0, 1)  # 0 near, 1 far
+    # Stops: red -> yellow -> green -> cyan -> blue as depth grows.
+    stops_t = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+    stops_rgb = np.array([
+        [255, 60, 40], [255, 210, 60], [70, 200, 90], [60, 180, 230], [40, 60, 220],
+    ], dtype=np.float64)
+    for ch in range(3):
+        out[..., ch] = np.interp(t, stops_t, stops_rgb[:, ch]).astype(np.uint8)
+    out[~finite] = 0
+    return out
+
+
+def heading_deg(R):
+    """The box's forward heading in the camera's ground plane, degrees.
+
+    The object's own length axis (its local z) seen from above:
+    atan2 of its x and z components in camera space. The top view
+    rotates each footprint by this angle.
+    """
+    R = np.asarray(R, dtype=np.float64)
+    return round(float(np.degrees(np.arctan2(R[0, 2], R[2, 2]))), 1)
+
+
 def result_rows(results, labels, start_frame=0):
     rows = []
     for t, r in enumerate(results):
@@ -136,8 +248,93 @@ def result_rows(results, labels, start_frame=0):
                 row['center'] = [round(float(v), 3) for v in r['center'][i]]
                 row['dims'] = [round(float(v), 3) for v in r['dims'][i]]
                 row['rot'] = euler_deg(r['R'][i])
+                row['heading'] = heading_deg(r['R'][i])
+            if r.get('masks') is not None and i < len(r['masks']):
+                row['mask_px'] = int(np.asarray(r['masks'][i]).sum())
             rows.append(row)
     return rows
+
+
+def frame_record(result, i, frame_index, image_name):
+    """One tracks.json frame record from one model result (item 12)."""
+    def vec(values):
+        if values is None:
+            return None
+        arr = np.asarray(values, dtype=float)
+        return arr.tolist() if np.isfinite(arr).all() else None
+
+    score = float(result['score'][i])
+    rotation = vec(np.asarray(result['R'][i])) if result.get('R') is not None else None
+    return {
+        'frame_index': frame_index,
+        'image': image_name,
+        'score': score if np.isfinite(score) else None,
+        'center_m': vec(result['center'][i]) if result.get('center') is not None else None,
+        'dims_m': vec(result['dims'][i]) if result.get('dims') is not None else None,
+        'rotation': np.asarray(result['R'][i], dtype=float).tolist() if rotation is not None else None,
+        'yaw_pitch_roll_deg': euler_deg(result['R'][i]) if rotation is not None else None,
+        'mask_px': int(np.asarray(result['masks'][i]).sum())
+        if result.get('masks') is not None and i < len(result['masks']) else None,
+    }
+
+
+def build_tracks_payload(results, labels, boxes, K, fps, source):
+    """A tracks.json in the pipeline's schema 2 shape (item 12).
+
+    Same object/frame structure the splat2world adapter writes, so
+    one set of tools (the adapter's analyse and export-boxes among
+    them) reads GUI runs and pipeline runs alike. Values that are
+    missing or non-finite become null; the payload is dumped with
+    allow_nan=False by the callers.
+    """
+    def vec(values):
+        if values is None:
+            return None
+        arr = np.asarray(values, dtype=float)
+        return arr.tolist() if np.isfinite(arr).all() else None
+
+    objects = []
+    n_objects = len(boxes)
+    for i in range(n_objects):
+        frames_out = []
+        for t, r in enumerate(results):
+            if i >= len(r['score']):
+                continue
+            frames_out.append(frame_record(r, i, t, f'{t:04d}.jpg'))
+        first = results[0] if results else None
+        objects.append({
+            'index': i,
+            'prompt_box': {
+                'box_xyxy': [float(v) for v in boxes[i]],
+                'score': float(first['score'][i]) if first is not None and i < len(first['score']) else None,
+                'prompt': labels[i] if i < len(labels) else 'object',
+                'center_m': vec(first['center'][i]) if first is not None and first.get('center') is not None else None,
+                'dims_m': vec(first['dims'][i]) if first is not None and first.get('dims') is not None else None,
+            },
+            'start_frame': 0,
+            'frames': frames_out,
+        })
+    return {
+        'schema_version': 2,
+        'provenance': {
+            'checkpoint': CKPT,
+            'checkpoint_sha256': PROVENANCE.get('checkpoint_sha256'),
+            'intrinsics': {
+                'source': 'default_intrinsics',
+                'fx': float(K[0, 0]), 'fy': float(K[1, 1]),
+                'cx': float(K[0, 2]), 'cy': float(K[1, 2]),
+            },
+            'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'source': source,
+            'rotation_convention': 'rotation is the object rotation in camera space; yaw_pitch_roll_deg is the ZYX reading',
+            'dims_order': 'width, height, length (metres)',
+        },
+        'n_frames': len(results),
+        'fps': fps,
+        'prompts': labels,
+        'n_objects': n_objects,
+        'objects': objects,
+    }
 
 
 def mask_box(mask):
@@ -316,13 +513,20 @@ def _run_track_job(jid, cid, boxes, labels):
         _note_fps(len(frames), took)
         STATE['frames_processed'] += len(frames)
         rendered = draw_tracks(frames, results, K, labels)
+        rendered = [overlay_wireframes(f, r, K) for f, r in zip(rendered, results)]
         out_dir = clip['dir']
         write_video(str(out_dir / 'tracked.mp4'), rendered, clip['fps'])
+        depth_frames = [colourise_depth(r['depth']) for r in results if r.get('depth') is not None]
+        if len(depth_frames) == len(results):
+            write_video(str(out_dir / 'depth.mp4'), depth_frames, clip['fps'])
         rows = result_rows(results, labels)
         payload = {'model': PROVENANCE, 'K': K.tolist(), 'fps': clip['fps'],
                    'convention': 'OpenCV camera, metres; dims = W,H,L; rot = yaw,pitch,roll degrees (approx)',
                    'predictions': rows}
         (out_dir / 'predictions.json').write_text(json.dumps(payload, indent=1))
+        tracks_payload = build_tracks_payload(results, labels, boxes, K, clip['fps'],
+                                              'wildtrack3d-live upload')
+        (out_dir / 'tracks.json').write_text(json.dumps(tracks_payload, indent=2, allow_nan=False))
         job.update({'state': 'done', 'progress': 1.0, 'message': f'{len(frames)} frames in {took:.1f} s',
                     'rows': rows, 'took_s': round(took, 1)})
         say(f'clip {cid} track done: {len(frames)} frames in {took:.1f} s')
@@ -350,6 +554,24 @@ def clip_tracked(cid: str):
     return FileResponse(path, media_type='video/mp4')
 
 
+@app.get('/api/clips/{cid}/tracks.json')
+def clip_tracks(cid: str):
+    clip = CLIPS.get(cid)
+    path = clip['dir'] / 'tracks.json' if clip else None
+    if not path or not path.exists():
+        return JSONResponse({'error': 'not tracked yet'}, status_code=404)
+    return FileResponse(path, media_type='application/json', filename=f'{cid}-tracks.json')
+
+
+@app.get('/api/clips/{cid}/depth.mp4')
+def clip_depth(cid: str):
+    clip = CLIPS.get(cid)
+    path = clip['dir'] / 'depth.mp4' if clip else None
+    if not path or not path.exists():
+        return JSONResponse({'error': 'no depth video'}, status_code=404)
+    return FileResponse(path, media_type='video/mp4')
+
+
 @app.get('/api/clips/{cid}/predictions.json')
 def clip_predictions(cid: str):
     clip = CLIPS.get(cid)
@@ -373,15 +595,21 @@ def _process_chunk(frames, box, K, labels):
     _note_fps(len(frames), took)
     STATE['frames_processed'] += len(frames)
     rendered = draw_tracks(frames, results, K, labels)
+    rendered = [overlay_wireframes(f, r, K) for f, r in zip(rendered, results)]
     jpegs = [jpeg_bytes(f) for f in rendered]
+    depth_jpegs = [
+        jpeg_bytes(colourise_depth(r['depth'])) if r.get('depth') is not None else None
+        for r in results
+    ]
     rows = result_rows(results, labels)
+    records = [frame_record(r, 0, -1, '') for r in results]
     next_box = box
     last = results[-1]
     if last['masks'] is not None and len(last['masks']) > 0 and float(last['score'][0]) >= 0.3:
         nb = mask_box(np.asarray(last['masks'][0]))
         if nb is not None:
             next_box = nb
-    return rows, jpegs, next_box, took
+    return rows, jpegs, depth_jpegs, records, next_box, took
 
 
 @app.websocket('/ws/live')
@@ -396,7 +624,9 @@ async def live_ws(ws: WebSocket):
     sdir = RUNS / f'live-{sid}'
     (sdir / 'annotated').mkdir(parents=True, exist_ok=True)
     sess = {'box': None, 'K': None, 'labels': ['object'], 'buffer': [], 'next_frame': 0,
-            'rows': [], 'started': False, 'chunks': 0}
+            'rows': [], 'started': False, 'chunks': 0, 'track_records': [],
+            'client_stats': {}}
+    chunk_log = open(sdir / 'session.jsonl', 'a', encoding='utf-8')
     LIVE[sid] = sess
     STATE['live_sessions'] += 1
     say(f'live session {sid} connected')
@@ -411,18 +641,32 @@ async def live_ws(ws: WebSocket):
         if not frames or sess['box'] is None:
             return
         STATE['chunk_state'] = f'session {sid}: tracking chunk of {len(frames)} frames'
-        rows, jpegs, next_box, took = await loop.run_in_executor(
+        rows, jpegs, depth_jpegs, records, next_box, took = await loop.run_in_executor(
             None, _process_chunk, frames, sess['box'], sess['K'], sess['labels'])
         sess['box'] = next_box
         sess['chunks'] += 1
+        scores = [rec['score'] for rec in records if rec['score'] is not None]
+        chunk_log.write(json.dumps({
+            'chunk': sess['chunks'], 'frames': len(frames), 'seconds': round(took, 2),
+            'min_score': min(scores) if scores else None,
+            'first_seq': seqs[0] if seqs else None, 'last_seq': seqs[-1] if seqs else None,
+        }, allow_nan=False) + '\n')
+        chunk_log.flush()
         for k, (seq, row, jpg) in enumerate(zip(seqs, [r for r in rows if r['object'] == 1], jpegs)):
             row = dict(row)
             row['frame'] = seq
             sess['rows'].append(row)
+            record = dict(records[k])
+            record['frame_index'] = seq
+            record['image'] = f'{seq:05d}.jpg'
+            sess['track_records'].append(record)
             (sdir / 'annotated' / f'{seq:05d}.jpg').write_bytes(jpg)
             await ws.send_json({'type': 'result', 'seq': seq, 'row': row,
                                 'chunk_took_s': round(took, 2), 'final': final})
             await ws.send_bytes(jpg)
+            if depth_jpegs[k] is not None:
+                await ws.send_json({'type': 'depth', 'seq': seq,
+                                    'jpg_b64': base64.b64encode(depth_jpegs[k]).decode()})
         STATE['chunk_state'] = f'session {sid}: chunk {sess["chunks"]} done in {took:.1f} s'
         say(f'live {sid} chunk {sess["chunks"]}: {len(frames)} frames in {took:.1f} s')
 
@@ -449,12 +693,17 @@ async def live_ws(ws: WebSocket):
                     await ws.send_json({'type': 'detect_result', 'detections': out})
                 elif kind == 'start':
                     sess['box'] = [float(v) for v in data['box']]
+                    sess['initial_box'] = list(sess['box'])
                     if data.get('label'):
                         sess['labels'] = [data['label']]
                     sess['started'] = True
                     say(f'live {sid} started, box {sess["box"]}')
                     await ws.send_json({'type': 'started'})
                 elif kind == 'stop':
+                    sess['client_stats'] = {
+                        'frames_sent_by_client': data.get('frames_sent'),
+                        'frames_dropped_by_client': data.get('frames_dropped'),
+                    }
                     await flush_chunk(final=True)
                     break
             elif msg.get('bytes'):
@@ -473,6 +722,13 @@ async def live_ws(ws: WebSocket):
     except Exception as exc:  # noqa: BLE001
         say(f'live {sid} error: {exc}')
     finally:
+        try:
+            chunk_log.write(json.dumps({'session_end': True, 'frames_received': sess['next_frame'],
+                                        'chunks': sess['chunks'], **sess['client_stats']},
+                                       allow_nan=False) + '\n')
+            chunk_log.close()
+        except Exception:
+            pass
         STATE['live_sessions'] = max(0, STATE['live_sessions'] - 1)
         STATE['chunk_state'] = 'idle'
         _finish_live_session(sid, sess, sdir)
@@ -490,6 +746,36 @@ def _finish_live_session(sid, sess, sdir):
                    'convention': 'OpenCV camera, metres; dims = W,H,L; rot = yaw,pitch,roll degrees (approx)',
                    'predictions': sess['rows']}
         (sdir / 'data.json').write_text(json.dumps(payload, indent=1))
+        if sess.get('track_records'):
+            first = sess['track_records'][0]
+            tracks_payload = {
+                'schema_version': 2,
+                'provenance': {
+                    'checkpoint': CKPT,
+                    'checkpoint_sha256': PROVENANCE.get('checkpoint_sha256'),
+                    'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                    'source': 'wildtrack3d-live session',
+                    'rotation_convention': 'rotation is the object rotation in camera space; yaw_pitch_roll_deg is the ZYX reading',
+                    'dims_order': 'width, height, length (metres)',
+                },
+                'n_frames': len(sess['track_records']),
+                'fps': LIVE_FPS,
+                'prompts': sess['labels'],
+                'n_objects': 1,
+                'objects': [{
+                    'index': 0,
+                    'prompt_box': {
+                        'box_xyxy': sess.get('initial_box'),
+                        'score': first['score'],
+                        'prompt': sess['labels'][0] if sess['labels'] else 'object',
+                        'center_m': first['center_m'],
+                        'dims_m': first['dims_m'],
+                    },
+                    'start_frame': sess['track_records'][0]['frame_index'],
+                    'frames': sess['track_records'],
+                }],
+            }
+            (sdir / 'tracks.json').write_text(json.dumps(tracks_payload, indent=2, allow_nan=False))
         files = sorted((sdir / 'annotated').glob('*.jpg'))
         if files:
             from wilddet3d.tracker import write_video
@@ -497,6 +783,14 @@ def _finish_live_session(sid, sess, sdir):
             write_video(str(sdir / 'tracked.mp4'), frames, LIVE_FPS)
     except Exception as exc:  # noqa: BLE001
         say(f'live {sid} finish failed: {exc}')
+
+
+@app.get('/api/live/{sid}/tracks.json')
+def live_tracks(sid: str):
+    path = RUNS / f'live-{sid}' / 'tracks.json'
+    if not path.exists():
+        return JSONResponse({'error': 'no such finished session'}, status_code=404)
+    return FileResponse(path, media_type='application/json', filename=f'{sid}-tracks.json')
 
 
 @app.get('/api/live/{sid}/data.json')

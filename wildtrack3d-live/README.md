@@ -72,8 +72,11 @@ Server log file: `/home/data/nvme1/wildtrack3d-live/server.log`. Sessions and ou
   first frame appears on a canvas. Click two opposite corners to draw a prompt box (several boxes are
   allowed), or type a text prompt and press **Auto-detect** to have the model box the named object.
   **Track** runs the model over the whole clip; progress shows in the panel. When it finishes, the
-  annotated video plays in the page (mask plus projected 3D box), the per-frame table fills, the top
-  view draws the object paths, and the tracked video and the per-frame data (JSON) can be downloaded.
+  annotated video plays in the page (mask, 2D box, and the projected wireframe of the measured 3D
+  box), the per-frame table fills, the top view draws the object paths, and the downloads are the
+  tracked video, the per-frame data (JSON), a `tracks.json` in the same schema the splat2world
+  pipeline writes (schema 2: rotation matrices, provenance with the checkpoint hash), and a
+  colourised depth video.
 - **Live mode**: press **Start camera** and allow the camera in your browser (this browser's camera is
   the feed; the server machine has no camera of its own). A **camera selector** next to the button
   lists every camera the browser can see (on the ai-gpu desktop that includes any USB camera passed
@@ -82,9 +85,16 @@ Server log file: `/home/data/nvme1/wildtrack3d-live/server.log`. Sessions and ou
   click two corners for the box, or auto-detect from a text prompt. **Start tracking** begins the frame pump
   (about 2 frames per second). The original and annotated views sit side by side; the annotated view,
   presence score, centre readout, top view and per-frame table update as each chunk comes back.
-  **Stop session** ends it and produces the session video and data downloads.
+  Under the annotated view, a **depth panel** shows the model's depth map for the same frame,
+  colourised per frame (near is red, far is blue, black is no reading). **Stop session** ends it
+  and produces the session video and data downloads, including the session's own `tracks.json`
+  in the pipeline schema. Each session folder also holds `session.jsonl`, one line per tracked
+  chunk (frames, seconds, lowest presence score) plus a closing line with the frames the server
+  received and the frames the browser says it dropped while the model was busy.
 - **Top view**: object centres in the camera frame, x in metres to the right, z in metres forward, one
-  coloured trail per object, camera marked at the origin.
+  coloured trail per object, camera marked at the origin. The latest position of each object also
+  draws its **footprint**: a rectangle of the object's width and length, rotated by its heading,
+  with a tick pointing to the front of the box.
 - **Per-frame table**: frame number, object, presence score, centre x/y/z in metres, size
   (width x height x length) in metres, and rotation as approximate yaw/pitch/roll in degrees. The row
   for the frame currently playing (upload) or most recently returned (live) is highlighted. The JSON

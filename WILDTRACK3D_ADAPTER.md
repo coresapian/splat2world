@@ -86,7 +86,41 @@ python wildtrack3d_adapter.py prune --splat scene.ply \
     --depth-dir wildtrack/depth
 python wildtrack3d_adapter.py depth-check \
     --model scene_undistorted/sparse/0 --depth-dir wildtrack/depth
+python wildtrack3d_adapter.py analyse --tracks wildtrack/tracks.json
+python wildtrack3d_adapter.py export-boxes --tracks wildtrack/tracks.json \
+    --model scene_undistorted/sparse/0 --out wildtrack/boxes.json \
+    --ply wildtrack/boxes.ply --depth-dir wildtrack/depth
 ```
+
+`analyse` grades a finished track run from its own outputs: per object, presence fraction,
+score statistics, dimension stability per axis, centre jitter (mean and largest frame-to-frame
+step and total path length), and the mask overlap between neighbouring frames. `export-boxes`
+writes one oriented box per object in COLMAP world coordinates (`boxes.json`: centre, size,
+rotation, the eight corners and the twelve edges per object, through the reference frame's pose
+and the depth-estimated scale), plus a corners PLY with one colour per object, so a viewer can
+draw the measured boxes over the finished splat.
+
+Options added in the v2 pass (2026-12-16):
+
+- `track --redetect-every N` re-runs detection every N frames (and early when the tracked mask
+  area collapses) and takes in objects that enter the scene late; each object records its
+  `start_frame`. Off by default. The orchestrator flag is `--wildtrack-redetect-every`.
+- `track --intrinsics fx,fy,cx,cy` uses the given camera intrinsics instead of the model
+  library's guessed defaults. Either way, `tracks.json` records which source was used, the
+  checkpoint path and its SHA-256 hash, and the rotation and dimension conventions
+  (`schema_version` 2). Frame records carry the rotation matrix and yaw/pitch/roll per frame;
+  missing values are `null` and every JSON file is strict (no NaN tokens).
+- `track --smooth-window N` also writes `center_m_smoothed` and `dims_m_smoothed` per frame
+  (a centred moving average; raw values are always kept). `prune --use-smoothed` builds its
+  depth bands from the smoothed values.
+- Prune depth bands now come from the eight corners of the rotated box when a rotation is
+  stored (the object's true depth extent), falling back to the largest-dimension rule for
+  older files. `prune_report.json` also reports how many Gaussians sat just under the vote
+  threshold (`borderline`), and per isolated object the cluster's own centroid and extents
+  against the expected ones.
+- Every stage appends one strict-JSON record per run to `run_log.jsonl` in the run's
+  wildtrack folder (stage, wall seconds, counts; the track stage adds peak graphics card
+  memory), when the orchestrator runs it or when `--log-file` is passed.
 
 `depth-check` prints the scale estimate with the depth-consistency
 statistics (sample count, ratio quartiles, correlation between COLMAP

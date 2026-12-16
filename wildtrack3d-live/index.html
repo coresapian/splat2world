@@ -100,6 +100,8 @@
     <div class="row" id="up-downloads" style="display:none">
       <a class="dl" id="up-dl-video" href="#">Download tracked video</a>
       <a class="dl" id="up-dl-json" href="#">Download per-frame data (JSON)</a>
+      <a class="dl" id="up-dl-tracks" href="#">Download tracks.json (pipeline format)</a>
+      <a class="dl" id="up-dl-depth" href="#">Download depth video</a>
     </div>
   </section>
 
@@ -129,6 +131,10 @@
       <span>Presence score:</span><span class="big-score" id="lv-score">–</span>
       <span class="hint" id="lv-centre"></span>
     </div>
+    <div style="margin-top:4px;max-width:49%">
+      <div class="cap">Model depth for the same frame (colourised: near is red, far is blue, black is no reading; scale is per-frame)</div>
+      <div class="frame-wrap"><img id="lv-depth" alt="colourised model depth"></div>
+    </div>
     <div class="cap">Draw the prompt box on the frozen frame: freeze, click two corners, then start tracking. Or type a prompt and auto-detect.</div>
     <div class="frame-wrap" id="lv-wrap" style="display:none">
       <img id="lv-freeze" alt="frozen frame">
@@ -146,6 +152,7 @@
     <div class="row" id="lv-downloads" style="display:none">
       <a class="dl" id="lv-dl-video" href="#">Download session video</a>
       <a class="dl" id="lv-dl-json" href="#">Download per-frame data (JSON)</a>
+      <a class="dl" id="lv-dl-tracks" href="#">Download tracks.json (pipeline format)</a>
     </div>
   </section>
 
@@ -153,7 +160,7 @@
   <section class="panel">
     <h2>Top view (object centres, camera frame)</h2>
     <canvas id="bev" width="640" height="420"></canvas>
-    <div class="hint">x = metres right of the camera, z = metres forward. The triangle at the origin is the camera. Trails grow as frames are tracked.</div>
+    <div class="hint">x = metres right of the camera, z = metres forward. The triangle at the origin is the camera. Trails grow as frames are tracked; the rectangle is the latest footprint of each object (its width, length and heading), with a tick pointing to its front.</div>
   </section>
 
   <section class="panel">
@@ -232,7 +239,9 @@ function addRows(rows, highlightLast) {
       `<td>${f(d[0])}</td><td>${f(d[1])}</td><td>${f(d[2])}</td>` +
       `<td>${rot.map(f).join(' / ')}</td>`;
     tb.appendChild(tr);
-    if (r.center) state.bev.push({x: r.center[0], z: r.center[2], obj: r.object});
+    if (r.center) state.bev.push({x: r.center[0], z: r.center[2], obj: r.object,
+      w: r.dims ? r.dims[0] : null, l: r.dims ? r.dims[2] : null,
+      heading: (r.heading === undefined ? null : r.heading)});
   }
   if (highlightLast && rows.length) highlightFrame(rows[rows.length - 1].frame);
   drawBev();
@@ -265,6 +274,27 @@ function drawBev() {
     pts.forEach((p, i) => { const px = ox + p.x * scale, py = oy - p.z * scale; i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
     ctx.stroke();
     for (const p of pts) { ctx.beginPath(); ctx.arc(ox + p.x * scale, oy - p.z * scale, 2.5, 0, 7); ctx.fill(); }
+    const last = pts[pts.length - 1];
+    if (last && last.w && last.l) {
+      // The object's footprint: a rectangle of its width and length,
+      // rotated by its heading in the ground plane (item 14).
+      const a = (last.heading || 0) * Math.PI / 180;
+      const lx = Math.sin(a), lz = Math.cos(a);      // length axis in (x, z)
+      const wx = Math.cos(a), wz = -Math.sin(a);     // width axis in (x, z)
+      ctx.beginPath();
+      for (const [sw, sl] of [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]) {
+        const gx = last.x + wx * sw * last.w / 2 + lx * sl * last.l / 2;
+        const gz = last.z + wz * sw * last.w / 2 + lz * sl * last.l / 2;
+        const px = ox + gx * scale, py = oy - gz * scale;
+        (sw === -1 && sl === -1) ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+      }
+      ctx.lineWidth = 2; ctx.stroke(); ctx.lineWidth = 1;
+      // A tick from the centre toward the front of the box.
+      ctx.beginPath();
+      ctx.moveTo(ox + last.x * scale, oy - last.z * scale);
+      ctx.lineTo(ox + (last.x + lx * last.l / 2) * scale, oy - (last.z + lz * last.l / 2) * scale);
+      ctx.stroke();
+    }
   }
   ctx.fillStyle = '#e8edf2';
   ctx.beginPath(); ctx.moveTo(ox, oy - 10); ctx.lineTo(ox - 6, oy + 2); ctx.lineTo(ox + 6, oy + 2); ctx.closePath(); ctx.fill();
@@ -368,6 +398,8 @@ $('up-track').onclick = async () => {
       v.src = `/api/clips/${state.clip.clip_id}/tracked.mp4`;
       v.style.display = '';
       $('up-dl-video').href = v.src; $('up-dl-json').href = `/api/clips/${state.clip.clip_id}/predictions.json`;
+      $('up-dl-tracks').href = `/api/clips/${state.clip.clip_id}/tracks.json`;
+      $('up-dl-depth').href = `/api/clips/${state.clip.clip_id}/depth.mp4`;
       $('up-downloads').style.display = '';
       $('up-track').disabled = false;
     } else if (job.state === 'error') {
@@ -454,6 +486,9 @@ function connectWs() {
         $('lv-start').disabled = false; lvRedraw();
       } else $('lv-state').textContent = 'No detection on the frozen frame; draw the box by clicking two corners.';
     }
+    if (m.type === 'depth') {
+      $('lv-depth').src = 'data:image/jpeg;base64,' + m.jpg_b64;
+    }
     if (m.type === 'result') {
       addRows([m.row], true);
       $('lv-score').textContent = m.row.score;
@@ -465,6 +500,7 @@ function connectWs() {
       $('lv-state').textContent = `Session ended: ${m.frames} frames tracked. Downloads ready.`;
       $('lv-dl-video').href = `/api/live/${m.session}/tracked.mp4`;
       $('lv-dl-json').href = `/api/live/${m.session}/data.json`;
+      $('lv-dl-tracks').href = `/api/live/${m.session}/tracks.json`;
       $('lv-downloads').style.display = '';
     }
     if (m.type === 'error') $('lv-state').textContent = 'Server: ' + m.message;
@@ -497,17 +533,19 @@ $('lv-start').onclick = () => {
   $('lv-state').textContent = 'Tracking. Frames are sent at about 2 per second and come back in chunks.';
   const v = $('lv-video');
   const cv = document.createElement('canvas');
+  state.framesSent = 0; state.framesDropped = 0;
   state.pump = setInterval(() => {
     if (!state.ws || state.ws.readyState !== 1 || !v.videoWidth) return;
-    if (state.ws.bufferedAmount > 2000000) return;  // do not pile up behind a busy model
+    if (state.ws.bufferedAmount > 2000000) { state.framesDropped++; return; }  // do not pile up behind a busy model
     cv.width = v.videoWidth; cv.height = v.videoHeight;
     cv.getContext('2d').drawImage(v, 0, 0);
-    cv.toBlob(b => b && b.arrayBuffer().then(ab => { if (state.ws.readyState === 1) state.ws.send(ab); }), 'image/jpeg', 0.85);
+    cv.toBlob(b => b && b.arrayBuffer().then(ab => { if (state.ws.readyState === 1) { state.ws.send(ab); state.framesSent++; } }), 'image/jpeg', 0.85);
   }, 500);
 };
 $('lv-stop').onclick = () => {
   if (state.pump) { clearInterval(state.pump); state.pump = null; }
-  if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify({type: 'stop'}));
+  if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify(
+    {type: 'stop', frames_sent: state.framesSent || 0, frames_dropped: state.framesDropped || 0}));
   if (state.stream) { state.stream.getTracks().forEach(t => t.stop()); state.stream = null; }
   $('lv-stop').disabled = true; $('lv-start').disabled = !state.lvBox;
   $('lv-state').textContent = 'Stopping… the last chunk is finished on the server, then downloads appear.';
