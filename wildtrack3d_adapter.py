@@ -637,12 +637,59 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     return inter / union if union > 0 else 0.0
 
 
+def _load_wildtrack_env(src: Path) -> None:
+    """Apply the WildTrack3D release model's environment switches.
+
+    The model's architecture is selected by environment variables (the
+    UNIFIED_* switches in configs/final/wildtrack3d.env.sh, which the
+    upstream launch scripts source before running anything). Building
+    the model without them builds a different architecture and the
+    checkpoint does not load, so the track subcommand sources that file
+    the same way and applies the variables it sets before importing the
+    model package.
+    """
+    import os
+    import subprocess
+
+    env_file = src / "configs" / "final" / "wildtrack3d.env.sh"
+    if not env_file.is_file():
+        raise RuntimeError(f"WildTrack3D environment file not found: {env_file}")
+    proc = subprocess.run(
+        ["bash", "-c", f'set -a; source "{env_file}" >/dev/null 2>&1; env -0'],
+        capture_output=True,
+        check=True,
+    )
+    applied = 0
+    for entry in proc.stdout.split(b"\0"):
+        if b"=" not in entry:
+            continue
+        key, value = entry.split(b"=", 1)
+        key = key.decode()
+        if key.startswith(("UNIFIED_", "WT3D_")) or key == "PYTORCH_CUDA_ALLOC_CONF":
+            os.environ[key] = value.decode()
+            applied += 1
+    if applied == 0:
+        raise RuntimeError(f"no UNIFIED_* variables found after sourcing {env_file}")
+
+
 def cmd_track(args: argparse.Namespace) -> int:
     if args.wildtrack_src is not None:
+        _load_wildtrack_env(args.wildtrack_src)
         sys.path.insert(0, str(args.wildtrack_src))
     import time
 
     from PIL import Image
+
+    if args.wildtrack_src is None:
+        # No checkout given: the model package is installed. Find the
+        # release environment file beside it and apply it before the
+        # model is built (the checkpoint load is what reads the
+        # switches; see _load_wildtrack_env).
+        import wilddet3d
+
+        package_root = Path(wilddet3d.__file__).resolve().parent.parent
+        if (package_root / "configs" / "final" / "wildtrack3d.env.sh").is_file():
+            _load_wildtrack_env(package_root)
 
     from wilddet3d.tracker import WildTrack3D, default_intrinsics, draw_tracks, write_video
 
