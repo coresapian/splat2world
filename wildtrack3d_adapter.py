@@ -1000,8 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
     track.add_argument("--prompts", default="person,construction worker,vehicle")
     track.add_argument("--fps", type=float, default=2.0)
     track.add_argument("--score-threshold", type=float, default=0.3)
-    track.add_argument("--min-box-score", type=float, default=0.0,
-                       help="drop frame-0 detections under this score before tracking (0 keeps all; about 0.6 separated real objects from spurious ones in construction-footage measurements)")
+    track.add_argument("--min-box-score", type=float, default=0.6,
+                       help="drop frame-0 detections under this score before tracking (default 0.6; 0 keeps all; 0.6 separated real objects from spurious ones in construction-footage measurements)")
     track.add_argument("--max-objects", type=int, default=8)
     track.add_argument("--preview", action="store_true")
     track.set_defaults(func=cmd_track)

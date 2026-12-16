@@ -228,8 +228,8 @@ class Config:
     # Frame-0 detections under this score are not tracked. Measured
     # on construction footage: the real worker scored 1.25 while
     # every spurious track scored 0.54 or less, so about 0.6
-    # separates them. 0.0 (the default) keeps every detection.
-    wildtrack_min_box_score: float = 0.0
+    # separates them. The default is 0.6; 0.0 keeps every detection.
+    wildtrack_min_box_score: float = 0.6
     # COLMAP mapper initial-pair forward-motion limit override. None
     # keeps COLMAP's own default (0.95). Forward-walking clips whose
     # moving people are masked out can fail the mapper with 'no
@@ -1337,8 +1337,7 @@ def build_wildtrack_track_command(cfg: Config) -> list[str]:
     ]
     if cfg.wildtrack_src is not None:
         command += ["--wildtrack-src", str(cfg.wildtrack_src)]
-    if cfg.wildtrack_min_box_score > 0.0:
-        command += ["--min-box-score", str(cfg.wildtrack_min_box_score)]
+    command += ["--min-box-score", str(cfg.wildtrack_min_box_score)]
     return command
 
 
@@ -4359,10 +4358,10 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument(
         "--wildtrack-min-box-score",
         type=float,
-        default=0.0,
+        default=0.6,
         help=(
             "Frame-0 WildTrack3D detections under this score are not "
-            "tracked (default: 0, keep all). About 0.6 separated real "
+            "tracked (default: 0.6; 0 keeps all). 0.6 separated real "
             "objects from spurious ones in construction-footage "
             "measurements."
         ),

@@ -145,7 +145,7 @@ Every option, with its default and what it means in plain English:
 | `--wildtrack-min-views` | `3` | Pruning rule: a Gaussian must belong to a tracked object in at least this many views to be removed. |
 | `--wildtrack-min-fraction` | `0.6` | Pruning rule: and in at least this fraction of the views where it projects inside the image. |
 | `--wildtrack-band-margin` | `0.3` | Metres added to both sides of each tracked object's depth band in the pruning rule. |
-| `--wildtrack-min-box-score` | `0` | Frame-0 detections under this score are not tracked (0 keeps all). About 0.6 separated real objects from spurious ones in construction-footage measurements. |
+| `--wildtrack-min-box-score` | `0.6` | Frame-0 detections under this score are not tracked (0 keeps all). 0.6 separated real objects from spurious ones in construction-footage measurements. |
 | `--colmap-init-max-forward-motion` | COLMAP's own default | Passed through to COLMAP's mapper as `--Mapper.init_max_forward_motion`. Forward-walking clips whose moving people are masked out can fail with 'no initial pair' under the default of 0.95, because the remaining static features move almost purely forward; 1.0 allows those pairs. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |

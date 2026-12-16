@@ -17,8 +17,8 @@ With `--wildtrack` passed, the orchestrator adds three stages:
    `--wildtrack-checkpoint`. It detects the classes named by
    `--wildtrack-prompts` (default `person,construction worker,vehicle`)
    on the first extracted frame, removes duplicate detections, drops
-   any detection under `--wildtrack-min-box-score` when that option is
-   set, and tracks every remaining object through every frame. Outputs, in the
+   any detection under `--wildtrack-min-box-score` (default 0.6;
+   0 keeps everything), and tracks every remaining object through every frame. Outputs, in the
    run's `wildtrack/` working folder:
    - `masks_colmap/<image>.png`: white = usable pixels, black = tracked
      dynamic object.
@@ -175,10 +175,10 @@ Detection scores separate real objects from spurious ones in every
 test: the worker scored 1.25, the door 1.11, the delineator posts 0.74
 and 0.90, while every spurious track or detection scored 0.54 or less.
 `--wildtrack-min-box-score 0.6` reduces this clip's tracked objects
-from 8 to exactly the 1 real worker. The default stays 0 (keep
-everything) because the score scale is the model's own and other
-scenes may score real objects lower; 0.6 is the measured
-recommendation for construction footage.
+from 8 to exactly the 1 real worker. 0.6 is the default (decided
+2026-12-16) because the measured separation was clean; pass
+`--wildtrack-min-box-score 0` to keep everything, for scenes whose
+real objects may score lower.
 
 Multi-object cost: tracking 8 objects took the same time as tracking
 1 (18.6 versus 18.4 seconds for the same 32 frames); the model

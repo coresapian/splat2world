@@ -390,7 +390,11 @@ def test_min_box_score_wiring(tmp_path):
     command = orchestrator.build_wildtrack_track_command(cfg)
     assert command[command.index("--min-box-score") + 1] == "0.6"
     default_cfg = make_cfg(tmp_path)
-    assert "--min-box-score" not in orchestrator.build_wildtrack_track_command(default_cfg)
+    default_command = orchestrator.build_wildtrack_track_command(default_cfg)
+    assert default_command[default_command.index("--min-box-score") + 1] == "0.6"
+    off_cfg = make_cfg(tmp_path, wildtrack_min_box_score=0.0)
+    off_command = orchestrator.build_wildtrack_track_command(off_cfg)
+    assert off_command[off_command.index("--min-box-score") + 1] == "0.0"
     with pytest.raises(ValueError):
         make_cfg(tmp_path, wildtrack_min_box_score=-0.1)
 
