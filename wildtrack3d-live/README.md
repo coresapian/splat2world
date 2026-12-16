@@ -37,20 +37,28 @@ tmux kill-session -t wildtrack3d-live
 Inside the page, the live mode **Stop session** button ends a camera session and releases the model
 work; the server keeps running for the next session.
 
-Addresses (no password; the page is only as private as these networks):
+Addresses (no password; the page is only as private as these networks). **The primary test surface
+is the ai-gpu desktop itself**: open http://localhost:7860 in a browser on the ai-gpu GNOME desktop.
+Localhost counts as a secure page in browsers, so the camera works there with no certificate and no
+firewall change. The other addresses are secondary:
 
 - Home LAN: http://192.168.0.155:7860
 - Tailscale: http://100.94.7.28:7860
-- Camera-safe HTTPS (self-signed): https://ai-gpu-2.tail661a9e.ts.net:7861 — **use this one for live
-  mode**. Browsers only allow camera access on secure pages (HTTPS or localhost); the plain http
-  addresses above work for upload mode and for watching, but the camera will be blocked there. The
-  certificate is self-signed and generated on first start by `run_live.sh`, so the browser shows a
-  certificate warning the first time: choose "Advanced" then "Proceed" (Chrome) or "Visit this
-  website" (Safari) once, after which the camera prompt appears normally. The certificate covers the
-  Tailscale name and both addresses above. (Tailscale Serve would give a warning-free address but
-  needs root on ai-gpu: `sudo tailscale serve --bg --https=443 http://127.0.0.1:7860` — if that is
-  ever run, https://ai-gpu-2.tail661a9e.ts.net works with no warning and the self-signed listener
-  is no longer needed.)
+- Camera-safe HTTPS (self-signed): https://ai-gpu-2.tail661a9e.ts.net:7861 — for live mode from a
+  phone or another computer. Browsers only allow camera access on secure pages (HTTPS or localhost);
+  the plain http addresses above work for upload mode and for watching, but the camera will be
+  blocked there. The certificate is self-signed and generated on first start by `run_live.sh`, so
+  the browser shows a certificate warning the first time: choose "Advanced" then "Proceed" (Chrome)
+  or "Visit this website" (Safari) once, after which the camera prompt appears normally. The
+  certificate covers the Tailscale name and both addresses above. (Tailscale Serve would give a
+  warning-free address but needs root on ai-gpu:
+  `sudo tailscale serve --bg --https=443 http://127.0.0.1:7860` — if that is ever run,
+  https://ai-gpu-2.tail661a9e.ts.net works with no warning and the self-signed listener is no
+  longer needed.)
+- Note: the LAN and Tailscale addresses also need ports 7860/7861 open in ai-gpu's own host
+  firewall (`/etc/nftables.conf`) and in the Proxmox firewall for the virtual machine; the Proxmox
+  side was opened 2026-12-16, the host firewall side is a short sudo step recorded in the build
+  report. Localhost on the desktop needs neither.
 
 Server log file: `/home/data/nvme1/wildtrack3d-live/server.log`. Sessions and outputs are stored under
 `/home/data/nvme1/wildtrack3d-live/runs/` (one folder per upload clip and per live session).
@@ -67,8 +75,11 @@ Server log file: `/home/data/nvme1/wildtrack3d-live/server.log`. Sessions and ou
   annotated video plays in the page (mask plus projected 3D box), the per-frame table fills, the top
   view draws the object paths, and the tracked video and the per-frame data (JSON) can be downloaded.
 - **Live mode**: press **Start camera** and allow the camera in your browser (this browser's camera is
-  the feed; the server machine has no camera). **Freeze frame and draw** captures a still: click two
-  corners for the box, or auto-detect from a text prompt. **Start tracking** begins the frame pump
+  the feed; the server machine has no camera of its own). A **camera selector** next to the button
+  lists every camera the browser can see (on the ai-gpu desktop that includes any USB camera passed
+  through to the virtual machine, such as the XIAO boards); it defaults to the first camera, and
+  picking another one restarts the feed on that camera. **Freeze frame and draw** captures a still:
+  click two corners for the box, or auto-detect from a text prompt. **Start tracking** begins the frame pump
   (about 2 frames per second). The original and annotated views sit side by side; the annotated view,
   presence score, centre readout, top view and per-frame table update as each chunk comes back.
   **Stop session** ends it and produces the session video and data downloads.

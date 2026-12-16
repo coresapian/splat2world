@@ -108,8 +108,11 @@
     <h2>Live mode (near-live, chunked)</h2>
     <div class="row">
       <button id="lv-camera">Start camera</button>
+      <select id="lv-camera-select" title="Camera device" style="background:#0d1218;color:#e8edf2;border:1px solid #2b3644;border-radius:8px;padding:9px 10px;font-size:14px;max-width:280px">
+        <option value="">Default camera (first found)</option>
+      </select>
       <button class="danger" id="lv-stop" disabled>Stop session</button>
-      <span class="hint" id="lv-state">Camera off. The camera comes from this browser; the server has no camera of its own.</span>
+      <span class="hint" id="lv-state">Camera off. The camera comes from this browser; the server has no camera of its own. On the ai-gpu desktop, open this page as http://localhost:7860 — localhost is a secure page, so the camera works there with no certificate.</span>
     </div>
     <div class="side2" style="margin-top:8px">
       <div>
@@ -379,18 +382,43 @@ $('up-video').addEventListener('timeupdate', () => {
 const lvRedraw = makeBoxDrawer($('lv-freeze'), $('lv-draw'), () => state.lvBox ? [state.lvBox] : [],
   b => { state.lvBox = b; }, () => { $('lv-start').disabled = !state.lvBox; });
 
-$('lv-camera').onclick = async () => {
+async function refreshCameras() {
   try {
-    state.stream = await navigator.mediaDevices.getUserMedia({video: {width: {ideal: 1280}, height: {ideal: 720}}, audio: false});
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === 'videoinput');
+    const sel = $('lv-camera-select');
+    const current = sel.value;
+    sel.innerHTML = '<option value="">Default camera (first found)</option>' +
+      cams.map((d, i) => `<option value="${d.deviceId}">${d.label || 'Camera ' + (i + 1)}</option>`).join('');
+    if (current) sel.value = current;
+    return cams.length;
+  } catch (e) { return 0; }
+}
+refreshCameras();
+if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+  navigator.mediaDevices.addEventListener('devicechange', refreshCameras);
+}
+
+$('lv-camera').onclick = async () => {
+  const deviceId = $('lv-camera-select').value;
+  const video = {width: {ideal: 1280}, height: {ideal: 720}};
+  if (deviceId) video.deviceId = {exact: deviceId};
+  try {
+    if (state.stream) state.stream.getTracks().forEach(t => t.stop());
+    state.stream = await navigator.mediaDevices.getUserMedia({video, audio: false});
   } catch (e) {
-    $('lv-state').textContent = 'Camera blocked: ' + e.message + ' — camera needs a secure page (the HTTPS Tailscale address) and your permission.';
+    $('lv-state').textContent = 'Camera blocked: ' + e.message + ' — on this desktop use http://localhost:7860 (a secure page); on other addresses use the HTTPS address on port 7861, and allow the camera when asked.';
     return;
   }
   $('lv-video').srcObject = state.stream;
   $('lv-freeze-btn').disabled = false;
-  $('lv-state').textContent = 'Camera on. Freeze a frame and draw the box.';
+  const n = await refreshCameras();
+  $('lv-state').textContent = `Camera on (${n} camera device${n === 1 ? '' : 's'} found). Freeze a frame and draw the box.`;
   connectWs();
 };
+$('lv-camera-select').addEventListener('change', () => {
+  if (state.stream) $('lv-camera').click();  // restart the stream on the newly picked camera
+});
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   state.ws = new WebSocket(`${proto}//${location.host}/ws/live`);
