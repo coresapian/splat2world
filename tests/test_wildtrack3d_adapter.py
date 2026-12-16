@@ -323,6 +323,21 @@ def test_forward_motion_mapper_option(tmp_path):
     assert float(value) == 1.0
 
 
+def test_normalize_undistorted_layout(tmp_path):
+    cfg = make_cfg(tmp_path)
+    sparse_root = orchestrator.undistorted_dir(cfg) / "sparse"
+    sparse_root.mkdir(parents=True)
+    (sparse_root / "cameras.bin").write_bytes(b"cam")
+    (sparse_root / "images.bin").write_bytes(b"img")
+    assert orchestrator.normalize_undistorted_sparse_layout(cfg) is True
+    target = orchestrator.undistorted_sparse_dir(cfg)
+    assert (target / "cameras.bin").read_bytes() == b"cam"
+    assert (target / "images.bin").read_bytes() == b"img"
+    assert not (sparse_root / "cameras.bin").exists()
+    # Already normalized: a second call changes nothing.
+    assert orchestrator.normalize_undistorted_sparse_layout(cfg) is False
+
+
 def test_wildtrack_cli(tmp_path):
     cfg, dry_run = orchestrator._parse_args(
         [

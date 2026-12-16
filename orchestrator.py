@@ -2161,6 +2161,39 @@ def count_colmap_registered_images(model_dir_path: Path) -> int:
     )
 
 
+def normalize_undistorted_sparse_layout(cfg: Config) -> bool:
+    """Put the undistorted model in the sparse/0 slot downstream reads.
+
+    COLMAP's image_undistorter writes its model in one of two layouts
+    for the same command: numbered (sparse/0/cameras.bin, ...) or flat
+    (sparse/cameras.bin, ...). Which one appears is not controlled by
+    any flag this pipeline passes; both were observed on the same
+    COLMAP build in consecutive runs. The FasterGS dataset loader and
+    this module's own path helpers read sparse/0 only, so a flat model
+    is moved into sparse/0 here. Returns True when files were moved.
+    A model already in sparse/0 is left untouched.
+    """
+    sparse_root = undistorted_dir(cfg) / "sparse"
+    target = undistorted_sparse_dir(cfg)
+    if (target / "cameras.bin").is_file() or (target / "cameras.txt").is_file():
+        return False
+    if not (sparse_root / "cameras.bin").is_file() and not (
+        sparse_root / "cameras.txt"
+    ).is_file():
+        raise FileNotFoundError(
+            f"COLMAP undistorter left no readable sparse model under {sparse_root}"
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(sparse_root.iterdir()):
+        if entry.is_file():
+            shutil.move(str(entry), str(target / entry.name))
+    print(
+        f"[colmap_image_undistorter] moved flat sparse model into {target}",
+        flush=True,
+    )
+    return True
+
+
 def select_largest_colmap_model(cfg: Config) -> dict:
     """Make the mapper's largest model the one downstream stages consume.
 
@@ -4140,6 +4173,14 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             # path, whose model is built into sparse/0 directly, is
             # unaffected.
             select_largest_colmap_model(cfg)
+        if stage == "colmap_image_undistorter":
+            # The undistorter may write its model flat under sparse/
+            # instead of sparse/0; normalize it into the slot every
+            # later stage consumes (see
+            # normalize_undistorted_sparse_layout). The dvlt-refined
+            # path runs the same undistorter stage, so it is covered
+            # too.
+            normalize_undistorted_sparse_layout(cfg)
 
     # Export: the trained splat and the TSDF mesh move into the output layout.
     for source, target, label in (
