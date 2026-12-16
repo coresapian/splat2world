@@ -139,6 +139,22 @@ def test_warp_identity_for_same_camera():
     assert (warped == mask).all()
 
 
+def test_warp_between_different_canvas_sizes():
+    # COLMAP's undistorter expands the canvas slightly; a mask feature
+    # at the source principal point must land at the target principal
+    # point even when the two images differ in size.
+    source = {"model": "PINHOLE", "width": 100, "height": 100,
+              "params": np.array([100.0, 100.0, 50.0, 50.0])}
+    target = {"model": "PINHOLE", "width": 104, "height": 102,
+              "params": np.array([100.0, 100.0, 52.0, 51.0])}
+    mask = np.zeros((100, 100), dtype=bool)
+    mask[49:52, 49:52] = True
+    warped = adapter.warp_mask(mask, source, target)
+    assert warped.shape == (102, 104)
+    assert warped[51, 52]
+    assert warped.sum() >= 9
+
+
 def test_warp_radial_distortion_moves_offcentre_point_outward():
     source = {"model": "SIMPLE_RADIAL", "width": 100, "height": 100, "params": np.array([100.0, 50.0, 50.0, 0.2])}
     target = pinhole_camera()

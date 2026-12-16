@@ -444,20 +444,18 @@ def distort_normalised(camera: dict, x: np.ndarray, y: np.ndarray) -> tuple[np.n
 def warp_mask(source_mask: np.ndarray, source_camera: dict, target_camera: dict) -> np.ndarray:
     """Warp a boolean mask from the source camera's images into the target camera's.
 
-    Both cameras must share the image size (COLMAP's image undistorter
-    keeps it). For every target pixel: normalised coordinates from the
-    target camera, distortion from the source camera, projection with
-    the source camera, nearest-neighbour sample.
+    The two cameras may have different image sizes: COLMAP's image
+    undistorter slightly expands the canvas (a 1920x1080 frame came out
+    as 1931x1081). For every target pixel: normalised coordinates from
+    the target camera, distortion from the source camera, projection
+    with the source camera, nearest-neighbour sample of the source mask.
     """
-    if (source_camera["width"], source_camera["height"]) != (
-        target_camera["width"],
-        target_camera["height"],
-    ):
+    if source_mask.shape != (source_camera["height"], source_camera["width"]):
         raise ValueError(
-            "mask warping needs equal image sizes, got "
-            f"{source_camera['width']}x{source_camera['height']} -> "
-            f"{target_camera['width']}x{target_camera['height']}"
+            f"source mask shape {source_mask.shape} does not match the source "
+            f"camera's {source_camera['width']}x{source_camera['height']} image"
         )
+    sw, sh = source_camera["width"], source_camera["height"]
     width, height = target_camera["width"], target_camera["height"]
     tfx, tfy, tcx, tcy = camera_intrinsics(target_camera)
     sfx, sfy, scx, scy = camera_intrinsics(source_camera)
@@ -467,7 +465,7 @@ def warp_mask(source_mask: np.ndarray, source_camera: dict, target_camera: dict)
     xd, yd = distort_normalised(source_camera, x, y)
     u = np.round(sfx * xd + scx).astype(np.int64)
     v = np.round(sfy * yd + scy).astype(np.int64)
-    valid = (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    valid = (u >= 0) & (u < sw) & (v >= 0) & (v < sh)
     warped = np.zeros((height, width), dtype=bool)
     warped[valid] = source_mask[v[valid], u[valid]]
     return warped
