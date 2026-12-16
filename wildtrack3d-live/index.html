@@ -111,6 +111,7 @@
       <select id="lv-camera-select" title="Camera device" style="background:#0d1218;color:#e8edf2;border:1px solid #2b3644;border-radius:8px;padding:9px 10px;font-size:14px;max-width:280px">
         <option value="">Default camera (first found)</option>
       </select>
+      <button id="lv-rescan">Rescan cameras</button>
       <button class="danger" id="lv-stop" disabled>Stop session</button>
       <span class="hint" id="lv-state">Camera off. The camera comes from this browser; the server has no camera of its own. On the ai-gpu desktop, open this page as http://localhost:7860 — localhost is a secure page, so the camera works there with no certificate.</span>
     </div>
@@ -388,8 +389,17 @@ async function refreshCameras() {
     const cams = devices.filter(d => d.kind === 'videoinput');
     const sel = $('lv-camera-select');
     const current = sel.value;
+    const base = cams.map((d, i) => d.label || 'Camera ' + (i + 1));
+    const counts = {};
+    base.forEach(l => counts[l] = (counts[l] || 0) + 1);
+    const seen = {};
+    const names = base.map(l => {
+      if (counts[l] < 2) return l;
+      seen[l] = (seen[l] || 0) + 1;
+      return `${l} — number ${seen[l]} of ${counts[l]} (same model, tell them apart by position)`;
+    });
     sel.innerHTML = '<option value="">Default camera (first found)</option>' +
-      cams.map((d, i) => `<option value="${d.deviceId}">${d.label || 'Camera ' + (i + 1)}</option>`).join('');
+      cams.map((d, i) => `<option value="${d.deviceId}">${names[i]}</option>`).join('');
     if (current) sel.value = current;
     return cams.length;
   } catch (e) { return 0; }
@@ -398,6 +408,10 @@ refreshCameras();
 if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
   navigator.mediaDevices.addEventListener('devicechange', refreshCameras);
 }
+$('lv-rescan').onclick = async () => {
+  const n = await refreshCameras();
+  $('lv-state').textContent = `Camera list refreshed: ${n} camera device${n === 1 ? '' : 's'} found. Pick one in the list, then Start camera. A camera plugged in after this page loaded appears here (the list also refreshes itself when devices change).`;
+};
 
 $('lv-camera').onclick = async () => {
   const deviceId = $('lv-camera-select').value;
