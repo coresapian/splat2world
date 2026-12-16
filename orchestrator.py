@@ -225,6 +225,12 @@ class Config:
     wildtrack_min_views: int = 3
     wildtrack_min_fraction: float = 0.6
     wildtrack_band_margin: float = 0.3
+    # COLMAP mapper initial-pair forward-motion limit override. None
+    # keeps COLMAP's own default (0.95). Forward-walking clips whose
+    # moving people are masked out can fail the mapper with 'no
+    # initial pair' under the default, because the remaining static
+    # features move almost purely forward; 1.0 allows those pairs.
+    colmap_init_max_forward_motion: float | None = None
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -298,6 +304,13 @@ class Config:
         if self.wildtrack_band_margin < 0.0:
             raise ValueError(
                 f"wildtrack_band_margin must be zero or positive, got {self.wildtrack_band_margin!r}"
+            )
+        if self.colmap_init_max_forward_motion is not None and not (
+            0.0 < self.colmap_init_max_forward_motion <= 1.0
+        ):
+            raise ValueError(
+                "colmap_init_max_forward_motion must be in the range (0, 1], "
+                f"got {self.colmap_init_max_forward_motion!r}"
             )
         if self.pose_source not in ("dvlt-refined", "colmap"):
             raise ValueError(
@@ -1198,19 +1211,25 @@ def build_colmap_commands(cfg: Config) -> list[list[str]]:
         # COLMAP extracts no features there, so the objects never enter
         # the sparse point cloud that seeds training.
         extractor += ["--ImageReader.mask_path", str(wildtrack_masks_colmap_dir(cfg))]
+    mapper = [
+        cfg.colmap_bin,
+        "mapper",
+        "--database_path",
+        db,
+        "--image_path",
+        images,
+        "--output_path",
+        str(sparse_dir(cfg)),
+    ]
+    if cfg.colmap_init_max_forward_motion is not None:
+        mapper += [
+            "--Mapper.init_max_forward_motion",
+            str(cfg.colmap_init_max_forward_motion),
+        ]
     return [
         extractor,
         matcher_cmd,
-        [
-            cfg.colmap_bin,
-            "mapper",
-            "--database_path",
-            db,
-            "--image_path",
-            images,
-            "--output_path",
-            str(sparse_dir(cfg)),
-        ],
+        mapper,
     ]
 
 
@@ -4285,6 +4304,19 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--wildtrack-min-views", type=int, default=3)
     parser.add_argument("--wildtrack-min-fraction", type=float, default=0.6)
     parser.add_argument("--wildtrack-band-margin", type=float, default=0.3)
+    parser.add_argument(
+        "--colmap-init-max-forward-motion",
+        type=float,
+        default=None,
+        help=(
+            "Passed through to COLMAP's mapper as "
+            "--Mapper.init_max_forward_motion (default: COLMAP's own "
+            "default). Forward-walking clips whose moving people are "
+            "masked out can fail with 'no initial pair' under the "
+            "default, because the remaining static features move almost "
+            "purely forward; 1.0 allows those pairs."
+        ),
+    )
     parser.add_argument("--segment", action="store_true")
     parser.add_argument("--vcar-dir", type=Path, default=None)
     parser.add_argument("--vcar-config", type=Path, default=None)
@@ -4343,6 +4375,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         wildtrack_min_views=args.wildtrack_min_views,
         wildtrack_min_fraction=args.wildtrack_min_fraction,
         wildtrack_band_margin=args.wildtrack_band_margin,
+        colmap_init_max_forward_motion=args.colmap_init_max_forward_motion,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,

@@ -305,9 +305,22 @@ def test_wildtrack_validation(tmp_path):
         make_cfg(tmp_path, wildtrack_min_views=0)
     with pytest.raises(ValueError):
         make_cfg(tmp_path, wildtrack_band_margin=-0.1)
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, colmap_init_max_forward_motion=0.0)
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, colmap_init_max_forward_motion=1.5)
     cfg = make_cfg(tmp_path, wildtrack_enabled=True)
     with pytest.raises(ValueError):
         orchestrator._require_wildtrack_settings(cfg)
+
+
+def test_forward_motion_mapper_option(tmp_path):
+    default_mapper = build_colmap_commands(make_cfg(tmp_path))[2]
+    assert "--Mapper.init_max_forward_motion" not in default_mapper
+    cfg = make_cfg(tmp_path, colmap_init_max_forward_motion=1.0)
+    mapper = build_colmap_commands(cfg)[2]
+    value = mapper[mapper.index("--Mapper.init_max_forward_motion") + 1]
+    assert float(value) == 1.0
 
 
 def test_wildtrack_cli(tmp_path):
