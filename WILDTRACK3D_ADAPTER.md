@@ -16,8 +16,9 @@ With `--wildtrack` passed, the orchestrator adds three stages:
    its dependencies) against the checkpoint named by
    `--wildtrack-checkpoint`. It detects the classes named by
    `--wildtrack-prompts` (default `person,construction worker,vehicle`)
-   on the first extracted frame, removes duplicate detections, and
-   tracks every remaining object through every frame. Outputs, in the
+   on the first extracted frame, removes duplicate detections, drops
+   any detection under `--wildtrack-min-box-score` when that option is
+   set, and tracks every remaining object through every frame. Outputs, in the
    run's `wildtrack/` working folder:
    - `masks_colmap/<image>.png`: white = usable pixels, black = tracked
      dynamic object.
@@ -95,8 +96,92 @@ way to judge whether the model's depth is behaving on a new scene.
 
 ## Measured behaviour
 
-Measured on the construction walkthrough proof runs (see the run report
-in the pull request for this branch): tracking at the pipeline's default
-2 frames per second on a 16 second 1080p clip took 17.4 seconds for 32
-frames at 1.84 frames per second and 9,153 MiB of graphics card memory,
-with the tracked worker's presence score never below 0.9995.
+All numbers from the paired proof runs of 2026-12-16 on the Pexels
+construction walkthrough clip 5423610 (16 seconds, 1920x1080, camera
+walking behind a worker through a cinder-block interior), run on an
+RTX 4060 Ti: one baseline pipeline run and one `--wildtrack` run, both
+at the pipeline defaults (2 frames per second extraction, sequential
+matching, 7,000 training iterations).
+
+Tracking cost and mask quality, one worker:
+
+| Sampling | Frames | Track time | Rate | Peak graphics memory | Presence score, minimum | Mean overlap of neighbouring masks | Tracked box versus fresh detection, overlap |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2 frames per second | 32 | 18.4 s | 1.74 per second | 7,738 MiB | 0.9996 | 0.905 | 0.87 to 0.98 |
+| 6 frames per second | 96 | 56.5 s | 1.70 per second | 7,738 MiB | 0.9996 | 0.961 | 0.88 to 0.99 |
+| 15 frames per second | 240 | 145.6 s | 1.65 per second | 7,738 MiB | 0.9995 | 0.982 | 0.88 to 0.99 |
+
+Memory does not grow with frame count and the rate is flat, so cost
+scales linearly: a 10 minute walkthrough costs about 12 minutes of
+tracking at the pipeline's 2 frames per second, about 91 minutes at
+15. Masks get smoother, not worse, at higher frame counts.
+
+Poses and geometry. Masking removed 35 percent of frame-0 keypoints
+(4,253 to 2,963; every remaining keypoint verified inside the usable
+mask area, which also confirms the mask polarity COLMAP expects). The
+masked reconstruction registered all 32 images with 3,117 points at
+0.858 pixels mean reprojection error, against the baseline's 3,404
+points at 0.884 pixels. Points sitting on the tracked people: 322 of
+the baseline's 3,404 sparse points had a majority of their observations
+on a person; the masked model had 0. One mapper setting matters here:
+with the people masked out, the remaining features move almost purely
+forward, and COLMAP's mapper rejected every initial pair under its
+default forward-motion limit (0.95). The run used
+`--colmap-init-max-forward-motion 1.0`; with exhaustive matching the
+masked model reached 4,048 points.
+
+Pruning and rendering. The prune step removed 35,064 of 189,842
+Gaussians (18.5 percent): 22,764 belonging to the worker and 12,300 to
+seven spurious "vehicle" tracks (see the score floor below). Running
+the same classification on the pruned splat finds 0 Gaussians left
+that satisfy the rule. The baseline splat carries 18,046 Gaussians on
+the tracked objects (13,300 on the worker alone). The worker's own
+splat was cut out as an isolation file of 22,764 Gaussians. Render
+quality on the pixels outside every mask, peak signal-to-noise ratio
+averaged over the 32 views: baseline splat 33.4 decibels, wildtrack
+splat before pruning 32.6, after pruning 29.7 (worker-only pruning
+30.0, so about 0.3 of the drop is the spurious tracks and the rest is
+the worker's own footprint: Gaussians at the mask boundary and the
+floor inside the depth band). On this clip the worker stands in the
+same doorway for much of the walk, so the wall behind him is barely
+observed in any frame and the pruned render still shows a dark
+person-shaped hole there; removal is exact, but no method can invent
+background the camera never saw. Scenes where the camera sees the
+space empty in other frames fill in from real observations.
+
+Depth as a prior: proven, stronger than expected. Against the masked
+run's own sparse model (23,781 point observations), the model's depth
+and the COLMAP depth correlate at 0.98; after one median scale
+alignment (4.73 COLMAP units per metre here) the median relative error
+is 2.3 percent and 98.2 percent of points fall within 25 percent. The
+depth is a solid prior and a reliable scale bridge, which is what the
+prune step's depth bands rely on.
+
+Metric sizes as a scale reference: usable only with a detection-score
+floor. Door openings measured across 37 per-frame detections averaged
+2.09 metres high with a standard deviation of 0.35; keeping only
+detections scoring 1.0 or more leaves 4 detections at 2.05 metres with
+a standard deviation of 0.035, within 1 percent of the standard 2.03
+metre door height (the standard size is an assumption, not a survey of
+this building). The "traffic cone" prompt was not a usable test on
+this footage: the clip contains no standard cones, and the prompt also
+fired on a hard hat and a tool handle; its two genuine detections were
+delineator posts, measured at 1.04 and 1.19 metres, inside the usual
+0.91 to 1.22 metre range for such posts. The tracked worker's height
+(median 1.41 metres) is not evidence either way, because his legs
+leave the bottom of the frame.
+
+Detection scores separate real objects from spurious ones in every
+test: the worker scored 1.25, the door 1.11, the delineator posts 0.74
+and 0.90, while every spurious track or detection scored 0.54 or less.
+`--wildtrack-min-box-score 0.6` reduces this clip's tracked objects
+from 8 to exactly the 1 real worker. The default stays 0 (keep
+everything) because the score scale is the model's own and other
+scenes may score real objects lower; 0.6 is the measured
+recommendation for construction footage.
+
+Multi-object cost: tracking 8 objects took the same time as tracking
+1 (18.6 versus 18.4 seconds for the same 32 frames); the model
+processes the clip once and per-object state is small. The cost of
+extra objects is not time, it is the damage spurious tracks do, which
+the score floor controls.
