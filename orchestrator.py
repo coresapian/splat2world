@@ -201,6 +201,41 @@ class Config:
     vcar_config: Path | None = None
     vcar_data_root: Path | None = None
     vcar_api_url: str = "http://localhost:8000"
+    # WildTrack3D dynamic-object stage settings (only used when
+    # wildtrack_enabled). The stage tracks the prompted object classes
+    # through the extracted frames with WildTrack3D (run by
+    # wildtrack_python_bin, a Python with the wilddet3d package and its
+    # dependencies, against wildtrack_checkpoint), feeds the masks to
+    # COLMAP feature extraction so tracked objects never enter the
+    # sparse point cloud, warps the masks into the undistorted scene,
+    # and after training prunes the Gaussians that belong to the tracked
+    # objects from the exported splat, writing each object on its own as
+    # an isolated splat. wildtrack_min_views / wildtrack_min_fraction
+    # are the pruning rule: a Gaussian is dynamic when it belongs to a
+    # tracked object (inside its mask and its tracked depth band) in at
+    # least that many views and at least that fraction of the views
+    # where it projects inside the image. wildtrack_band_margin widens
+    # each tracked depth band by that many metres on both sides.
+    wildtrack_enabled: bool = False
+    wildtrack_python_bin: str = "python"
+    wildtrack_checkpoint: Path | None = None
+    wildtrack_src: Path | None = None
+    wildtrack_script: Path | None = None
+    wildtrack_prompts: str = "person,construction worker,vehicle"
+    wildtrack_min_views: int = 3
+    wildtrack_min_fraction: float = 0.6
+    wildtrack_band_margin: float = 0.3
+    # Frame-0 detections under this score are not tracked. Measured
+    # on construction footage: the real worker scored 1.25 while
+    # every spurious track scored 0.54 or less, so about 0.6
+    # separates them. The default is 0.6; 0.0 keeps every detection.
+    wildtrack_min_box_score: float = 0.6
+    # COLMAP mapper initial-pair forward-motion limit override. None
+    # keeps COLMAP's own default (0.95). Forward-walking clips whose
+    # moving people are masked out can fail the mapper with 'no
+    # initial pair' under the default, because the remaining static
+    # features move almost purely forward; 1.0 allows those pairs.
+    colmap_init_max_forward_motion: float | None = None
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -254,6 +289,38 @@ class Config:
             self.dvlt_weights = Path(self.dvlt_weights)
         if self.dvlt_src is not None:
             self.dvlt_src = Path(self.dvlt_src)
+        if self.wildtrack_script is None:
+            self.wildtrack_script = Path(__file__).with_name("wildtrack3d_adapter.py")
+        else:
+            self.wildtrack_script = Path(self.wildtrack_script)
+        if self.wildtrack_checkpoint is not None:
+            self.wildtrack_checkpoint = Path(self.wildtrack_checkpoint)
+        if self.wildtrack_src is not None:
+            self.wildtrack_src = Path(self.wildtrack_src)
+        if self.wildtrack_min_views < 1:
+            raise ValueError(
+                f"wildtrack_min_views must be at least 1, got {self.wildtrack_min_views!r}"
+            )
+        if not 0.0 < self.wildtrack_min_fraction <= 1.0:
+            raise ValueError(
+                "wildtrack_min_fraction must be in (0, 1], "
+                f"got {self.wildtrack_min_fraction!r}"
+            )
+        if self.wildtrack_band_margin < 0.0:
+            raise ValueError(
+                f"wildtrack_band_margin must be zero or positive, got {self.wildtrack_band_margin!r}"
+            )
+        if self.wildtrack_min_box_score < 0.0:
+            raise ValueError(
+                f"wildtrack_min_box_score must be zero or positive, got {self.wildtrack_min_box_score!r}"
+            )
+        if self.colmap_init_max_forward_motion is not None and not (
+            0.0 < self.colmap_init_max_forward_motion <= 1.0
+        ):
+            raise ValueError(
+                "colmap_init_max_forward_motion must be in the range (0, 1], "
+                f"got {self.colmap_init_max_forward_motion!r}"
+            )
         if self.pose_source not in ("dvlt-refined", "colmap"):
             raise ValueError(
                 f"pose_source must be 'dvlt-refined' or 'colmap', "
@@ -1036,6 +1103,56 @@ def segmentation_summary_out_path(cfg: Config) -> Path:
     return segmentation_out_dir(cfg) / "lerf_ovs_summary.csv"
 
 
+def wildtrack_dir(cfg: Config) -> Path:
+    """WildTrack3D stage working directory: tracks, masks, depth maps."""
+    return cfg.work_dir / "wildtrack"
+
+
+def wildtrack_tracks_path(cfg: Config) -> Path:
+    """tracks.json written by the WildTrack3D track stage."""
+    return wildtrack_dir(cfg) / "tracks.json"
+
+
+def wildtrack_masks_colmap_dir(cfg: Config) -> Path:
+    """COLMAP feature-extraction masks (white = usable, black = dynamic)."""
+    return wildtrack_dir(cfg) / "masks_colmap"
+
+
+def wildtrack_masks_by_object_dir(cfg: Config) -> Path:
+    """Per-object masks in the original frames, one folder per object."""
+    return wildtrack_dir(cfg) / "masks_by_object"
+
+
+def wildtrack_masks_warped_dir(cfg: Config) -> Path:
+    """Per-object masks warped into the undistorted scene's frames."""
+    return wildtrack_dir(cfg) / "masks_warped"
+
+
+def wildtrack_depth_dir(cfg: Config) -> Path:
+    """Per-frame WildTrack3D metric depth maps (.npy)."""
+    return wildtrack_dir(cfg) / "depth"
+
+
+def wildtrack_out_dir(cfg: Config) -> Path:
+    """WildTrack3D outputs in the output layout: pruned splat, isolations, report."""
+    return cfg.output_dir / "wildtrack"
+
+
+def wildtrack_pruned_out_path(cfg: Config) -> Path:
+    """The trained splat with tracked dynamic Gaussians removed."""
+    return wildtrack_out_dir(cfg) / "scene_pruned.ply"
+
+
+def wildtrack_isolation_dir(cfg: Config) -> Path:
+    """One isolated splat per tracked object."""
+    return wildtrack_out_dir(cfg) / "isolation"
+
+
+def wildtrack_prune_report_path(cfg: Config) -> Path:
+    """Prune/isolation counts written by the prune stage."""
+    return wildtrack_out_dir(cfg) / "prune_report.json"
+
+
 def metadata_path(cfg: Config) -> Path:
     return cfg.output_dir / "metadata.json"
 
@@ -1088,28 +1205,40 @@ def build_colmap_commands(cfg: Config) -> list[list[str]]:
         raise ValueError(
             f"unknown matcher {cfg.matcher!r}: expected 'sequential' or 'exhaustive'"
         )
+    extractor = [
+        cfg.colmap_bin,
+        "feature_extractor",
+        "--database_path",
+        db,
+        "--image_path",
+        images,
+        "--ImageReader.single_camera",
+        "1",
+    ]
+    if cfg.wildtrack_enabled:
+        # Black pixels in these masks are the tracked dynamic objects;
+        # COLMAP extracts no features there, so the objects never enter
+        # the sparse point cloud that seeds training.
+        extractor += ["--ImageReader.mask_path", str(wildtrack_masks_colmap_dir(cfg))]
+    mapper = [
+        cfg.colmap_bin,
+        "mapper",
+        "--database_path",
+        db,
+        "--image_path",
+        images,
+        "--output_path",
+        str(sparse_dir(cfg)),
+    ]
+    if cfg.colmap_init_max_forward_motion is not None:
+        mapper += [
+            "--Mapper.init_max_forward_motion",
+            str(cfg.colmap_init_max_forward_motion),
+        ]
     return [
-        [
-            cfg.colmap_bin,
-            "feature_extractor",
-            "--database_path",
-            db,
-            "--image_path",
-            images,
-            "--ImageReader.single_camera",
-            "1",
-        ],
+        extractor,
         matcher_cmd,
-        [
-            cfg.colmap_bin,
-            "mapper",
-            "--database_path",
-            db,
-            "--image_path",
-            images,
-            "--output_path",
-            str(sparse_dir(cfg)),
-        ],
+        mapper,
     ]
 
 
@@ -1182,6 +1311,83 @@ def build_dvlt_commands(cfg: Config) -> list[tuple[str, list[str], Path | None]]
         ("colmap_exhaustive_matcher", matcher, None),
         ("dvlt_build_input", build_input, None),
         ("dvlt_refine", refine, None),
+    ]
+
+
+def build_wildtrack_track_command(cfg: Config) -> list[str]:
+    """WildTrack3D track stage: detect the prompted classes on frame 0
+    of the extracted frames and track them through every frame, writing
+    masks, tracks and depth maps into the wildtrack working directory.
+    Runs the adapter with the WildTrack3D Python (the model lives in its
+    own environment, like DVLT)."""
+    command = [
+        cfg.wildtrack_python_bin,
+        str(cfg.wildtrack_script),
+        "track",
+        "--images",
+        str(images_dir(cfg)),
+        "--out",
+        str(wildtrack_dir(cfg)),
+        "--checkpoint",
+        str(cfg.wildtrack_checkpoint) if cfg.wildtrack_checkpoint is not None else "<wildtrack-checkpoint>",
+        "--prompts",
+        cfg.wildtrack_prompts,
+        "--fps",
+        str(cfg.fps),
+    ]
+    if cfg.wildtrack_src is not None:
+        command += ["--wildtrack-src", str(cfg.wildtrack_src)]
+    command += ["--min-box-score", str(cfg.wildtrack_min_box_score)]
+    return command
+
+
+def build_wildtrack_warp_command(cfg: Config) -> list[str]:
+    """Warp the per-object masks into the undistorted scene's frames,
+    using the original and undistorted COLMAP models' cameras."""
+    return [
+        cfg.python_bin,
+        str(cfg.wildtrack_script),
+        "warp-masks",
+        "--model-original",
+        str(sparse_model_dir(cfg)),
+        "--model-undistorted",
+        str(undistorted_sparse_dir(cfg)),
+        "--masks-in",
+        str(wildtrack_masks_by_object_dir(cfg)),
+        "--masks-out",
+        str(wildtrack_masks_warped_dir(cfg)),
+    ]
+
+
+def build_wildtrack_prune_command(cfg: Config) -> list[str]:
+    """Prune tracked dynamic Gaussians from the exported splat and
+    write each tracked object as an isolated splat."""
+    return [
+        cfg.python_bin,
+        str(cfg.wildtrack_script),
+        "prune",
+        "--splat",
+        str(splat_out_path(cfg)),
+        "--model",
+        str(undistorted_sparse_dir(cfg)),
+        "--masks-dir",
+        str(wildtrack_masks_warped_dir(cfg)),
+        "--tracks",
+        str(wildtrack_tracks_path(cfg)),
+        "--pruned-out",
+        str(wildtrack_pruned_out_path(cfg)),
+        "--isolation-dir",
+        str(wildtrack_isolation_dir(cfg)),
+        "--report",
+        str(wildtrack_prune_report_path(cfg)),
+        "--min-views",
+        str(cfg.wildtrack_min_views),
+        "--min-fraction",
+        str(cfg.wildtrack_min_fraction),
+        "--band-margin",
+        str(cfg.wildtrack_band_margin),
+        "--depth-dir",
+        str(wildtrack_depth_dir(cfg)),
     ]
 
 
@@ -1299,6 +1505,15 @@ def build_collision_command(cfg: Config) -> list[str]:
         cfg.collision_mesh,
         str(voxel_out_path(cfg)),
     ]
+
+
+def _require_wildtrack_settings(cfg: Config) -> None:
+    """The WildTrack3D stage needs its checkpoint named; fail early."""
+    if cfg.wildtrack_checkpoint is None:
+        raise ValueError(
+            "wildtrack_checkpoint is required when the WildTrack3D stage "
+            "is enabled (--wildtrack-checkpoint)"
+        )
 
 
 def _require_vcar_settings(cfg: Config) -> None:
@@ -1529,6 +1744,23 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             f"required tool not found: TSDF mesh script "
             f"(looked for {cfg.tsdf_script})"
         )
+    if cfg.wildtrack_enabled:
+        _require_wildtrack_settings(cfg)
+        if shutil.which(cfg.wildtrack_python_bin) is None:
+            raise FileNotFoundError(
+                f"required tool not found: Python (for the WildTrack3D "
+                f"track stage) (looked for {cfg.wildtrack_python_bin!r} on PATH)"
+            )
+        if not cfg.wildtrack_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: WildTrack3D adapter script "
+                f"(looked for {cfg.wildtrack_script})"
+            )
+        if not cfg.wildtrack_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: WildTrack3D checkpoint "
+                f"(looked for {cfg.wildtrack_checkpoint})"
+            )
     if cfg.segment:
         _require_vcar_settings(cfg)
         for script in ("eval_utils/run_lerf_ovs.py", "sam3_segment_api.py"):
@@ -1937,6 +2169,39 @@ def count_colmap_registered_images(model_dir_path: Path) -> int:
     raise FileNotFoundError(
         f"COLMAP sparse model has neither images.bin nor images.txt: {model_dir_path}"
     )
+
+
+def normalize_undistorted_sparse_layout(cfg: Config) -> bool:
+    """Put the undistorted model in the sparse/0 slot downstream reads.
+
+    COLMAP's image_undistorter writes its model in one of two layouts
+    for the same command: numbered (sparse/0/cameras.bin, ...) or flat
+    (sparse/cameras.bin, ...). Which one appears is not controlled by
+    any flag this pipeline passes; both were observed on the same
+    COLMAP build in consecutive runs. The FasterGS dataset loader and
+    this module's own path helpers read sparse/0 only, so a flat model
+    is moved into sparse/0 here. Returns True when files were moved.
+    A model already in sparse/0 is left untouched.
+    """
+    sparse_root = undistorted_dir(cfg) / "sparse"
+    target = undistorted_sparse_dir(cfg)
+    if (target / "cameras.bin").is_file() or (target / "cameras.txt").is_file():
+        return False
+    if not (sparse_root / "cameras.bin").is_file() and not (
+        sparse_root / "cameras.txt"
+    ).is_file():
+        raise FileNotFoundError(
+            f"COLMAP undistorter left no readable sparse model under {sparse_root}"
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(sparse_root.iterdir()):
+        if entry.is_file():
+            shutil.move(str(entry), str(target / entry.name))
+    print(
+        f"[colmap_image_undistorter] moved flat sparse model into {target}",
+        flush=True,
+    )
+    return True
 
 
 def select_largest_colmap_model(cfg: Config) -> dict:
@@ -2589,6 +2854,10 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
     stages: list[tuple[str, list[str], Path | None]] = []
     if input_kind == "video":
         stages.append(("frame_extract", build_frame_extract_command(cfg), None))
+    if cfg.wildtrack_enabled:
+        # Tracking runs on the extracted frames, before poses, so its
+        # masks can steer COLMAP feature extraction.
+        stages.append(("wildtrack_track", build_wildtrack_track_command(cfg), None))
     if cfg.pose_source == "dvlt-refined":
         stages.extend(build_dvlt_commands(cfg))
     else:
@@ -2597,6 +2866,8 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
     stages.append(
         ("colmap_image_undistorter", build_undistort_command(cfg), None)
     )
+    if cfg.wildtrack_enabled:
+        stages.append(("wildtrack_warp_masks", build_wildtrack_warp_command(cfg), None))
     stages.append(("fastergs_train", build_train_command(cfg), cfg.nerficg_dir))
     stages.append(("tsdf_mesh", build_tsdf_command(cfg), None))
     if cfg.segment:
@@ -2709,6 +2980,7 @@ def _base_metadata(
     quality_checks: dict | None = None,
     mesh_cleanup: dict | None = None,
     counts: dict | None = None,
+    wildtrack: dict | None = None,
 ) -> dict:
     if vram is None:
         vram = _unavailable_vram(cfg, "monitoring not run")
@@ -2752,6 +3024,11 @@ def _base_metadata(
         "mesh_face_count": counts["mesh_face_count"],
         "mesh_cleanup": mesh_cleanup,
         "vram": vram,
+        **(
+            {"wildtrack": wildtrack if wildtrack is not None else {"status": "not run"}}
+            if cfg.wildtrack_enabled
+            else {}
+        ),
         "segmentation": _segmentation_metadata(cfg, segmentation_outputs),
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
@@ -3814,6 +4091,11 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
         _make_output_layout(cfg)
         print("dry run: no tools checked, no subprocesses run", flush=True)
         for stage, command, _cwd in planned:
+            if stage == "wildtrack_track" and cfg.wildtrack_enabled:
+                print(
+                    f"[wildtrack_prune] would run: {shlex.join(build_wildtrack_prune_command(cfg))}",
+                    flush=True,
+                )
             if stage == "collision":
                 print(
                     f"[mesh_to_glb] would run: convert {mesh_out_path(cfg)} "
@@ -3901,6 +4183,14 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             # path, whose model is built into sparse/0 directly, is
             # unaffected.
             select_largest_colmap_model(cfg)
+        if stage == "colmap_image_undistorter":
+            # The undistorter may write its model flat under sparse/
+            # instead of sparse/0; normalize it into the slot every
+            # later stage consumes (see
+            # normalize_undistorted_sparse_layout). The dvlt-refined
+            # path runs the same undistorter stage, so it is covered
+            # too.
+            normalize_undistorted_sparse_layout(cfg)
 
     # Export: the trained splat and the TSDF mesh move into the output layout.
     for source, target, label in (
@@ -3911,6 +4201,25 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
             raise RuntimeError(f"expected output missing after training: {label}: {source}")
         shutil.copy2(source, target)
         print(f"[export] {label}: {source} -> {target}", flush=True)
+
+    wildtrack_report: dict | None = None
+    if cfg.wildtrack_enabled:
+        durations["wildtrack_prune"] = _run(
+            "wildtrack_prune", build_wildtrack_prune_command(cfg), cwd=None
+        )
+        report_path = wildtrack_prune_report_path(cfg)
+        if not report_path.is_file():
+            raise RuntimeError(
+                f"expected output missing after wildtrack_prune stage: {report_path}"
+            )
+        wildtrack_report = json.loads(report_path.read_text(encoding="utf-8"))
+        wildtrack_report["tracks"] = str(wildtrack_tracks_path(cfg))
+        print(
+            f"[wildtrack_prune] {wildtrack_report['gaussians_dynamic']} of "
+            f"{wildtrack_report['gaussians_total']} Gaussians removed; "
+            f"pruned splat at {wildtrack_pruned_out_path(cfg)}",
+            flush=True,
+        )
 
     segmentation_outputs: list[str] = []
     if cfg.segment:
@@ -3984,7 +4293,7 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     quality_start = time.perf_counter()
     quality = run_quality_checks(cfg, mesh_cleanup=mesh_cleanup)
     durations["quality_checks"] = time.perf_counter() - quality_start
-    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg))
+    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), wildtrack=wildtrack_report)
     _write_metadata(cfg, metadata)
     ensure_quality_passed(quality)
     return metadata
@@ -4038,6 +4347,38 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--no-cleanup", action="store_true")
     parser.add_argument("--nvidia-smi-bin", default="nvidia-smi")
     parser.add_argument("--vram-poll-interval", type=float, default=1.0, dest="vram_poll_interval")
+    parser.add_argument("--wildtrack", action="store_true", dest="wildtrack_enabled")
+    parser.add_argument("--wildtrack-python-bin", default="python")
+    parser.add_argument("--wildtrack-checkpoint", type=Path, default=None)
+    parser.add_argument("--wildtrack-src", type=Path, default=None)
+    parser.add_argument("--wildtrack-prompts", default="person,construction worker,vehicle")
+    parser.add_argument("--wildtrack-min-views", type=int, default=3)
+    parser.add_argument("--wildtrack-min-fraction", type=float, default=0.6)
+    parser.add_argument("--wildtrack-band-margin", type=float, default=0.3)
+    parser.add_argument(
+        "--wildtrack-min-box-score",
+        type=float,
+        default=0.6,
+        help=(
+            "Frame-0 WildTrack3D detections under this score are not "
+            "tracked (default: 0.6; 0 keeps all). 0.6 separated real "
+            "objects from spurious ones in construction-footage "
+            "measurements."
+        ),
+    )
+    parser.add_argument(
+        "--colmap-init-max-forward-motion",
+        type=float,
+        default=None,
+        help=(
+            "Passed through to COLMAP's mapper as "
+            "--Mapper.init_max_forward_motion (default: COLMAP's own "
+            "default). Forward-walking clips whose moving people are "
+            "masked out can fail with 'no initial pair' under the "
+            "default, because the remaining static features move almost "
+            "purely forward; 1.0 allows those pairs."
+        ),
+    )
     parser.add_argument("--segment", action="store_true")
     parser.add_argument("--vcar-dir", type=Path, default=None)
     parser.add_argument("--vcar-config", type=Path, default=None)
@@ -4088,6 +4429,16 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         nvidia_smi_bin=args.nvidia_smi_bin,
         vram_poll_interval_seconds=args.vram_poll_interval,
         segment=args.segment,
+        wildtrack_enabled=args.wildtrack_enabled,
+        wildtrack_python_bin=args.wildtrack_python_bin,
+        wildtrack_checkpoint=args.wildtrack_checkpoint,
+        wildtrack_src=args.wildtrack_src,
+        wildtrack_prompts=args.wildtrack_prompts,
+        wildtrack_min_views=args.wildtrack_min_views,
+        wildtrack_min_fraction=args.wildtrack_min_fraction,
+        wildtrack_band_margin=args.wildtrack_band_margin,
+        wildtrack_min_box_score=args.wildtrack_min_box_score,
+        colmap_init_max_forward_motion=args.colmap_init_max_forward_motion,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,
