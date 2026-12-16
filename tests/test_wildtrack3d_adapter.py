@@ -647,3 +647,43 @@ def test_analyse_command(tmp_path):
     assert obj["dims_m"]["height"]["mean"] == 1.5
     assert obj["centre_jitter"]["n_steps"] == 3
     assert 0.0 < obj["neighbour_mask_iou"]["mean"] < 1.0
+
+
+def test_export_boxes_command(tmp_path):
+    import json as _json
+    model = tmp_path / "model"
+    model.mkdir()
+    write_cameras_bin(model / "cameras.bin", {1: ("PINHOLE", 1920, 1080, [1000.0, 1000.0, 960.0, 540.0])})
+    write_images_bin(model / "images.bin", [
+        {"id": 1, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000001.jpg", "points": []},
+        {"id": 2, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000002.jpg", "points": []},
+    ])
+    frames = [
+        {"frame_index": i, "image": f"frame_{i + 1:06d}.jpg", "score": 1.1,
+         "center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6], "rotation": np.eye(3).tolist(),
+         "mask_px": 100}
+        for i in range(2)
+    ]
+    tracks = {"n_frames": 2, "objects": [
+        {"index": 0, "prompt_box": {"prompt": "person"}, "start_frame": 0, "frames": frames}]}
+    tracks_path = tmp_path / "tracks.json"
+    tracks_path.write_text(_json.dumps(tracks))
+    out = tmp_path / "boxes.json"
+    ply = tmp_path / "boxes.ply"
+    assert adapter.main(["export-boxes", "--tracks", str(tracks_path), "--model", str(model),
+                         "--out", str(out), "--ply", str(ply)]) == 0
+    payload = _json.loads(out.read_text())
+    assert payload["depth_scale"]["estimated"] is False
+    obj = payload["objects"][0]
+    # Identity pose, scale 1: centre (0,0,2), corners at centre +- dims/2.
+    assert np.allclose(obj["center_world"], [0.0, 0.0, 2.0])
+    corners = np.asarray(obj["corners_world"])
+    assert np.allclose(corners.min(axis=0), [-0.25, -0.75, 1.7])
+    assert np.allclose(corners.max(axis=0), [0.25, 0.75, 2.3])
+    assert len(obj["edges"]) == 12
+    for a, b in obj["edges"]:  # every edge joins corners differing on one axis
+        diff = np.abs(corners[a] - corners[b])
+        assert (diff > 1e-9).sum() == 1
+    assert "element vertex 8" in ply.read_text()

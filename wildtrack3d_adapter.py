@@ -1558,6 +1558,142 @@ def cmd_analyse(args: argparse.Namespace) -> int:
     return 0
 
 
+BOX_EDGES = [
+    (0, 1), (0, 2), (0, 4), (1, 3), (1, 5), (2, 3),
+    (2, 6), (3, 7), (4, 5), (4, 6), (5, 7), (6, 7),
+]
+# Corner order is (sx, sy, sz) with each sign bit in turn:
+# index = (sx>0) + 2*(sy>0) + 4*(sz>0). Edges join corners that
+# differ in exactly one sign.
+
+
+def box_corners_world(
+    center_m: list[float],
+    dims_m: list[float],
+    rotation,
+    image: dict,
+    scale: float,
+) -> tuple[list[list[float]], list[list[float]]]:
+    """The box's eight corners and its rotation, in COLMAP world units.
+
+    The tracked centre and size are metric, in the reference frame's
+    camera space. The reference pose places them in the world:
+    X_world = R_img^T (scale * X_cam - t_img), and the object's
+    rotation composes the same way, R_world = R_img^T R_obj. A record
+    without a rotation is treated as axis-aligned in its camera.
+    """
+    rot_img = qvec_to_rotmat(image["qvec"])
+    centre_world = np.asarray(
+        expected_centroid_colmap(center_m, image, scale), dtype=float
+    )
+    rot_obj = (
+        np.asarray(_rotation_or_none(rotation), dtype=float)
+        if _rotation_or_none(rotation) is not None
+        else np.eye(3)
+    )
+    rot_world = rot_img.T @ rot_obj
+    d = np.abs(np.asarray(dims_m, dtype=float)) * scale
+    signs = np.array(
+        [[sx, sy, sz] for sz in (-0.5, 0.5) for sy in (-0.5, 0.5) for sx in (-0.5, 0.5)]
+    )
+    # Reorder to the BOX_EDGES indexing: index = bx + 2*by + 4*bz.
+    corners = centre_world + (rot_world @ (signs * d).T).T
+    ordered = np.zeros_like(corners)
+    for i, (sx, sy, sz) in enumerate(signs):
+        j = (1 if sx > 0 else 0) + 2 * (1 if sy > 0 else 0) + 4 * (1 if sz > 0 else 0)
+        ordered[j] = corners[i]
+    return ordered.tolist(), rot_world.tolist()
+
+
+def cmd_export_boxes(args: argparse.Namespace) -> int:
+    """Item 16: one oriented box per tracked object, in COLMAP world.
+
+    Writes boxes.json (centre, size, rotation, the eight corners and
+    the twelve edges per object, all in COLMAP world units) and a
+    corners PLY with one coloured point per corner, so a viewer can
+    draw the measured boxes over the finished splat. The scale comes
+    from the depth maps when a depth folder is given, exactly as the
+    prune stage estimates it; without one the scale is 1 and the file
+    says so.
+    """
+    tracks = json.loads(Path(args.tracks).read_text(encoding="utf-8"))
+    model_dir = Path(args.model)
+    cameras = read_cameras_bin(model_dir / "cameras.bin")
+    images = read_images_bin(model_dir / "images.bin")
+    image_by_name = {im["name"]: im for im in images}
+    depth_scale = {"scale_colmap_per_metre": 1.0, "estimated": False}
+    if args.depth_dir is not None:
+        images_wp = read_images_bin_with_points(model_dir / "images.bin")
+        points = read_points3d_bin(model_dir / "points3D.bin")
+        depth_scale = estimate_depth_scale(images_wp, cameras, points, Path(args.depth_dir))
+        depth_scale["estimated"] = True
+    scale = float(depth_scale["scale_colmap_per_metre"])
+    palette = [
+        (255, 80, 80), (80, 200, 120), (90, 140, 255), (255, 190, 60),
+        (200, 110, 255), (80, 210, 220), (255, 120, 180), (160, 220, 90),
+    ]
+    objects_out = []
+    ply_vertices: list[tuple[float, float, float, int, int, int]] = []
+    for obj in tracks.get("objects", []):
+        finite = [
+            r for r in obj.get("frames", [])
+            if _finite_vec(r.get("center_m"), 3) is not None and _finite_vec(r.get("dims_m"), 3) is not None
+        ]
+        if not finite:
+            continue
+        median_record = finite[len(finite) // 2]
+        median_dims = np.median(np.asarray([r["dims_m"] for r in finite], dtype=float), axis=0)
+        corners, rot_world = box_corners_world(
+            median_record["center_m"],
+            median_dims.tolist(),
+            median_record.get("rotation"),
+            image_by_name[median_record["image"]],
+            scale,
+        )
+        colour = palette[int(obj["index"]) % len(palette)]
+        for corner in corners:
+            ply_vertices.append((corner[0], corner[1], corner[2], *colour))
+        scores = [float(r["score"]) for r in finite if r.get("score") is not None]
+        objects_out.append(
+            {
+                "index": int(obj["index"]),
+                "prompt": obj.get("prompt_box", {}).get("prompt"),
+                "reference_image": median_record["image"],
+                "center_world": np.asarray(corners, dtype=float).mean(axis=0).tolist(),
+                "dims_colmap": (median_dims * scale).tolist(),
+                "rotation_world": rot_world,
+                "corners_world": corners,
+                "edges": [list(edge) for edge in BOX_EDGES],
+                "n_frames": len(finite),
+                "median_score": float(np.median(scores)) if scores else None,
+                "colour_rgb": list(colour),
+            }
+        )
+    payload = {
+        "schema": "wildtrack-boxes/1",
+        "source_tracks": str(args.tracks),
+        "units": "COLMAP world units",
+        "depth_scale": depth_scale,
+        "objects": objects_out,
+    }
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+    if args.ply is not None:
+        lines = [
+            "ply", "format ascii 1.0",
+            "comment wildtrack3d box corners; draw edges from boxes.json",
+            f"element vertex {len(ply_vertices)}",
+            "property float x", "property float y", "property float z",
+            "property uchar red", "property uchar green", "property uchar blue",
+            "end_header",
+        ]
+        for x, y, z, r, g, b in ply_vertices:
+            lines.append(f"{x:.6f} {y:.6f} {z:.6f} {r} {g} {b}")
+        Path(args.ply).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[wildtrack_export_boxes] {len(objects_out)} box(es) -> {args.out}", flush=True)
+    return 0
+
+
 def cmd_depth_check(args: argparse.Namespace) -> int:
     model_dir = Path(args.model)
     cameras = read_cameras_bin(model_dir / "cameras.bin")
@@ -1656,6 +1792,15 @@ def main(argv: list[str] | None = None) -> int:
                          help="per-object mask folder; default is masks_by_object beside tracks.json")
     analyse.add_argument("--report", type=Path, default=None)
     analyse.set_defaults(func=cmd_analyse)
+
+    export_boxes = sub.add_parser("export-boxes", help="export one oriented box per object in COLMAP world coordinates (boxes.json + corners PLY)")
+    export_boxes.add_argument("--tracks", required=True, type=Path)
+    export_boxes.add_argument("--model", required=True, type=Path)
+    export_boxes.add_argument("--out", required=True, type=Path)
+    export_boxes.add_argument("--ply", type=Path, default=None)
+    export_boxes.add_argument("--depth-dir", type=Path, default=None,
+                              help="folder of WildTrack3D depth .npy files, used to estimate the COLMAP-to-metric scale")
+    export_boxes.set_defaults(func=cmd_export_boxes)
 
     args = parser.parse_args(argv)
     return args.func(args)
