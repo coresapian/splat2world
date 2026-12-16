@@ -354,6 +354,47 @@ def test_normalize_undistorted_layout(tmp_path):
     assert orchestrator.normalize_undistorted_sparse_layout(cfg) is False
 
 
+def test_select_prompt_boxes_score_floor_and_dedup():
+    det = {
+        "scores": np.array([1.25, 0.54, 0.9, 0.9]),
+        "boxes2d": np.array(
+            [
+                [0.0, 0.0, 100.0, 200.0],   # the worker, score 1.25
+                [500.0, 0.0, 600.0, 200.0],  # spurious, score 0.54
+                [10.0, 10.0, 95.0, 195.0],  # near-duplicate of the worker
+                [300.0, 0.0, 400.0, 200.0],  # a second real object, 0.9
+            ]
+        ),
+        "class_ids": np.array([0, 1, 0, 1]),
+        "center": np.zeros((4, 3)),
+        "dims": np.ones((4, 3)),
+    }
+    prompts = ["person", "vehicle"]
+    boxes, records = adapter.select_prompt_boxes(det, prompts, max_objects=8)
+    assert len(boxes) == 3  # duplicate dropped, everything else kept
+    boxes, records = adapter.select_prompt_boxes(det, prompts, max_objects=8, min_box_score=0.6)
+    assert len(boxes) == 2
+    assert [r["score"] for r in records] == [1.25, 0.9]
+    assert records[0]["prompt"] == "person"
+
+
+def test_min_box_score_wiring(tmp_path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.write_bytes(b"weights")
+    cfg = make_cfg(
+        tmp_path,
+        wildtrack_enabled=True,
+        wildtrack_checkpoint=checkpoint,
+        wildtrack_min_box_score=0.6,
+    )
+    command = orchestrator.build_wildtrack_track_command(cfg)
+    assert command[command.index("--min-box-score") + 1] == "0.6"
+    default_cfg = make_cfg(tmp_path)
+    assert "--min-box-score" not in orchestrator.build_wildtrack_track_command(default_cfg)
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_min_box_score=-0.1)
+
+
 def test_wildtrack_cli(tmp_path):
     cfg, dry_run = orchestrator._parse_args(
         [

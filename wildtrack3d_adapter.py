@@ -670,6 +670,47 @@ def _load_wildtrack_env(src: Path) -> None:
         raise RuntimeError(f"no UNIFIED_* variables found after sourcing {env_file}")
 
 
+def select_prompt_boxes(
+    det: dict,
+    prompts: list[str],
+    max_objects: int,
+    min_box_score: float = 0.0,
+) -> tuple[list[np.ndarray], list[dict]]:
+    """Choose which frame-0 detections to track.
+
+    Detections are considered best score first. A detection is dropped
+    when its score is under min_box_score, or when its box overlaps an
+    already-kept box by more than 0.7 intersection over union (the
+    same object found by two prompts). Measured on construction
+    footage: the real worker scored 1.25 while every spurious track
+    (background shapes prompted as "vehicle" indoors, hard hats
+    prompted as "traffic cone") scored 0.54 or less, so a floor around
+    0.6 separates them; the default of 0 keeps everything.
+    """
+    order = np.argsort(-np.asarray(det["scores"], dtype=float))
+    boxes: list[np.ndarray] = []
+    box_records: list[dict] = []
+    for idx in order:
+        if float(det["scores"][idx]) < min_box_score:
+            continue
+        box = np.asarray(det["boxes2d"][idx], dtype=float)
+        if any(_iou(box, kept) > 0.7 for kept in boxes):
+            continue
+        boxes.append(box)
+        box_records.append(
+            {
+                "box_xyxy": box.tolist(),
+                "score": float(det["scores"][idx]),
+                "prompt": prompts[int(det["class_ids"][idx])],
+                "center_m": np.asarray(det["center"][idx], dtype=float).tolist(),
+                "dims_m": np.asarray(det["dims"][idx], dtype=float).tolist(),
+            }
+        )
+        if len(boxes) >= max_objects:
+            break
+    return boxes, box_records
+
+
 def cmd_track(args: argparse.Namespace) -> int:
     if args.wildtrack_src is not None:
         _load_wildtrack_env(args.wildtrack_src)
@@ -705,29 +746,12 @@ def cmd_track(args: argparse.Namespace) -> int:
     model = WildTrack3D.from_checkpoint(str(args.checkpoint))
     prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
     det = model.detect(frames[0], K, texts=prompts, score_threshold=args.score_threshold)
-    order = np.argsort(-np.asarray(det["scores"], dtype=float))
-    boxes: list[np.ndarray] = []
-    box_records: list[dict] = []
-    for idx in order:
-        box = np.asarray(det["boxes2d"][idx], dtype=float)
-        if any(_iou(box, kept) > 0.7 for kept in boxes):
-            continue
-        boxes.append(box)
-        box_records.append(
-            {
-                "box_xyxy": box.tolist(),
-                "score": float(det["scores"][idx]),
-                "prompt": prompts[int(det["class_ids"][idx])],
-                "center_m": np.asarray(det["center"][idx], dtype=float).tolist(),
-                "dims_m": np.asarray(det["dims"][idx], dtype=float).tolist(),
-            }
-        )
-        if len(boxes) >= args.max_objects:
-            break
+    boxes, box_records = select_prompt_boxes(det, prompts, args.max_objects, args.min_box_score)
     if not boxes:
         raise RuntimeError(
             f"frame-0 detection found no object for prompts {prompts} "
-            f"at score threshold {args.score_threshold} in {image_paths[0]}"
+            f"at score threshold {args.score_threshold} and minimum box "
+            f"score {args.min_box_score} in {image_paths[0]}"
         )
     boxes_arr = np.stack(boxes)
     started = time.time()
@@ -976,6 +1000,8 @@ def main(argv: list[str] | None = None) -> int:
     track.add_argument("--prompts", default="person,construction worker,vehicle")
     track.add_argument("--fps", type=float, default=2.0)
     track.add_argument("--score-threshold", type=float, default=0.3)
+    track.add_argument("--min-box-score", type=float, default=0.0,
+                       help="drop frame-0 detections under this score before tracking (0 keeps all; about 0.6 separated real objects from spurious ones in construction-footage measurements)")
     track.add_argument("--max-objects", type=int, default=8)
     track.add_argument("--preview", action="store_true")
     track.set_defaults(func=cmd_track)

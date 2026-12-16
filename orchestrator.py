@@ -225,6 +225,11 @@ class Config:
     wildtrack_min_views: int = 3
     wildtrack_min_fraction: float = 0.6
     wildtrack_band_margin: float = 0.3
+    # Frame-0 detections under this score are not tracked. Measured
+    # on construction footage: the real worker scored 1.25 while
+    # every spurious track scored 0.54 or less, so about 0.6
+    # separates them. 0.0 (the default) keeps every detection.
+    wildtrack_min_box_score: float = 0.0
     # COLMAP mapper initial-pair forward-motion limit override. None
     # keeps COLMAP's own default (0.95). Forward-walking clips whose
     # moving people are masked out can fail the mapper with 'no
@@ -304,6 +309,10 @@ class Config:
         if self.wildtrack_band_margin < 0.0:
             raise ValueError(
                 f"wildtrack_band_margin must be zero or positive, got {self.wildtrack_band_margin!r}"
+            )
+        if self.wildtrack_min_box_score < 0.0:
+            raise ValueError(
+                f"wildtrack_min_box_score must be zero or positive, got {self.wildtrack_min_box_score!r}"
             )
         if self.colmap_init_max_forward_motion is not None and not (
             0.0 < self.colmap_init_max_forward_motion <= 1.0
@@ -1328,6 +1337,8 @@ def build_wildtrack_track_command(cfg: Config) -> list[str]:
     ]
     if cfg.wildtrack_src is not None:
         command += ["--wildtrack-src", str(cfg.wildtrack_src)]
+    if cfg.wildtrack_min_box_score > 0.0:
+        command += ["--min-box-score", str(cfg.wildtrack_min_box_score)]
     return command
 
 
@@ -4346,6 +4357,17 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--wildtrack-min-fraction", type=float, default=0.6)
     parser.add_argument("--wildtrack-band-margin", type=float, default=0.3)
     parser.add_argument(
+        "--wildtrack-min-box-score",
+        type=float,
+        default=0.0,
+        help=(
+            "Frame-0 WildTrack3D detections under this score are not "
+            "tracked (default: 0, keep all). About 0.6 separated real "
+            "objects from spurious ones in construction-footage "
+            "measurements."
+        ),
+    )
+    parser.add_argument(
         "--colmap-init-max-forward-motion",
         type=float,
         default=None,
@@ -4416,6 +4438,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         wildtrack_min_views=args.wildtrack_min_views,
         wildtrack_min_fraction=args.wildtrack_min_fraction,
         wildtrack_band_margin=args.wildtrack_band_margin,
+        wildtrack_min_box_score=args.wildtrack_min_box_score,
         colmap_init_max_forward_motion=args.colmap_init_max_forward_motion,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,
