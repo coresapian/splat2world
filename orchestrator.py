@@ -236,6 +236,10 @@ class Config:
     # masked. Values around the frame rate times a few seconds suit
     # walkthroughs.
     wildtrack_redetect_every: int = 0
+    # Camera intrinsics for tracking as "fx,fy,cx,cy" in pixels. None
+    # uses the model library's guessed default intrinsics, and
+    # tracks.json records which source was used either way.
+    wildtrack_intrinsics: str | None = None
     # COLMAP mapper initial-pair forward-motion limit override. None
     # keeps COLMAP's own default (0.95). Forward-walking clips whose
     # moving people are masked out can fail the mapper with 'no
@@ -324,6 +328,17 @@ class Config:
             raise ValueError(
                 f"wildtrack_redetect_every must be zero or positive, got {self.wildtrack_redetect_every!r}"
             )
+        if self.wildtrack_intrinsics is not None:
+            parts = self.wildtrack_intrinsics.split(",")
+            try:
+                values = [float(v) for v in parts]
+            except ValueError:
+                values = []
+            if len(values) != 4 or any(v <= 0 for v in values[:2]):
+                raise ValueError(
+                    "wildtrack_intrinsics must be 'fx,fy,cx,cy' with positive focal lengths, "
+                    f"got {self.wildtrack_intrinsics!r}"
+                )
         if self.colmap_init_max_forward_motion is not None and not (
             0.0 < self.colmap_init_max_forward_motion <= 1.0
         ):
@@ -1350,6 +1365,8 @@ def build_wildtrack_track_command(cfg: Config) -> list[str]:
     command += ["--min-box-score", str(cfg.wildtrack_min_box_score)]
     if cfg.wildtrack_redetect_every > 0:
         command += ["--redetect-every", str(cfg.wildtrack_redetect_every)]
+    if cfg.wildtrack_intrinsics is not None:
+        command += ["--intrinsics", cfg.wildtrack_intrinsics]
     return command
 
 
@@ -4389,6 +4406,15 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         ),
     )
     parser.add_argument(
+        "--wildtrack-intrinsics",
+        default=None,
+        help=(
+            "Camera intrinsics for WildTrack3D tracking as fx,fy,cx,cy "
+            "in pixels. Without it the model library's guessed default "
+            "intrinsics are used, and tracks.json records that."
+        ),
+    )
+    parser.add_argument(
         "--colmap-init-max-forward-motion",
         type=float,
         default=None,
@@ -4461,6 +4487,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         wildtrack_band_margin=args.wildtrack_band_margin,
         wildtrack_min_box_score=args.wildtrack_min_box_score,
         wildtrack_redetect_every=args.wildtrack_redetect_every,
+        wildtrack_intrinsics=args.wildtrack_intrinsics,
         colmap_init_max_forward_motion=args.colmap_init_max_forward_motion,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,

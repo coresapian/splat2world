@@ -57,10 +57,12 @@ a mask/frame count mismatch stops the run with a named error.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import struct
 import sys
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -689,11 +691,60 @@ def _detections_above_floor(
                 "box_xyxy": np.asarray(det["boxes2d"][idx], dtype=float).tolist(),
                 "score": float(det["scores"][idx]),
                 "prompt": prompts[int(det["class_ids"][idx])],
-                "center_m": np.asarray(det["center"][idx], dtype=float).tolist(),
-                "dims_m": np.asarray(det["dims"][idx], dtype=float).tolist(),
+                "center_m": _finite_vec(det["center"][idx], 3),
+                "dims_m": _finite_vec(det["dims"][idx], 3),
             }
         )
     return records
+
+
+def _finite_vec(values, length: int) -> list[float] | None:
+    """A vector as plain floats, or None when missing or non-finite.
+
+    tracks.json is strict JSON (written with allow_nan=False): a
+    missing centre or size is null, never a NaN token, so any JSON
+    reader (including JavaScript in a web viewer) can parse the file.
+    """
+    if values is None:
+        return None
+    arr = np.asarray(values, dtype=float).ravel()
+    if arr.size != length or not np.isfinite(arr).all():
+        return None
+    return arr.tolist()
+
+
+def _rotation_or_none(values) -> list[list[float]] | None:
+    if values is None:
+        return None
+    arr = np.asarray(values, dtype=float)
+    if arr.shape != (3, 3) or not np.isfinite(arr).all():
+        return None
+    return arr.tolist()
+
+
+def rotation_to_yaw_pitch_roll(rotation) -> list[float] | None:
+    """Yaw, pitch, roll in degrees from a 3x3 rotation matrix.
+
+    The same ZYX reading the live GUI uses, so the pipeline file and
+    the page always agree: pitch from the first column, yaw and roll
+    from the first row and last column.
+    """
+    R = _rotation_or_none(rotation)
+    if R is None:
+        return None
+    R = np.asarray(R, dtype=float)
+    pitch = np.degrees(np.arcsin(np.clip(-R[2, 0], -1, 1)))
+    yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
+    roll = np.degrees(np.arctan2(R[2, 1], R[2, 2]))
+    return [round(float(yaw), 1), round(float(pitch), 1), round(float(roll), 1)]
+
+
+def _sha256_of_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _mask_bbox(mask: np.ndarray) -> np.ndarray | None:
@@ -792,8 +843,8 @@ def select_prompt_boxes(
                 "box_xyxy": box.tolist(),
                 "score": float(det["scores"][idx]),
                 "prompt": prompts[int(det["class_ids"][idx])],
-                "center_m": np.asarray(det["center"][idx], dtype=float).tolist(),
-                "dims_m": np.asarray(det["dims"][idx], dtype=float).tolist(),
+                "center_m": _finite_vec(det["center"][idx], 3),
+                "dims_m": _finite_vec(det["dims"][idx], 3),
             }
         )
         if len(boxes) >= max_objects:
@@ -832,7 +883,21 @@ def cmd_track(args: argparse.Namespace) -> int:
     for frame, path in zip(frames, image_paths):
         if frame.shape[:2] != (height, width):
             raise RuntimeError(f"frame size mismatch: {path} is {frame.shape}, expected {(height, width)}")
-    K = default_intrinsics(height, width)
+    if args.intrinsics is not None:
+        parts = [float(v) for v in args.intrinsics.split(",")]
+        if len(parts) != 4:
+            raise ValueError(f"--intrinsics takes fx,fy,cx,cy, got {args.intrinsics!r}")
+        fx, fy, cx, cy = parts
+        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
+        intrinsics_provenance = {"source": "explicit", "fx": fx, "fy": fy, "cx": cx, "cy": cy}
+    else:
+        K = default_intrinsics(height, width)
+        intrinsics_provenance = {
+            "source": "default_intrinsics",
+            "fx": float(K[0, 0]), "fy": float(K[1, 1]),
+            "cx": float(K[0, 2]), "cy": float(K[1, 2]),
+            "note": "focal length guessed by the model library from the frame size; centres and dimensions inherit that guess",
+        }
     model = WildTrack3D.from_checkpoint(str(args.checkpoint))
     prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
     n_frames = len(frames)
@@ -955,21 +1020,32 @@ def cmd_track(args: argparse.Namespace) -> int:
                     out / "masks_by_object" / f"object_{object_index}" / f"{image_path.name}.png",
                     (mask.astype(np.uint8)) * 255,
                 )
-                center = result["center"][local_index] if result["center"] is not None else [float("nan")] * 3
-                dims = result["dims"][local_index] if result["dims"] is not None else [float("nan")] * 3
+                center = result["center"][local_index] if result["center"] is not None else None
+                dims = result["dims"][local_index] if result["dims"] is not None else None
+                rotation = result["R"][local_index] if result.get("R") is not None else None
+                score = float(result["score"][local_index])
+                mask_bbox = _mask_bbox(mask)
+                if mask.sum() > 0:
+                    rows_w, cols_w = np.nonzero(mask)
+                    mask_centroid = [round(float(cols_w.mean()), 1), round(float(rows_w.mean()), 1)]
+                else:
+                    mask_centroid = None
                 objects[object_index]["frames"].append(
                     {
                         "frame_index": frame_index,
                         "image": image_path.name,
-                        "score": float(result["score"][local_index]),
-                        "center_m": np.asarray(center, dtype=float).tolist(),
-                        "dims_m": np.asarray(dims, dtype=float).tolist(),
+                        "score": score if np.isfinite(score) else None,
+                        "center_m": _finite_vec(center, 3),
+                        "dims_m": _finite_vec(dims, 3),
+                        "rotation": _rotation_or_none(rotation),
+                        "yaw_pitch_roll_deg": rotation_to_yaw_pitch_roll(rotation),
+                        "mask_bbox_xyxy": mask_bbox.tolist() if mask_bbox is not None else None,
+                        "mask_centroid_xy": mask_centroid,
                         "mask_px": int(mask.sum()),
                     }
                 )
-                bbox = _mask_bbox(mask)
-                if bbox is not None:
-                    active_bbox[object_index] = bbox
+                if mask_bbox is not None:
+                    active_bbox[object_index] = mask_bbox
             # COLMAP convention: white pixels are used, black are ignored.
             write_png_gray(out / "masks_colmap" / f"{image_path.name}.png", ((~union).astype(np.uint8)) * 255)
             # NeRFICG sfm_masks convention (see compute_segmentation_masks):
@@ -994,6 +1070,16 @@ def cmd_track(args: argparse.Namespace) -> int:
         else:
             print("[wildtrack_track] preview skipped: not every frame has a track result", flush=True)
     summary = {
+        "schema_version": 2,
+        "provenance": {
+            "checkpoint": str(args.checkpoint),
+            "checkpoint_sha256": _sha256_of_file(Path(args.checkpoint)),
+            "checkpoint_bytes": Path(args.checkpoint).stat().st_size,
+            "intrinsics": intrinsics_provenance,
+            "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "rotation_convention": "rotation is the object rotation in camera space; yaw_pitch_roll_deg is the ZYX reading the live GUI uses",
+            "dims_order": "width, height, length (metres)",
+        },
         "images_dir": str(args.images),
         "n_frames": n_frames,
         "frame_size": [height, width],
@@ -1007,7 +1093,7 @@ def cmd_track(args: argparse.Namespace) -> int:
         "wall_seconds": time.time() - started,
         "objects": objects,
     }
-    (out / "tracks.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out / "tracks.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     print(
         f"[wildtrack_track] {n_frames} frames, {len(objects)} object(s), "
         f"{len(detection_events)} detection pass(es), "
@@ -1154,7 +1240,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
             }
         )
     Path(args.report).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    Path(args.report).write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
     print(
         f"[wildtrack_prune] {report['gaussians_dynamic']} of {report['gaussians_total']} Gaussians "
         f"classified dynamic and removed; pruned splat at {args.pruned_out}",
@@ -1178,7 +1264,7 @@ def cmd_depth_check(args: argparse.Namespace) -> int:
     print(json.dumps(stats, indent=2), flush=True)
     if args.report is not None:
         Path(args.report).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.report).write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        Path(args.report).write_text(json.dumps(stats, indent=2, allow_nan=False), encoding="utf-8")
     return 0
 
 
@@ -1198,6 +1284,8 @@ def main(argv: list[str] | None = None) -> int:
     track.add_argument("--wildtrack-src", type=Path, default=None)
     track.add_argument("--prompts", default="person,construction worker,vehicle")
     track.add_argument("--fps", type=float, default=2.0)
+    track.add_argument("--intrinsics", default=None,
+                       help="camera intrinsics as fx,fy,cx,cy in pixels; without it the model library's guessed default intrinsics are used and tracks.json says so")
     track.add_argument("--score-threshold", type=float, default=0.3)
     track.add_argument("--min-box-score", type=float, default=0.6,
                        help="drop frame-0 detections under this score before tracking (default 0.6; 0 keeps all; 0.6 separated real objects from spurious ones in construction-footage measurements)")

@@ -492,3 +492,55 @@ def test_redetect_wiring(tmp_path):
     assert "--redetect-every" not in default_command
     with pytest.raises(ValueError):
         make_cfg(tmp_path, wildtrack_redetect_every=-1)
+
+
+def test_finite_vec_nulls():
+    assert adapter._finite_vec([1.0, 2.0, 3.0], 3) == [1.0, 2.0, 3.0]
+    assert adapter._finite_vec(None, 3) is None
+    assert adapter._finite_vec([1.0, float("nan"), 3.0], 3) is None
+    assert adapter._finite_vec([1.0, 2.0], 3) is None
+    assert adapter._finite_vec([float("inf"), 0.0, 0.0], 3) is None
+
+
+def test_rotation_yaw_pitch_roll_axes():
+    assert adapter.rotation_to_yaw_pitch_roll(np.eye(3)) == [0.0, 0.0, 0.0]
+    th = np.radians(30.0)
+    rz = np.array([[np.cos(th), -np.sin(th), 0], [np.sin(th), np.cos(th), 0], [0, 0, 1]])
+    assert adapter.rotation_to_yaw_pitch_roll(rz) == [30.0, 0.0, 0.0]
+    ry = np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+    assert adapter.rotation_to_yaw_pitch_roll(ry) == [0.0, 30.0, 0.0]
+    rx = np.array([[1, 0, 0], [0, np.cos(th), -np.sin(th)], [0, np.sin(th), np.cos(th)]])
+    assert adapter.rotation_to_yaw_pitch_roll(rx) == [0.0, 0.0, 30.0]
+    assert adapter.rotation_to_yaw_pitch_roll(None) is None
+    assert adapter.rotation_to_yaw_pitch_roll(np.full((3, 3), np.nan)) is None
+
+
+def test_tracks_record_is_strict_json():
+    import json as _json
+    record = {
+        "center_m": adapter._finite_vec([float("nan")] * 3, 3),
+        "dims_m": adapter._finite_vec([0.5, 1.5, 0.6], 3),
+        "rotation": adapter._rotation_or_none(None),
+        "yaw_pitch_roll_deg": adapter.rotation_to_yaw_pitch_roll(np.eye(3)),
+    }
+    text = _json.dumps(record, allow_nan=False)  # must not raise
+    assert _json.loads(text)["center_m"] is None
+
+
+def test_intrinsics_wiring(tmp_path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.write_bytes(b"weights")
+    cfg = make_cfg(
+        tmp_path,
+        wildtrack_enabled=True,
+        wildtrack_checkpoint=checkpoint,
+        wildtrack_intrinsics="1000,1000,960,540",
+    )
+    command = orchestrator.build_wildtrack_track_command(cfg)
+    assert command[command.index("--intrinsics") + 1] == "1000,1000,960,540"
+    default_command = orchestrator.build_wildtrack_track_command(make_cfg(tmp_path))
+    assert "--intrinsics" not in default_command
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_intrinsics="1000,1000,960")
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_intrinsics="-5,1000,960,540")
