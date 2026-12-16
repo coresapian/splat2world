@@ -53,7 +53,10 @@ LOG_LINES: deque = deque(maxlen=200)
 class _RingHandler(logging.Handler):
     def emit(self, record):
         try:
-            LOG_LINES.append(f'{time.strftime("%H:%M:%S")} {record.getMessage()}')
+            msg = record.getMessage()
+            if 'GET /api/status' in msg or 'GET /healthz' in msg:
+                return  # the page polls status every second; keep it out of the visible log
+            LOG_LINES.append(f'{time.strftime("%H:%M:%S")} {msg}')
         except Exception:
             pass
 

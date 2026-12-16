@@ -25,8 +25,9 @@
   nav button.tab { background: #2b3644; }
   nav button.tab.active { background: #2456a6; }
   main { padding: 12px 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  main > * { min-width: 0; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-  section.panel { background: #161d24; border: 1px solid #2b3644; border-radius: 10px; padding: 12px; }
+  section.panel { background: #161d24; border: 1px solid #2b3644; border-radius: 10px; padding: 12px; min-width: 0; }
   section.panel h2 { font-size: 16px; margin: 0 0 8px; }
   .frame-wrap { position: relative; width: 100%; background: #000; border-radius: 8px; overflow: hidden; }
   .frame-wrap img, .frame-wrap video, .frame-wrap canvas.draw { width: 100%; display: block; }
