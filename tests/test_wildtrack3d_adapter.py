@@ -591,3 +591,59 @@ def test_expected_centroid_colmap():
     assert np.allclose(adapter.expected_centroid_colmap([0.0, 0.0, 2.0], image, 2.0), [0.0, 0.0, 4.0])
     moved = {"qvec": np.array([1.0, 0.0, 0.0, 0.0]), "tvec": np.array([1.0, 0.0, 0.0])}
     assert np.allclose(adapter.expected_centroid_colmap([0.0, 0.0, 2.0], moved, 2.0), [-1.0, 0.0, 4.0])
+
+
+def test_run_log_appends_strict_lines(tmp_path):
+    log = tmp_path / "run_log.jsonl"
+    adapter.append_run_log(log, {"stage": "track", "n_frames": 32})
+    adapter.append_run_log(log, {"stage": "prune", "gaussians_dynamic": 10})
+    lines = log.read_text().strip().splitlines()
+    assert len(lines) == 2
+    import json as _json
+    first = _json.loads(lines[0])
+    assert first["stage"] == "track" and "ts_utc" in first
+    adapter.append_run_log(None, {"stage": "x"})  # no file, no error
+
+
+def test_series_stats_and_jitter():
+    stats = adapter.series_stats([2.0, 2.1, 1.9, 2.0])
+    assert stats["n"] == 4 and abs(stats["mean"] - 2.0) < 1e-9
+    assert stats["cv"] is not None and stats["cv"] < 0.05
+    assert adapter.series_stats([])["mean"] is None
+    records = [
+        {"frame_index": 0, "center_m": [0.0, 0.0, 2.0]},
+        {"frame_index": 1, "center_m": [0.3, 0.0, 2.0]},
+        {"frame_index": 2, "center_m": [0.3, 0.4, 2.0]},
+        {"frame_index": 4, "center_m": [9.0, 9.0, 9.0]},  # gap: not counted
+        {"frame_index": 5, "center_m": None},
+    ]
+    jitter = adapter.centre_jitter(records)
+    assert jitter["n_steps"] == 2
+    assert abs(jitter["mean_step_m"] - 0.35) < 1e-9
+    assert abs(jitter["path_length_m"] - 0.7) < 1e-9
+
+
+def test_analyse_command(tmp_path):
+    import json as _json
+    out = tmp_path / "wildtrack"
+    (out / "masks_by_object" / "object_0").mkdir(parents=True)
+    frames = []
+    for i in range(4):
+        mask = np.zeros((20, 20), dtype=np.uint8)
+        mask[5:10, 5 + i:10 + i] = 255
+        adapter.write_png_gray(out / "masks_by_object" / "object_0" / f"frame_{i:06d}.jpg.png", mask)
+        frames.append({
+            "frame_index": i, "image": f"frame_{i:06d}.jpg", "score": 1.0,
+            "center_m": [0.1 * i, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6], "mask_px": int((mask > 0).sum()),
+        })
+    tracks = {"schema_version": 2, "n_frames": 4, "objects": [
+        {"index": 0, "prompt_box": {"prompt": "person"}, "start_frame": 0, "frames": frames}]}
+    (out / "tracks.json").write_text(_json.dumps(tracks))
+    report_path = tmp_path / "analysis.json"
+    assert adapter.main(["analyse", "--tracks", str(out / "tracks.json"), "--report", str(report_path)]) == 0
+    report = _json.loads(report_path.read_text())
+    obj = report["objects"][0]
+    assert obj["presence_fraction"] == 1.0
+    assert obj["dims_m"]["height"]["mean"] == 1.5
+    assert obj["centre_jitter"]["n_steps"] == 3
+    assert 0.0 < obj["neighbour_mask_iou"]["mean"] < 1.0

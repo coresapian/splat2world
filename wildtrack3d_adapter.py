@@ -1132,6 +1132,27 @@ def cmd_track(args: argparse.Namespace) -> int:
         "objects": objects,
     }
     (out / "tracks.json").write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    gpu_peak_mb = None
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            gpu_peak_mb = round(torch.cuda.max_memory_allocated() / (1024 * 1024))
+    except Exception:
+        gpu_peak_mb = None
+    append_run_log(
+        Path(args.log_file) if args.log_file else out / "run_log.jsonl",
+        {
+            "stage": "track",
+            "wall_seconds": round(time.time() - started, 2),
+            "track_seconds": round(track_seconds, 2),
+            "n_frames": n_frames,
+            "n_objects": len(objects),
+            "redetect_every": redetect_every,
+            "detection_passes": len(detection_events),
+            "gpu_peak_mb": gpu_peak_mb,
+        },
+    )
     print(
         f"[wildtrack_track] {n_frames} frames, {len(objects)} object(s), "
         f"{len(detection_events)} detection pass(es), "
@@ -1148,6 +1169,9 @@ def cmd_track(args: argparse.Namespace) -> int:
 
 
 def cmd_warp_masks(args: argparse.Namespace) -> int:
+    import time
+
+    warp_started = time.time()
     source_cameras = read_cameras_bin(Path(args.model_original) / "cameras.bin")
     target_cameras = read_cameras_bin(Path(args.model_undistorted) / "cameras.bin")
     source_images = {im["name"]: im for im in read_images_bin(Path(args.model_original) / "images.bin")}
@@ -1181,6 +1205,11 @@ def cmd_warp_masks(args: argparse.Namespace) -> int:
             write_png_gray(masks_out / object_dir.name / f"{name}.png", warped.astype(np.uint8) * 255)
             warped_count += 1
     print(f"[wildtrack_warp] warped {warped_count} masks for {len(target_images)} images", flush=True)
+    append_run_log(
+        Path(args.log_file) if args.log_file else None,
+        {"stage": "warp_masks", "wall_seconds": round(time.time() - warp_started, 2),
+         "masks_warped": warped_count, "n_images": len(target_images)},
+    )
     return 0
 
 
@@ -1243,6 +1272,9 @@ def expected_centroid_colmap(
 
 
 def cmd_prune(args: argparse.Namespace) -> int:
+    import time
+
+    prune_started = time.time()
     model_dir = Path(args.model)
     cameras = read_cameras_bin(model_dir / "cameras.bin")
     images = read_images_bin(model_dir / "images.bin")
@@ -1373,6 +1405,18 @@ def cmd_prune(args: argparse.Namespace) -> int:
         f"classified dynamic and removed; pruned splat at {args.pruned_out}",
         flush=True,
     )
+    append_run_log(
+        Path(args.log_file) if args.log_file else None,
+        {
+            "stage": "prune",
+            "wall_seconds": round(time.time() - prune_started, 2),
+            "gaussians_total": report["gaussians_total"],
+            "gaussians_dynamic": report["gaussians_dynamic"],
+            "depth_scale": report["depth_scale"],
+            "band_methods": report["band_methods"],
+            "borderline": report["borderline"],
+        },
+    )
     return 0
 
 
@@ -1381,13 +1425,153 @@ def cmd_prune(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def append_run_log(path: Path | None, record: dict) -> None:
+    """Append one strict-JSON line to a run log (item 11).
+
+    Every adapter stage writes one record: stage name, wall seconds,
+    the counts that describe what it did, and for the track stage the
+    peak graphics card memory. The orchestrator points all stages of
+    a run at one file in the run's wildtrack folder, so a run's whole
+    history is one `run_log.jsonl` that tools can read line by line.
+    """
+    if path is None:
+        return
+    entry = {"ts_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), **record}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, allow_nan=False) + "\n")
+
+
+def series_stats(values: list[float]) -> dict:
+    """Mean, standard deviation, coefficient of variation, min, max."""
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        return {"n": 0, "mean": None, "std": None, "cv": None, "min": None, "max": None}
+    mean = float(arr.mean())
+    std = float(arr.std())
+    return {
+        "n": int(arr.size),
+        "mean": mean,
+        "std": std,
+        "cv": (std / mean) if mean != 0 else None,
+        "min": float(arr.min()),
+        "max": float(arr.max()),
+    }
+
+
+def centre_jitter(records: list[dict]) -> dict:
+    """Frame-to-frame centre movement: the track stability measure.
+
+    Only consecutive frame indices with finite centres on both sides
+    count. Reports the mean and max step in metres and the total path
+    length; a steady object tracked well has a small mean step, a
+    jittery or swapping track has a large one.
+    """
+    steps: list[float] = []
+    previous: tuple[int, np.ndarray] | None = None
+    for record in records:
+        centre = _finite_vec(record.get("center_m"), 3)
+        if centre is None:
+            previous = None
+            continue
+        current = (int(record.get("frame_index", -1)), np.asarray(centre, dtype=float))
+        if previous is not None and current[0] == previous[0] + 1:
+            steps.append(float(np.linalg.norm(current[1] - previous[1])))
+        previous = current
+    if not steps:
+        return {"n_steps": 0, "mean_step_m": None, "max_step_m": None, "path_length_m": 0.0}
+    return {
+        "n_steps": len(steps),
+        "mean_step_m": float(np.mean(steps)),
+        "max_step_m": float(np.max(steps)),
+        "path_length_m": float(np.sum(steps)),
+    }
+
+
+def cmd_analyse(args: argparse.Namespace) -> int:
+    """Item 10: grade a finished track run from its own outputs.
+
+    Reads tracks.json (and the per-object masks when present) and
+    reports, per object: presence, score statistics, dimension
+    stability, centre jitter, and the mask overlap between
+    neighbouring frames. These are the numbers the original proof
+    computed with throwaway scripts; now every run can grade itself.
+    """
+    tracks_path = Path(args.tracks)
+    tracks = json.loads(tracks_path.read_text(encoding="utf-8"))
+    masks_root = Path(args.masks_dir) if args.masks_dir else tracks_path.parent / "masks_by_object"
+    n_frames = int(tracks.get("n_frames", 0))
+    objects_out = []
+    for obj in tracks.get("objects", []):
+        records = obj.get("frames", [])
+        start = int(obj.get("start_frame", records[0]["frame_index"] if records else 0))
+        span = max(1, n_frames - start)
+        present = [r for r in records if (r.get("mask_px") or 0) > 0]
+        dims_axes = [[], [], []]
+        for r in records:
+            dims = _finite_vec(r.get("dims_m"), 3)
+            if dims is not None:
+                for axis in range(3):
+                    dims_axes[axis].append(dims[axis])
+        ious: list[float] = []
+        object_dir = masks_root / f"object_{obj['index']}"
+        previous_mask: np.ndarray | None = None
+        previous_index: int | None = None
+        for r in records:
+            mask_path = object_dir / f"{r['image']}.png"
+            if not mask_path.is_file():
+                previous_mask = None
+                continue
+            mask = read_png_gray(mask_path) > 0
+            if previous_mask is not None and previous_index is not None and r["frame_index"] == previous_index + 1:
+                union = int((mask | previous_mask).sum())
+                if union > 0:
+                    ious.append(float((mask & previous_mask).sum()) / union)
+            previous_mask = mask
+            previous_index = r["frame_index"]
+        objects_out.append(
+            {
+                "index": obj["index"],
+                "prompt": obj.get("prompt_box", {}).get("prompt"),
+                "start_frame": start,
+                "frames_recorded": len(records),
+                "presence_fraction": len(present) / span,
+                "score": series_stats([float(r["score"]) for r in records if r.get("score") is not None]),
+                "dims_m": {
+                    axis_name: series_stats(dims_axes[axis])
+                    for axis, axis_name in enumerate(["width", "height", "length"])
+                },
+                "centre_jitter": centre_jitter(records),
+                "neighbour_mask_iou": series_stats(ious),
+            }
+        )
+    report = {
+        "tracks": str(tracks_path),
+        "schema_version": tracks.get("schema_version", 1),
+        "n_frames": n_frames,
+        "n_objects": len(objects_out),
+        "objects": objects_out,
+    }
+    print(json.dumps(report, indent=2, allow_nan=False), flush=True)
+    if args.report is not None:
+        Path(args.report).write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    return 0
+
+
 def cmd_depth_check(args: argparse.Namespace) -> int:
     model_dir = Path(args.model)
     cameras = read_cameras_bin(model_dir / "cameras.bin")
     images = read_images_bin_with_points(model_dir / "images.bin")
     points = read_points3d_bin(model_dir / "points3D.bin")
+    import time
+
+    check_started = time.time()
     stats = estimate_depth_scale(images, cameras, points, Path(args.depth_dir))
     stats["estimated"] = True
+    append_run_log(
+        Path(args.log_file) if getattr(args, "log_file", None) else None,
+        {"stage": "depth_check", "wall_seconds": round(time.time() - check_started, 2), **stats},
+    )
     print(json.dumps(stats, indent=2), flush=True)
     if args.report is not None:
         Path(args.report).parent.mkdir(parents=True, exist_ok=True)
@@ -1426,6 +1610,8 @@ def main(argv: list[str] | None = None) -> int:
     track.add_argument("--smooth-window", type=int, default=0,
                        help="also write center_m_smoothed and dims_m_smoothed per frame: a centred moving average over this many frames (0 = off; 3 or 5 is typical). Raw values are always kept.")
     track.add_argument("--preview", action="store_true")
+    track.add_argument("--log-file", type=Path, default=None,
+                       help="structured run log (JSON lines); default is run_log.jsonl in the output folder")
     track.set_defaults(func=cmd_track)
 
     warp = sub.add_parser("warp-masks", help="warp per-object masks into the undistorted model")
@@ -1433,6 +1619,8 @@ def main(argv: list[str] | None = None) -> int:
     warp.add_argument("--model-undistorted", required=True, type=Path)
     warp.add_argument("--masks-in", required=True, type=Path)
     warp.add_argument("--masks-out", required=True, type=Path)
+    warp.add_argument("--log-file", type=Path, default=None,
+                      help="structured run log (JSON lines) to append this stage's record to")
     warp.set_defaults(func=cmd_warp_masks)
 
     prune = sub.add_parser("prune", help="remove tracked dynamic Gaussians from a trained splat")
@@ -1450,13 +1638,24 @@ def main(argv: list[str] | None = None) -> int:
                        help="build depth bands from center_m_smoothed / dims_m_smoothed when tracks.json has them (see track --smooth-window)")
     prune.add_argument("--depth-dir", type=Path, default=None,
                        help="folder of WildTrack3D depth .npy files, used to estimate the COLMAP-to-metric scale for the depth bands")
+    prune.add_argument("--log-file", type=Path, default=None,
+                       help="structured run log (JSON lines) to append this stage's record to")
     prune.set_defaults(func=cmd_prune)
 
     depth_check = sub.add_parser("depth-check", help="compare WildTrack3D depth maps against a COLMAP sparse model")
     depth_check.add_argument("--model", required=True, type=Path)
     depth_check.add_argument("--depth-dir", required=True, type=Path)
     depth_check.add_argument("--report", type=Path, default=None)
+    depth_check.add_argument("--log-file", type=Path, default=None,
+                               help="structured run log (JSON lines) to append this stage's record to")
     depth_check.set_defaults(func=cmd_depth_check)
+
+    analyse = sub.add_parser("analyse", help="grade a finished track run (presence, dimension stability, jitter, mask overlap)")
+    analyse.add_argument("--tracks", required=True, type=Path)
+    analyse.add_argument("--masks-dir", type=Path, default=None,
+                         help="per-object mask folder; default is masks_by_object beside tracks.json")
+    analyse.add_argument("--report", type=Path, default=None)
+    analyse.set_defaults(func=cmd_analyse)
 
     args = parser.parse_args(argv)
     return args.func(args)

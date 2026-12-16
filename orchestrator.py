@@ -1133,6 +1133,12 @@ def wildtrack_dir(cfg: Config) -> Path:
     return cfg.work_dir / "wildtrack"
 
 
+
+def wildtrack_run_log_path(cfg: Config) -> Path:
+    """One structured log (JSON lines) for every WildTrack3D stage of
+    a run, in the run's wildtrack folder."""
+    return wildtrack_dir(cfg) / "run_log.jsonl"
+
 def wildtrack_tracks_path(cfg: Config) -> Path:
     """tracks.json written by the WildTrack3D track stage."""
     return wildtrack_dir(cfg) / "tracks.json"
@@ -1385,6 +1391,8 @@ def build_wildtrack_warp_command(cfg: Config) -> list[str]:
         str(wildtrack_masks_by_object_dir(cfg)),
         "--masks-out",
         str(wildtrack_masks_warped_dir(cfg)),
+        "--log-file",
+        str(wildtrack_run_log_path(cfg)),
     ]
 
 
@@ -1417,6 +1425,8 @@ def build_wildtrack_prune_command(cfg: Config) -> list[str]:
         str(cfg.wildtrack_band_margin),
         "--depth-dir",
         str(wildtrack_depth_dir(cfg)),
+        "--log-file",
+        str(wildtrack_run_log_path(cfg)),
     ]
 
 
