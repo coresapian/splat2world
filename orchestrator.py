@@ -230,6 +230,12 @@ class Config:
     # every spurious track scored 0.54 or less, so about 0.6
     # separates them. The default is 0.6; 0.0 keeps every detection.
     wildtrack_min_box_score: float = 0.6
+    # Run detection again every this many frames during tracking and
+    # take in objects that enter the scene late. 0 is off: detection
+    # on frame 0 only, so a person who walks in mid-clip is never
+    # masked. Values around the frame rate times a few seconds suit
+    # walkthroughs.
+    wildtrack_redetect_every: int = 0
     # COLMAP mapper initial-pair forward-motion limit override. None
     # keeps COLMAP's own default (0.95). Forward-walking clips whose
     # moving people are masked out can fail the mapper with 'no
@@ -313,6 +319,10 @@ class Config:
         if self.wildtrack_min_box_score < 0.0:
             raise ValueError(
                 f"wildtrack_min_box_score must be zero or positive, got {self.wildtrack_min_box_score!r}"
+            )
+        if self.wildtrack_redetect_every < 0:
+            raise ValueError(
+                f"wildtrack_redetect_every must be zero or positive, got {self.wildtrack_redetect_every!r}"
             )
         if self.colmap_init_max_forward_motion is not None and not (
             0.0 < self.colmap_init_max_forward_motion <= 1.0
@@ -1338,6 +1348,8 @@ def build_wildtrack_track_command(cfg: Config) -> list[str]:
     if cfg.wildtrack_src is not None:
         command += ["--wildtrack-src", str(cfg.wildtrack_src)]
     command += ["--min-box-score", str(cfg.wildtrack_min_box_score)]
+    if cfg.wildtrack_redetect_every > 0:
+        command += ["--redetect-every", str(cfg.wildtrack_redetect_every)]
     return command
 
 
@@ -4367,6 +4379,16 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         ),
     )
     parser.add_argument(
+        "--wildtrack-redetect-every",
+        type=int,
+        default=0,
+        help=(
+            "Run WildTrack3D detection again every this many frames "
+            "during tracking and take in objects that enter the scene "
+            "late (default: 0, off — frame-0 detection only)."
+        ),
+    )
+    parser.add_argument(
         "--colmap-init-max-forward-motion",
         type=float,
         default=None,
@@ -4438,6 +4460,7 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         wildtrack_min_fraction=args.wildtrack_min_fraction,
         wildtrack_band_margin=args.wildtrack_band_margin,
         wildtrack_min_box_score=args.wildtrack_min_box_score,
+        wildtrack_redetect_every=args.wildtrack_redetect_every,
         colmap_init_max_forward_motion=args.colmap_init_max_forward_motion,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,

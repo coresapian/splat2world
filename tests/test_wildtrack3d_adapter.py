@@ -420,3 +420,75 @@ def test_wildtrack_cli(tmp_path):
     assert cfg.wildtrack_enabled is True
     assert cfg.wildtrack_prompts == "person,vehicle"
     assert cfg.wildtrack_checkpoint == tmp_path / "model.ckpt"
+
+
+def _fake_det(scores, boxes, class_ids=None):
+    n = len(scores)
+    return {
+        "scores": np.array(scores, dtype=float),
+        "boxes2d": np.array(boxes, dtype=float),
+        "class_ids": np.array(class_ids if class_ids is not None else [0] * n),
+        "center": np.zeros((n, 3)),
+        "dims": np.ones((n, 3)),
+    }
+
+
+def test_detections_above_floor_order_and_shape():
+    det = _fake_det([0.5, 1.25, 0.9], [[0, 0, 10, 10], [20, 20, 60, 90], [100, 0, 140, 50]])
+    records = adapter._detections_above_floor(det, ["person"], 0.6)
+    assert [r["score"] for r in records] == [1.25, 0.9]  # best first, floor applied
+    assert records[0]["box_xyxy"] == [20.0, 20.0, 60.0, 90.0]
+    assert records[0]["prompt"] == "person"
+    assert records[0]["center_m"] == [0.0, 0.0, 0.0]
+    assert adapter._detections_above_floor(det, ["person"], 0.0)[0]["score"] == 1.25
+    assert len(adapter._detections_above_floor(det, ["person"], 0.0)) == 3
+
+
+def test_mask_bbox():
+    mask = np.zeros((10, 12), dtype=bool)
+    mask[2:5, 3:7] = True
+    assert adapter._mask_bbox(mask).tolist() == [3.0, 2.0, 7.0, 5.0]
+    assert adapter._mask_bbox(np.zeros((4, 4), dtype=bool)) is None
+
+
+def test_match_detections_matches_refreshes_and_intakes():
+    active = {
+        0: np.array([100.0, 100.0, 200.0, 300.0]),  # tracked worker
+        1: np.array([500.0, 100.0, 560.0, 300.0]),  # tracked post
+    }
+    detections = [
+        {"box_xyxy": [105.0, 98.0, 205.0, 302.0], "score": 1.2},   # the worker again
+        {"box_xyxy": [700.0, 100.0, 780.0, 320.0], "score": 0.9},  # someone new
+        {"box_xyxy": [102.0, 100.0, 198.0, 300.0], "score": 0.8},  # worker duplicate
+    ]
+    matched, fresh = adapter.match_detections(detections, active, min_iou=0.3)
+    assert matched == {0: 0}        # best detection claims the worker
+    assert fresh == [1, 2]          # the newcomer and the unclaimed duplicate
+    # An active object with no known box can never match.
+    matched2, fresh2 = adapter.match_detections(detections, {0: None}, min_iou=0.3)
+    assert matched2 == {} and fresh2 == [0, 1, 2]
+
+
+def test_union_collapsed():
+    history = [1000, 1100, 900, 1000]
+    assert adapter.union_collapsed(history, 300, 0.35) is True   # 300 < 0.35 * 1000
+    assert adapter.union_collapsed(history, 600, 0.35) is False
+    assert adapter.union_collapsed([1000, 900], 10, 0.35) is False  # too little history
+    assert adapter.union_collapsed([0, 0, 0, 0], 0, 0.35) is False  # nothing tracked yet
+
+
+def test_redetect_wiring(tmp_path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.write_bytes(b"weights")
+    cfg = make_cfg(
+        tmp_path,
+        wildtrack_enabled=True,
+        wildtrack_checkpoint=checkpoint,
+        wildtrack_redetect_every=16,
+    )
+    command = orchestrator.build_wildtrack_track_command(cfg)
+    assert command[command.index("--redetect-every") + 1] == "16"
+    default_command = orchestrator.build_wildtrack_track_command(make_cfg(tmp_path))
+    assert "--redetect-every" not in default_command
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_redetect_every=-1)

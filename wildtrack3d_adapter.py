@@ -670,6 +670,96 @@ def _load_wildtrack_env(src: Path) -> None:
         raise RuntimeError(f"no UNIFIED_* variables found after sourcing {env_file}")
 
 
+def _detections_above_floor(
+    det: dict, prompts: list[str], min_box_score: float
+) -> list[dict]:
+    """Every detection at or above the score floor, best score first.
+
+    Each record has the same shape select_prompt_boxes produces:
+    box_xyxy, score, prompt, center_m, dims_m. No de-duplication and
+    no cap here; the caller decides what to keep.
+    """
+    order = np.argsort(-np.asarray(det["scores"], dtype=float))
+    records: list[dict] = []
+    for idx in order:
+        if float(det["scores"][idx]) < min_box_score:
+            continue
+        records.append(
+            {
+                "box_xyxy": np.asarray(det["boxes2d"][idx], dtype=float).tolist(),
+                "score": float(det["scores"][idx]),
+                "prompt": prompts[int(det["class_ids"][idx])],
+                "center_m": np.asarray(det["center"][idx], dtype=float).tolist(),
+                "dims_m": np.asarray(det["dims"][idx], dtype=float).tolist(),
+            }
+        )
+    return records
+
+
+def _mask_bbox(mask: np.ndarray) -> np.ndarray | None:
+    """Bounding box (x0, y0, x1, y1) of the true pixels, or None."""
+    rows, cols = np.nonzero(mask)
+    if rows.size == 0:
+        return None
+    return np.array(
+        [cols.min(), rows.min(), cols.max() + 1, rows.max() + 1], dtype=float
+    )
+
+
+def match_detections(
+    detections: list[dict],
+    active_bboxes: dict[int, np.ndarray | None],
+    min_iou: float = 0.3,
+) -> tuple[dict[int, int], list[int]]:
+    """Match fresh detections to already-tracked objects by box overlap.
+
+    detections are considered best score first (the order
+    _detections_above_floor returns). A detection matches the unmatched
+    active object whose last known box overlaps it most, when that
+    overlap is at least min_iou. Returns (matched, fresh): matched maps
+    detection position -> object index; fresh lists the detection
+    positions that matched nothing (candidates for new objects).
+    """
+    matched: dict[int, int] = {}
+    used: set[int] = set()
+    fresh: list[int] = []
+    for det_pos, record in enumerate(detections):
+        box = np.asarray(record["box_xyxy"], dtype=float)
+        best_obj: int | None = None
+        best_iou = min_iou
+        for object_index, bbox in active_bboxes.items():
+            if object_index in used or bbox is None:
+                continue
+            overlap = _iou(box, bbox)
+            if overlap >= best_iou:
+                best_iou = overlap
+                best_obj = object_index
+        if best_obj is None:
+            fresh.append(det_pos)
+        else:
+            matched[det_pos] = best_obj
+            used.add(best_obj)
+    return matched, fresh
+
+
+def union_collapsed(
+    union_history: list[int], latest: int, fraction: float
+) -> bool:
+    """True when the latest union mask area collapsed versus history.
+
+    The comparison point is the median area of the frames before the
+    latest one; a collapse means the tracked objects have largely
+    left the frame or tracking has lost them, which is the signal to
+    re-detect early instead of waiting for the next interval.
+    """
+    if len(union_history) < 3:
+        return False
+    reference = float(np.median(np.asarray(union_history[:-1], dtype=float)))
+    if reference <= 0:
+        return False
+    return latest < fraction * reference
+
+
 def select_prompt_boxes(
     det: dict,
     prompts: list[str],
@@ -745,82 +835,184 @@ def cmd_track(args: argparse.Namespace) -> int:
     K = default_intrinsics(height, width)
     model = WildTrack3D.from_checkpoint(str(args.checkpoint))
     prompts = [p.strip() for p in args.prompts.split(",") if p.strip()]
-    det = model.detect(frames[0], K, texts=prompts, score_threshold=args.score_threshold)
-    boxes, box_records = select_prompt_boxes(det, prompts, args.max_objects, args.min_box_score)
-    if not boxes:
-        raise RuntimeError(
-            f"frame-0 detection found no object for prompts {prompts} "
-            f"at score threshold {args.score_threshold} and minimum box "
-            f"score {args.min_box_score} in {image_paths[0]}"
+    n_frames = len(frames)
+    redetect_every = int(args.redetect_every)
+    # With re-detection on, tracking runs in short segments so fresh
+    # detections can be folded in at segment boundaries; with it off
+    # the whole clip is one segment, exactly the original behaviour.
+    segment_len = 8 if redetect_every > 0 else n_frames
+
+    def run_detection(frame_index: int) -> list[dict]:
+        det = model.detect(
+            frames[frame_index], K, texts=prompts, score_threshold=args.score_threshold
         )
-    boxes_arr = np.stack(boxes)
-    started = time.time()
-    results = model.track(frames, boxes_arr, K, fps=args.fps)
-    track_seconds = time.time() - started
+        return _detections_above_floor(det, prompts, args.min_box_score)
 
     out = Path(args.out)
     (out / "masks_colmap").mkdir(parents=True, exist_ok=True)
     (out / "masks_sfm").mkdir(parents=True, exist_ok=True)
     (out / "depth").mkdir(parents=True, exist_ok=True)
+
     objects: list[dict] = []
-    for object_index in range(len(boxes)):
-        (out / "masks_by_object" / f"object_{object_index}").mkdir(parents=True, exist_ok=True)
+    # object index -> last known 2D box (the box the next segment
+    # starts from: a fresh detection box when one matched, otherwise
+    # the bounding box of the object's latest mask).
+    active_bbox: dict[int, np.ndarray | None] = {}
+    detection_events: list[dict] = []
+
+    def add_object(record: dict, start_frame: int) -> int:
+        index = len(objects)
+        (out / "masks_by_object" / f"object_{index}").mkdir(parents=True, exist_ok=True)
         objects.append(
             {
-                "index": object_index,
-                "prompt_box": box_records[object_index],
+                "index": index,
+                "prompt_box": {
+                    "box_xyxy": record["box_xyxy"],
+                    "score": record["score"],
+                    "prompt": record["prompt"],
+                    "center_m": record["center_m"],
+                    "dims_m": record["dims_m"],
+                },
+                "start_frame": start_frame,
                 "frames": [],
             }
         )
-    for frame_index, (result, image_path) in enumerate(zip(results, image_paths)):
-        union = np.zeros((height, width), dtype=bool)
-        for object_index in range(len(boxes)):
-            mask = result["masks"][object_index] if result["masks"] is not None else np.zeros((height, width), dtype=bool)
-            mask = np.asarray(mask, dtype=bool)
-            union |= mask
-            write_png_gray(
-                out / "masks_by_object" / f"object_{object_index}" / f"{image_path.name}.png",
-                (mask.astype(np.uint8)) * 255,
-            )
-            center = result["center"][object_index] if result["center"] is not None else [float("nan")] * 3
-            dims = result["dims"][object_index] if result["dims"] is not None else [float("nan")] * 3
-            objects[object_index]["frames"].append(
-                {
-                    "image": image_path.name,
-                    "score": float(result["score"][object_index]),
-                    "center_m": np.asarray(center, dtype=float).tolist(),
-                    "dims_m": np.asarray(dims, dtype=float).tolist(),
-                    "mask_px": int(mask.sum()),
-                }
-            )
-        # COLMAP convention: white pixels are used, black are ignored.
-        write_png_gray(out / "masks_colmap" / f"{image_path.name}.png", ((~union).astype(np.uint8)) * 255)
-        # NeRFICG sfm_masks convention (see compute_segmentation_masks):
-        # the file holds the segmented region itself, white = region.
-        write_png_gray(out / "masks_sfm" / f"{image_path.name}.png", (union.astype(np.uint8)) * 255)
-        if result.get("depth") is not None:
-            np.save(out / "depth" / f"{image_path.stem}.npy", np.asarray(result["depth"], dtype=np.float32))
-    if args.preview:
-        write_video(
-            str(out / "tracked_preview.mp4"),
-            draw_tracks(frames, results, K, labels=[f"object_{i}" for i in range(len(boxes))], show_depth=True),
-            fps=max(1, int(round(args.fps))),
+        active_bbox[index] = np.asarray(record["box_xyxy"], dtype=float)
+        return index
+
+    # Frame-0 intake keeps the original selection rules exactly
+    # (score floor, 0.7-IoU de-duplication across prompts, cap).
+    det0 = model.detect(frames[0], K, texts=prompts, score_threshold=args.score_threshold)
+    boxes0, records0 = select_prompt_boxes(det0, prompts, args.max_objects, args.min_box_score)
+    for record in records0:
+        add_object(record, 0)
+    detection_events.append(
+        {"frame_index": 0, "detections": len(_detections_above_floor(det0, prompts, args.min_box_score)),
+         "new_objects": len(records0)}
+    )
+    if not objects and redetect_every <= 0:
+        raise RuntimeError(
+            f"frame-0 detection found no object for prompts {prompts} "
+            f"at score threshold {args.score_threshold} and minimum box "
+            f"score {args.min_box_score} in {image_paths[0]}"
         )
+
+    started = time.time()
+    track_seconds = 0.0
+    frames_since_detect = 0
+    collapse = False
+    union_history: list[int] = []
+    results_all: list = []
+    pos = 0
+    while pos < n_frames:
+        if pos > 0 and redetect_every > 0 and (frames_since_detect >= redetect_every or collapse):
+            detections = run_detection(pos)
+            matched, fresh = match_detections(detections, active_bbox, args.redetect_match_iou)
+            for det_pos, object_index in matched.items():
+                active_bbox[object_index] = np.asarray(detections[det_pos]["box_xyxy"], dtype=float)
+            new_count = 0
+            for det_pos in fresh:
+                if len(objects) >= args.max_objects:
+                    break
+                add_object(detections[det_pos], pos)
+                new_count += 1
+            detection_events.append(
+                {"frame_index": pos, "detections": len(detections), "new_objects": new_count}
+            )
+            frames_since_detect = 0
+            collapse = False
+        seg_end = min(n_frames, pos + segment_len)
+        seg_objects = [i for i in range(len(objects)) if active_bbox.get(i) is not None]
+        if not seg_objects:
+            # Nothing tracked yet (frame-0 detection was empty and
+            # re-detection has not found anything either): the union
+            # masks for these frames are empty, and the loop jumps to
+            # the next re-detection point.
+            for frame_index in range(pos, seg_end):
+                empty = np.zeros((height, width), dtype=bool)
+                write_png_gray(out / "masks_colmap" / f"{image_paths[frame_index].name}.png",
+                               ((~empty).astype(np.uint8)) * 255)
+                write_png_gray(out / "masks_sfm" / f"{image_paths[frame_index].name}.png",
+                               (empty.astype(np.uint8)) * 255)
+                union_history.append(0)
+            frames_since_detect += seg_end - pos
+            pos = seg_end
+            continue
+        boxes_arr = np.stack([active_bbox[i] for i in seg_objects])
+        seg_started = time.time()
+        results = model.track(frames[pos:seg_end], boxes_arr, K, fps=args.fps)
+        track_seconds += time.time() - seg_started
+        results_all.extend(results)
+        for offset, result in enumerate(results):
+            frame_index = pos + offset
+            image_path = image_paths[frame_index]
+            union = np.zeros((height, width), dtype=bool)
+            for local_index, object_index in enumerate(seg_objects):
+                mask = result["masks"][local_index] if result["masks"] is not None else np.zeros((height, width), dtype=bool)
+                mask = np.asarray(mask, dtype=bool)
+                union |= mask
+                write_png_gray(
+                    out / "masks_by_object" / f"object_{object_index}" / f"{image_path.name}.png",
+                    (mask.astype(np.uint8)) * 255,
+                )
+                center = result["center"][local_index] if result["center"] is not None else [float("nan")] * 3
+                dims = result["dims"][local_index] if result["dims"] is not None else [float("nan")] * 3
+                objects[object_index]["frames"].append(
+                    {
+                        "frame_index": frame_index,
+                        "image": image_path.name,
+                        "score": float(result["score"][local_index]),
+                        "center_m": np.asarray(center, dtype=float).tolist(),
+                        "dims_m": np.asarray(dims, dtype=float).tolist(),
+                        "mask_px": int(mask.sum()),
+                    }
+                )
+                bbox = _mask_bbox(mask)
+                if bbox is not None:
+                    active_bbox[object_index] = bbox
+            # COLMAP convention: white pixels are used, black are ignored.
+            write_png_gray(out / "masks_colmap" / f"{image_path.name}.png", ((~union).astype(np.uint8)) * 255)
+            # NeRFICG sfm_masks convention (see compute_segmentation_masks):
+            # the file holds the segmented region itself, white = region.
+            write_png_gray(out / "masks_sfm" / f"{image_path.name}.png", (union.astype(np.uint8)) * 255)
+            if result.get("depth") is not None:
+                np.save(out / "depth" / f"{image_path.stem}.npy", np.asarray(result["depth"], dtype=np.float32))
+            union_history.append(int(union.sum()))
+            if redetect_every > 0 and union_collapsed(union_history, union_history[-1], args.redetect_collapse_fraction):
+                collapse = True
+        frames_since_detect += seg_end - pos
+        pos = seg_end
+    track_fps = n_frames / track_seconds if track_seconds > 0 else None
+    if args.preview:
+        late_intake = any(e["new_objects"] > 0 for e in detection_events[1:])
+        if len(results_all) == n_frames and objects and not late_intake:
+            write_video(
+                str(out / "tracked_preview.mp4"),
+                draw_tracks(frames, results_all, K, labels=[f"object_{i}" for i in range(len(objects))], show_depth=True),
+                fps=max(1, int(round(args.fps))),
+            )
+        else:
+            print("[wildtrack_track] preview skipped: not every frame has a track result", flush=True)
     summary = {
         "images_dir": str(args.images),
-        "n_frames": len(frames),
+        "n_frames": n_frames,
         "frame_size": [height, width],
         "fps": args.fps,
         "prompts": prompts,
-        "n_objects": len(boxes),
+        "n_objects": len(objects),
+        "redetect_every": redetect_every,
+        "detection_events": detection_events,
         "track_seconds": track_seconds,
-        "track_fps": len(frames) / track_seconds if track_seconds > 0 else None,
+        "track_fps": track_fps,
+        "wall_seconds": time.time() - started,
         "objects": objects,
     }
     (out / "tracks.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(
-        f"[wildtrack_track] {len(frames)} frames, {len(boxes)} object(s), "
-        f"{track_seconds:.1f}s ({summary['track_fps']:.2f} fps)",
+        f"[wildtrack_track] {n_frames} frames, {len(objects)} object(s), "
+        f"{len(detection_events)} detection pass(es), "
+        f"{track_seconds:.1f}s of tracking ({track_fps:.2f} fps)" if track_fps else
+        f"[wildtrack_track] {n_frames} frames, {len(objects)} object(s), no tracking ran",
         flush=True,
     )
     return 0
@@ -852,7 +1044,14 @@ def cmd_warp_masks(args: argparse.Namespace) -> int:
         for object_dir in object_dirs:
             source_path = object_dir / f"{name}.png"
             if not source_path.is_file():
-                raise RuntimeError(f"missing mask for {name} in {object_dir}")
+                # The object was not tracked yet in this frame (it
+                # entered the scene later): its warped mask is empty.
+                write_png_gray(
+                    masks_out / object_dir.name / f"{name}.png",
+                    np.zeros((target_camera["height"], target_camera["width"]), dtype=np.uint8),
+                )
+                warped_count += 1
+                continue
             mask = read_png_gray(source_path) > 0
             warped = warp_mask(mask, source_camera, target_camera)
             write_png_gray(masks_out / object_dir.name / f"{name}.png", warped.astype(np.uint8) * 255)
@@ -1003,6 +1202,12 @@ def main(argv: list[str] | None = None) -> int:
     track.add_argument("--min-box-score", type=float, default=0.6,
                        help="drop frame-0 detections under this score before tracking (default 0.6; 0 keeps all; 0.6 separated real objects from spurious ones in construction-footage measurements)")
     track.add_argument("--max-objects", type=int, default=8)
+    track.add_argument("--redetect-every", type=int, default=0,
+                       help="run detection again every N frames and take in objects that enter the scene late (0 = off, detect on frame 0 only). With it on, tracking runs in segments of 8 frames and boxes are carried forward between detection passes.")
+    track.add_argument("--redetect-collapse-fraction", type=float, default=0.35,
+                       help="when the tracked mask area of the latest frame falls under this fraction of the running median, re-detect at the next segment boundary instead of waiting for the interval")
+    track.add_argument("--redetect-match-iou", type=float, default=0.3,
+                       help="a fresh detection belongs to an already-tracked object when its box overlaps that object's last known box by at least this intersection over union")
     track.add_argument("--preview", action="store_true")
     track.set_defaults(func=cmd_track)
 
