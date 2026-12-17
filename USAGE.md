@@ -146,6 +146,8 @@ Every option, with its default and what it means in plain English:
 | `--wildtrack-min-fraction` | `0.6` | Pruning rule: and in at least this fraction of the views where it projects inside the image. |
 | `--wildtrack-band-margin` | `0.3` | Metres added to both sides of each tracked object's depth band in the pruning rule. |
 | `--wildtrack-min-box-score` | `0.6` | Frame-0 detections under this score are not tracked (0 keeps all). 0.6 separated real objects from spurious ones in construction-footage measurements. |
+| `--wildtrack-redetect-every` | `0` (off) | Run detection again every this many frames during tracking and take in objects that enter the scene late (each records its start frame). Also re-detects early when the tracked mask area collapses. |
+| `--wildtrack-intrinsics` | none | Camera intrinsics for tracking as `fx,fy,cx,cy` in pixels. Without it the model library's guessed default intrinsics are used, and tracks.json records which source was used. |
 | `--colmap-init-max-forward-motion` | COLMAP's own default | Passed through to COLMAP's mapper as `--Mapper.init_max_forward_motion`. Forward-walking clips whose moving people are masked out can fail with 'no initial pair' under the default of 0.95, because the remaining static features move almost purely forward; 1.0 allows those pairs. |
 | `--quality-min-registered-fraction` | `0.5` | Phase 4: the smallest fraction of extracted frames COLMAP may register for the run to pass. At least half must register; a healthy run at the default frame rate registers nearly all of them. |
 | `--quality-min-mesh-vertices` | `1000` | Phase 4: the smallest vertex count the high-quality mesh may have. A room-scale mesh has many thousands; under 1000 is a degenerate extraction. |

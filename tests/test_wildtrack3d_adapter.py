@@ -420,3 +420,270 @@ def test_wildtrack_cli(tmp_path):
     assert cfg.wildtrack_enabled is True
     assert cfg.wildtrack_prompts == "person,vehicle"
     assert cfg.wildtrack_checkpoint == tmp_path / "model.ckpt"
+
+
+def _fake_det(scores, boxes, class_ids=None):
+    n = len(scores)
+    return {
+        "scores": np.array(scores, dtype=float),
+        "boxes2d": np.array(boxes, dtype=float),
+        "class_ids": np.array(class_ids if class_ids is not None else [0] * n),
+        "center": np.zeros((n, 3)),
+        "dims": np.ones((n, 3)),
+    }
+
+
+def test_detections_above_floor_order_and_shape():
+    det = _fake_det([0.5, 1.25, 0.9], [[0, 0, 10, 10], [20, 20, 60, 90], [100, 0, 140, 50]])
+    records = adapter._detections_above_floor(det, ["person"], 0.6)
+    assert [r["score"] for r in records] == [1.25, 0.9]  # best first, floor applied
+    assert records[0]["box_xyxy"] == [20.0, 20.0, 60.0, 90.0]
+    assert records[0]["prompt"] == "person"
+    assert records[0]["center_m"] == [0.0, 0.0, 0.0]
+    assert adapter._detections_above_floor(det, ["person"], 0.0)[0]["score"] == 1.25
+    assert len(adapter._detections_above_floor(det, ["person"], 0.0)) == 3
+
+
+def test_mask_bbox():
+    mask = np.zeros((10, 12), dtype=bool)
+    mask[2:5, 3:7] = True
+    assert adapter._mask_bbox(mask).tolist() == [3.0, 2.0, 7.0, 5.0]
+    assert adapter._mask_bbox(np.zeros((4, 4), dtype=bool)) is None
+
+
+def test_match_detections_matches_refreshes_and_intakes():
+    active = {
+        0: np.array([100.0, 100.0, 200.0, 300.0]),  # tracked worker
+        1: np.array([500.0, 100.0, 560.0, 300.0]),  # tracked post
+    }
+    detections = [
+        {"box_xyxy": [105.0, 98.0, 205.0, 302.0], "score": 1.2},   # the worker again
+        {"box_xyxy": [700.0, 100.0, 780.0, 320.0], "score": 0.9},  # someone new
+        {"box_xyxy": [102.0, 100.0, 198.0, 300.0], "score": 0.8},  # worker duplicate
+    ]
+    matched, fresh = adapter.match_detections(detections, active, min_iou=0.3)
+    assert matched == {0: 0}        # best detection claims the worker
+    assert fresh == [1, 2]          # the newcomer and the unclaimed duplicate
+    # An active object with no known box can never match.
+    matched2, fresh2 = adapter.match_detections(detections, {0: None}, min_iou=0.3)
+    assert matched2 == {} and fresh2 == [0, 1, 2]
+
+
+def test_union_collapsed():
+    history = [1000, 1100, 900, 1000]
+    assert adapter.union_collapsed(history, 300, 0.35) is True   # 300 < 0.35 * 1000
+    assert adapter.union_collapsed(history, 600, 0.35) is False
+    assert adapter.union_collapsed([1000, 900], 10, 0.35) is False  # too little history
+    assert adapter.union_collapsed([0, 0, 0, 0], 0, 0.35) is False  # nothing tracked yet
+
+
+def test_redetect_wiring(tmp_path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.write_bytes(b"weights")
+    cfg = make_cfg(
+        tmp_path,
+        wildtrack_enabled=True,
+        wildtrack_checkpoint=checkpoint,
+        wildtrack_redetect_every=16,
+    )
+    command = orchestrator.build_wildtrack_track_command(cfg)
+    assert command[command.index("--redetect-every") + 1] == "16"
+    default_command = orchestrator.build_wildtrack_track_command(make_cfg(tmp_path))
+    assert "--redetect-every" not in default_command
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_redetect_every=-1)
+
+
+def test_finite_vec_nulls():
+    assert adapter._finite_vec([1.0, 2.0, 3.0], 3) == [1.0, 2.0, 3.0]
+    assert adapter._finite_vec(None, 3) is None
+    assert adapter._finite_vec([1.0, float("nan"), 3.0], 3) is None
+    assert adapter._finite_vec([1.0, 2.0], 3) is None
+    assert adapter._finite_vec([float("inf"), 0.0, 0.0], 3) is None
+
+
+def test_rotation_yaw_pitch_roll_axes():
+    assert adapter.rotation_to_yaw_pitch_roll(np.eye(3)) == [0.0, 0.0, 0.0]
+    th = np.radians(30.0)
+    rz = np.array([[np.cos(th), -np.sin(th), 0], [np.sin(th), np.cos(th), 0], [0, 0, 1]])
+    assert adapter.rotation_to_yaw_pitch_roll(rz) == [30.0, 0.0, 0.0]
+    ry = np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+    assert adapter.rotation_to_yaw_pitch_roll(ry) == [0.0, 30.0, 0.0]
+    rx = np.array([[1, 0, 0], [0, np.cos(th), -np.sin(th)], [0, np.sin(th), np.cos(th)]])
+    assert adapter.rotation_to_yaw_pitch_roll(rx) == [0.0, 0.0, 30.0]
+    assert adapter.rotation_to_yaw_pitch_roll(None) is None
+    assert adapter.rotation_to_yaw_pitch_roll(np.full((3, 3), np.nan)) is None
+
+
+def test_tracks_record_is_strict_json():
+    import json as _json
+    record = {
+        "center_m": adapter._finite_vec([float("nan")] * 3, 3),
+        "dims_m": adapter._finite_vec([0.5, 1.5, 0.6], 3),
+        "rotation": adapter._rotation_or_none(None),
+        "yaw_pitch_roll_deg": adapter.rotation_to_yaw_pitch_roll(np.eye(3)),
+    }
+    text = _json.dumps(record, allow_nan=False)  # must not raise
+    assert _json.loads(text)["center_m"] is None
+
+
+def test_intrinsics_wiring(tmp_path):
+    checkpoint = tmp_path / "model.ckpt"
+    checkpoint.write_bytes(b"weights")
+    cfg = make_cfg(
+        tmp_path,
+        wildtrack_enabled=True,
+        wildtrack_checkpoint=checkpoint,
+        wildtrack_intrinsics="1000,1000,960,540",
+    )
+    command = orchestrator.build_wildtrack_track_command(cfg)
+    assert command[command.index("--intrinsics") + 1] == "1000,1000,960,540"
+    default_command = orchestrator.build_wildtrack_track_command(make_cfg(tmp_path))
+    assert "--intrinsics" not in default_command
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_intrinsics="1000,1000,960")
+    with pytest.raises(ValueError):
+        make_cfg(tmp_path, wildtrack_intrinsics="-5,1000,960,540")
+
+
+def test_smooth_vectors():
+    series = [[0.0, 0.0, 2.0], [0.3, 0.0, 2.1], [0.0, 0.0, 1.9], [3.0, 0.0, 2.0]]
+    out = adapter.smooth_vectors(series, 3)
+    assert np.allclose(out[1], [0.1, 0.0, 2.0])   # mean of the three neighbours
+    assert np.allclose(out[3], [1.5, 0.0, 1.95])  # truncated window at the end
+    with_none = [[1.0, 1.0, 1.0], None, [1.2, 1.0, 1.0]]
+    out2 = adapter.smooth_vectors(with_none, 3)
+    assert out2[1] is None                     # missing stays missing
+    assert adapter.smooth_vectors(series, 0) == series   # off = identity
+    assert adapter.smooth_vectors(series, 1) == series
+
+
+def test_depth_band_from_box_corners():
+    record = {"center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6],
+              "rotation": np.eye(3).tolist()}
+    band, method = adapter.depth_band_for_record(record, margin=0.3)
+    assert method == "box_corners"
+    assert np.allclose(band, [2.0 - 0.3 - 0.3, 2.0 + 0.3 + 0.3])  # z extent is dims[2]=0.6
+    # The old rule on the same record is far looser (set by the height).
+    old_half = 0.5 * 1.5 + 0.3
+    assert band[1] - band[0] < 2 * old_half
+    # Rotated 90 degrees about Y: the depth extent becomes the width.
+    th = np.pi / 2
+    ry = np.array([[np.cos(th), 0, np.sin(th)], [0, 1, 0], [-np.sin(th), 0, np.cos(th)]])
+    band2, _ = adapter.depth_band_for_record({**record, "rotation": ry.tolist()}, margin=0.0)
+    assert np.allclose(band2, [2.0 - 0.25, 2.0 + 0.25])
+    # No rotation stored (schema 1): fall back to the original rule.
+    band3, method3 = adapter.depth_band_for_record(
+        {"center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6]}, margin=0.3)
+    assert method3 == "max_dim" and np.allclose(band3, [2.0 - old_half, 2.0 + old_half])
+    # Missing centre: no band.
+    assert adapter.depth_band_for_record({"center_m": None, "dims_m": [1, 1, 1]}, 0.3) == (None, "none")
+    # Smoothed values win when asked for.
+    rec = {"center_m": [0.0, 0.0, 9.0], "dims_m": [1.0, 1.0, 1.0],
+           "center_m_smoothed": [0.0, 0.0, 2.0], "dims_m_smoothed": [0.5, 1.5, 0.6],
+           "rotation": np.eye(3).tolist()}
+    band4, _ = adapter.depth_band_for_record(rec, margin=0.0, use_smoothed=True)
+    assert np.allclose(band4, [1.7, 2.3])
+
+
+def test_expected_centroid_colmap():
+    image = {"qvec": np.array([1.0, 0.0, 0.0, 0.0]), "tvec": np.array([0.0, 0.0, 0.0])}
+    assert np.allclose(adapter.expected_centroid_colmap([0.0, 0.0, 2.0], image, 2.0), [0.0, 0.0, 4.0])
+    moved = {"qvec": np.array([1.0, 0.0, 0.0, 0.0]), "tvec": np.array([1.0, 0.0, 0.0])}
+    assert np.allclose(adapter.expected_centroid_colmap([0.0, 0.0, 2.0], moved, 2.0), [-1.0, 0.0, 4.0])
+
+
+def test_run_log_appends_strict_lines(tmp_path):
+    log = tmp_path / "run_log.jsonl"
+    adapter.append_run_log(log, {"stage": "track", "n_frames": 32})
+    adapter.append_run_log(log, {"stage": "prune", "gaussians_dynamic": 10})
+    lines = log.read_text().strip().splitlines()
+    assert len(lines) == 2
+    import json as _json
+    first = _json.loads(lines[0])
+    assert first["stage"] == "track" and "ts_utc" in first
+    adapter.append_run_log(None, {"stage": "x"})  # no file, no error
+
+
+def test_series_stats_and_jitter():
+    stats = adapter.series_stats([2.0, 2.1, 1.9, 2.0])
+    assert stats["n"] == 4 and abs(stats["mean"] - 2.0) < 1e-9
+    assert stats["cv"] is not None and stats["cv"] < 0.05
+    assert adapter.series_stats([])["mean"] is None
+    records = [
+        {"frame_index": 0, "center_m": [0.0, 0.0, 2.0]},
+        {"frame_index": 1, "center_m": [0.3, 0.0, 2.0]},
+        {"frame_index": 2, "center_m": [0.3, 0.4, 2.0]},
+        {"frame_index": 4, "center_m": [9.0, 9.0, 9.0]},  # gap: not counted
+        {"frame_index": 5, "center_m": None},
+    ]
+    jitter = adapter.centre_jitter(records)
+    assert jitter["n_steps"] == 2
+    assert abs(jitter["mean_step_m"] - 0.35) < 1e-9
+    assert abs(jitter["path_length_m"] - 0.7) < 1e-9
+
+
+def test_analyse_command(tmp_path):
+    import json as _json
+    out = tmp_path / "wildtrack"
+    (out / "masks_by_object" / "object_0").mkdir(parents=True)
+    frames = []
+    for i in range(4):
+        mask = np.zeros((20, 20), dtype=np.uint8)
+        mask[5:10, 5 + i:10 + i] = 255
+        adapter.write_png_gray(out / "masks_by_object" / "object_0" / f"frame_{i:06d}.jpg.png", mask)
+        frames.append({
+            "frame_index": i, "image": f"frame_{i:06d}.jpg", "score": 1.0,
+            "center_m": [0.1 * i, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6], "mask_px": int((mask > 0).sum()),
+        })
+    tracks = {"schema_version": 2, "n_frames": 4, "objects": [
+        {"index": 0, "prompt_box": {"prompt": "person"}, "start_frame": 0, "frames": frames}]}
+    (out / "tracks.json").write_text(_json.dumps(tracks))
+    report_path = tmp_path / "analysis.json"
+    assert adapter.main(["analyse", "--tracks", str(out / "tracks.json"), "--report", str(report_path)]) == 0
+    report = _json.loads(report_path.read_text())
+    obj = report["objects"][0]
+    assert obj["presence_fraction"] == 1.0
+    assert obj["dims_m"]["height"]["mean"] == 1.5
+    assert obj["centre_jitter"]["n_steps"] == 3
+    assert 0.0 < obj["neighbour_mask_iou"]["mean"] < 1.0
+
+
+def test_export_boxes_command(tmp_path):
+    import json as _json
+    model = tmp_path / "model"
+    model.mkdir()
+    write_cameras_bin(model / "cameras.bin", {1: ("PINHOLE", 1920, 1080, [1000.0, 1000.0, 960.0, 540.0])})
+    write_images_bin(model / "images.bin", [
+        {"id": 1, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000001.jpg", "points": []},
+        {"id": 2, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000002.jpg", "points": []},
+    ])
+    frames = [
+        {"frame_index": i, "image": f"frame_{i + 1:06d}.jpg", "score": 1.1,
+         "center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6], "rotation": np.eye(3).tolist(),
+         "mask_px": 100}
+        for i in range(2)
+    ]
+    tracks = {"n_frames": 2, "objects": [
+        {"index": 0, "prompt_box": {"prompt": "person"}, "start_frame": 0, "frames": frames}]}
+    tracks_path = tmp_path / "tracks.json"
+    tracks_path.write_text(_json.dumps(tracks))
+    out = tmp_path / "boxes.json"
+    ply = tmp_path / "boxes.ply"
+    assert adapter.main(["export-boxes", "--tracks", str(tracks_path), "--model", str(model),
+                         "--out", str(out), "--ply", str(ply)]) == 0
+    payload = _json.loads(out.read_text())
+    assert payload["depth_scale"]["estimated"] is False
+    obj = payload["objects"][0]
+    # Identity pose, scale 1: centre (0,0,2), corners at centre +- dims/2.
+    assert np.allclose(obj["center_world"], [0.0, 0.0, 2.0])
+    corners = np.asarray(obj["corners_world"])
+    assert np.allclose(corners.min(axis=0), [-0.25, -0.75, 1.7])
+    assert np.allclose(corners.max(axis=0), [0.25, 0.75, 2.3])
+    assert len(obj["edges"]) == 12
+    for a, b in obj["edges"]:  # every edge joins corners differing on one axis
+        diff = np.abs(corners[a] - corners[b])
+        assert (diff > 1e-9).sum() == 1
+    assert "element vertex 8" in ply.read_text()
