@@ -12,6 +12,23 @@ Feed-forward front end (2026-12-12): `fourk4world_adapter.py` runs 4K4World (3-9
 
 Target hardware: NVIDIA RTX 4060 Ti 16 GB.
 
+## Method scope (decided 2026-12-17)
+
+This pipeline owns scene-scale reconstruction: walkthrough video to
+Gaussian splat plus TSDF mesh, COLMAP -> FasterGS. Two neighbouring
+jobs belong to other codebases, settled by the 2026-12-16 Digital Twin
+Catalog benchmark (Mallard ring 1, one reporter, identical inputs):
+
+- **Object meshes** (single object, posed multi-view capture): SAM 3D-V
+  with the local split-decode adapter. It beat 4DAnything on every
+  scored column (F-score 0.7437 against 0.7102, Chamfer 0.7841 against
+  0.8859) and reproduced its published numbers locally.
+- **Dynamic video-to-4D**: 4DAnything, in the video-to-4d project.
+  SAM 3D-V has no temporal mode and is not a candidate there.
+
+Neither result changes this pipeline: neither method produces
+scene-scale splats.
+
 Full design: [ENGINEERING_PLAN.md](ENGINEERING_PLAN.md) (v2.1, 2026-11-29)
 
 ## Status
