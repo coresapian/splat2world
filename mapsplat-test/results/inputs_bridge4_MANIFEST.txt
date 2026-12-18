@@ -1,0 +1,9 @@
+sorted_index filename role
+0 DSC_1174.JPG input
+27 DSC_1206.JPG input
+55 DSC_1234.JPG input
+82 DSC_1264.JPG input
+13 DSC_1188.JPG heldout
+41 DSC_1220.JPG heldout
+69 DSC_1248.JPG heldout
+96 DSC_1278.JPG heldout
