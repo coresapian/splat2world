@@ -95,7 +95,7 @@ Mobile note: the SDFleap scene cannot realistically load on an iPhone-class devi
 
 ## Photo colours baked onto derived copies of both dragon meshes (2026-12-15)
 
-David asked for the dragon textured, and approved baking photo colours onto copies. SDFleap itself outputs geometry only (its mesh.ply stores x, y, z per vertex and nothing else), so the colours were derived here, from the scan's own 100 photos. The scored meshes and their grey scenes are untouched; the coloured files are display copies.
+The user asked for the dragon textured, and approved baking photo colours onto copies. SDFleap itself outputs geometry only (its mesh.ply stores x, y, z per vertex and nothing else), so the colours were derived here, from the scan's own 100 photos. The scored meshes and their grey scenes are untouched; the coloured files are display copies.
 
 Method (harness/colour_mesh.py in the benchmark working folder on ai-gpu): for each mesh, vertex normals are computed from the faces; each vertex is projected into all 100 COLMAP cameras of the scan (sparse/0, PINHOLE 2357x1946, the frame both meshes share with the cameras); occlusion is tested with a per-view z-buffer built from the mesh's own vertices at full image resolution (torch scatter amin; a vertex counts as visible in a view when its depth is within 0.01 scene units of the nearest vertex at its pixel); visible samples are averaged weighted by the head-on-ness of the view (dot of normal and viewing direction, floor 0.02). No GPU rasterizer was available in the environment (no pytorch3d, no nvdiffrast), so the z-buffer is the torch scatter method. Vertices seen by no camera are filled with neutral mid-grey (128) and counted.
 
