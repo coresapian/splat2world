@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, ITERATION 5: RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Iteration 5: 0.025 cage plus crease rings
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Iteration 5: 0.025 cage plus crease rings
 placed half a cell inside."
 Exactly two changes from iteration 4A (the winning variant of iteration 4), everything else
 identical: same feature set (`feature_lines3.json`, 13 circles, completeness PASS carried), same

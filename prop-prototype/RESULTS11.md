@@ -1,6 +1,6 @@
 # splat2world: TSDF voxel scoping landed + full mesh rebuilt + tower prop retest (RESULTS11)
 
-Date: 2026-12-01 (America/Denver). Ordered by David (button pick, 2026-12-01):
+Date: 2026-12-01 (America/Denver). Ordered by the user (button pick, 2026-12-01):
 "Land the fix and scope the voxel size to the subject, then rerun" - the two
 loose ends RESULTS10 left: (1) `tsdf_mesh.py` as shipped crashes on pycolmap's
 3x4 view matrix and only the ai-gpu working copy carried the fix; (2) the mesh

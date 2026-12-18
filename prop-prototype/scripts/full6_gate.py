@@ -2,7 +2,7 @@
 (recorded spec amendment G), applied side by side with the old
 point-fit gate on the unchanged full5/full4 tower target.
 
-David's decision (2026-12-02): redefine the prop completeness gate
+The user's decision (2026-12-02): redefine the prop completeness gate
 for TSDF meshes, then re-measure the tower. One design pass,
 validated on the known cases before the disputed edges are scored;
 no criterion was iterated against the disputed edges.

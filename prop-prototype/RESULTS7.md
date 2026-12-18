@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, TEST A (iteration 7): RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Run all these tests" - the follow-on
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Run all these tests" - the follow-on
 tests named at the close of iteration 6. This test: a **second object** and a
 **non-round object** combined - the white box truck parked on the dirt road east of the
 tower - run through the FINAL SPEC of RESULTS6 **without the circles machinery**: feature
@@ -106,7 +106,7 @@ stop, which the spec and the test order both prohibit.
 | overshoot mean / p95 | <= 0.02 / <= 0.08 | not reached | - |
 | creased cage edges | <= 25% | not reached (no cage) | - |
 | rim position / approach / top height | <= 0.02 / <= 0.02 / <= 0.005 | not reached (no fitted rim) | - |
-| render/feature check | advisory (David 2026-11-30) | mound with a tear; advisory only, no measured gate was reached, so the advisory rule does not soften the verdict | recorded |
+| render/feature check | advisory (per the user, 2026-11-30) | mound with a tear; advisory only, no measured gate was reached, so the advisory rule does not soften the verdict | recorded |
 
 **Adaptations, stated per the test order.** (1) Feature lines are straight line
 segments, not circles - the object has no rotational symmetry; the detectors, thresholds

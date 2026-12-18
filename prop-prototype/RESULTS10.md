@@ -1,6 +1,6 @@
 # splat2world: FULL-run TSDF mesh stage + prop test on the full mesh (RESULTS10)
 
-Date: 2026-11-30 (America/Denver). Ordered by David: run the full run's TSDF mesh stage
+Date: 2026-11-30 (America/Denver). Ordered by the user: run the full run's TSDF mesh stage
 from this chat (explicitly accepting that it duplicates the TSDF mesh gate chat's
 assignment), then re-run the tower prop under the RESULTS6 spec with the new full-run
 TSDF mesh as the source, and compare against prop 6.
@@ -150,7 +150,7 @@ reads as a smooth low dome with a raised lump for the core, individual triangles
 **Verdict: FALLBACK.** The subprocess returns the cleaned raw segment,
 `full_tower_only.ply` (638 verts / 1,181 faces), with the failed completeness scores
 in `full_metadata.json`. Prop 6's verdict does not carry over and is not changed:
-prop 6 shipped from the smoke mesh under David's measured-gates ruling; this test
+prop 6 shipped from the smoke mesh under the user's measured-gates ruling; this test
 shows the same spec, fed the full run's TSDF mesh, refuses the same object because
 the source does not contain its edges.
 

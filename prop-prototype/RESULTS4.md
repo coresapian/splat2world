@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, ITERATION 4: RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Iteration 4: finer cage at the feature lines."
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Iteration 4: finer cage at the feature lines."
 Runs BOTH levers named at the end of iteration 3 as two variants, everything else identical to
 iteration 3: same feature set (`feature_lines3.json`, 13 circles, completeness PASS carried), same
 tower-only target (`tower_only.ply`, 3,516,258 verts), same shrinkwrap, same crease rule (crease only

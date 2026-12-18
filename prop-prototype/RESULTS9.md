@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, TEST C (iteration 9): RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David as the follow-on to Test B: run the
+Date: 2026-11-30 (America/Denver). Ordered by the user as the follow-on to Test B: run the
 same segmentation-source test on `object_005.ply`, the file RESULTS8 identified as the
 largest object carrying an actual verdict in `instance_recon.json`. Same rules as
 Test B: the RESULTS6 final spec fed with a **true segmentation output**, the file used
@@ -112,7 +112,7 @@ pipeline past its own gate.
 | coverage / overshoot | <= 0.02/0.05, <= 0.02/0.08 | not reached | - |
 | creased cage edges | <= 25% | not reached (no cage) | - |
 | rim gates | <= 0.02 etc. | not reached (no rim) | - |
-| render/feature check | advisory (David 2026-11-30) | shredded crumpled sheet; advisory only, no measured gate reached | recorded |
+| render/feature check | advisory (per the user, 2026-11-30) | shredded crumpled sheet; advisory only, no measured gate reached | recorded |
 
 **Overall verdict: FALLBACK** - the subprocess returns the segment unchanged
 (`seg5_target.ply`) with the failed scores in `seg5_metadata.json`.

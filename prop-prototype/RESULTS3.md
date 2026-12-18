@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, ITERATION 3: RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Iteration 3: derive the missing rims from the radial height profile."
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Iteration 3: derive the missing rims from the radial height profile."
 The ONLY change from iteration 2 is where the two missing rims come from: the radial height profile of the
 tower-only mesh instead of the smoothed normal field. Everything else (tower-only target, voxel remesh 0.09,
 shrinkwrap, snap tolerance 0.09 in (r, z), crease rule, Catmull-Clark level 2, cameras, gates) is identical,

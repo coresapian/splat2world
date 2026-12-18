@@ -1,10 +1,10 @@
 # splat2world prop subprocess prototype: RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Prototype first in Blender on one object, spec from what works."
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Prototype first in Blender on one object, spec from what works."
 Object: the circular concrete tower under construction at the centre of the DJI Mini 4 Pro orbit scene
 (round flat top slab, cylindrical central core, ring of round columns, circular base ring, sitting in an excavated pit).
 
-Blender version note: David said Blender 5.3; the Mac has **Blender 5.2.2 LTS** (`/opt/homebrew/bin/blender`,
+Blender version note: the user said Blender 5.3; the Mac has **Blender 5.2.2 LTS** (`/opt/homebrew/bin/blender`,
 build 2026-09-15). Nothing was installed or upgraded. All Blender work ran headless in Mac tmux session `propproto`.
 
 Source mesh (untouched): ai-gpu `/home/data/nvme1/splat2world-run/output-smoke/geometry/high_quality_mesh.ply`,

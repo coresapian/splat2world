@@ -1,6 +1,6 @@
 # SubD prop subprocess prototype
 
-Prototype-first experiment (David's order, 2026-11-30): can a hard-surface prop be
+Prototype-first experiment (the user's order, 2026-11-30): can a hard-surface prop be
 extracted from inside a large real-world splat2world scan and refitted as a clean,
 editable linear Catmull-Clark subdivision surface with projected creases, gated on
 measured error with a cleaned-raw-mesh fallback?

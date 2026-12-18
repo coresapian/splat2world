@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, TEST B (iteration 8): RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Run all these tests." This test:
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Run all these tests." This test:
 the RESULTS6 final spec fed with a **true segmentation output** instead of a hand-made
 crop - the largest single object file in the InstanceRecon smoke segmentation folder,
 `object_000.ply`, used **as** the segment: no geometric masking, no hand cleanup, only
@@ -105,7 +105,7 @@ test order and the spec both prohibit forcing the pipeline past its own gate.
 | coverage / overshoot | <= 0.02/0.05, <= 0.02/0.08 | not reached | - |
 | creased cage edges | <= 25% | not reached (no cage) | - |
 | rim gates | <= 0.02 etc. | not reached (no rim) | - |
-| render/feature check | advisory (David 2026-11-30) | shredded open sheet; advisory only, no measured gate reached | recorded |
+| render/feature check | advisory (per the user, 2026-11-30) | shredded open sheet; advisory only, no measured gate reached | recorded |
 
 **Overall verdict: FALLBACK in form** - the subprocess returns the segment unchanged
 (`seg_target.ply`) with the failed scores in `seg_metadata.json`. But the honest

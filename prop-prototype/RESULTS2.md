@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, ITERATION 2: RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Iteration 2: feature lines first, then cage and creases."
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Iteration 2: feature lines first, then cage and creases."
 Implements the draft spec from iteration 1 (RESULTS.md, steps 3-6 and its error gates) on the same object:
 the circular concrete tower cropped from the ai-gpu smoke mesh (`tower_crop.ply`, 3,804,371 verts /
 7,638,004 faces, prop-local frame: tower centre at origin, up = +Z, ground at Z ~ 0).

@@ -1,6 +1,6 @@
 # splat2world: TSDF voxel-scope iteration 4 - detector concentration fix attempt: band-normalised clustering, profile repairs, and four measured variants (RESULTS14)
 
-Date: 2026-12-01 (America/Denver). Iteration 4 on David's order
+Date: 2026-12-01 (America/Denver). Iteration 4 on the user's order
 "Fix all", aimed at the one fixable item on RESULTS13's "What binds
 now" list: **detector concentration**. The mesh is a fixed input
 (the scoped3 cleaned mesh, voxel 0.01495, 1,111,137 verts; not
@@ -217,7 +217,7 @@ not hidden by thresholds any more.
    GOF-era smoke mesh held such points; the TSDF full-run mesh
    holds rounded versions of the same edges. Whether a future
    iteration should fit ridges/surfaces instead of points is a
-   spec question for David, not a change this iteration makes:
+   spec question for the user, not a change this iteration makes:
    redefining the gate to pass would be exactly the silent
    loosening this run was ordered not to do.
 3. **Detector state after iteration 4:** amendment E is kept

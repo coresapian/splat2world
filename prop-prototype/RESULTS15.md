@@ -1,6 +1,6 @@
 # splat2world: TSDF voxel-scope iteration 5 - the completeness gate redefined for TSDF meshes (amendment G), tower re-measured (RESULTS15)
 
-Date: 2026-12-02 (America/Denver). David's decision (2026-12-02,
+Date: 2026-12-02 (America/Denver). The user's decision (2026-12-02,
 button pick in the main chat): **redefine the completeness gate,
 then re-measure the tower.** RESULTS14 closed by naming the gate
 itself as the open item: its point-feature model matches the
@@ -187,7 +187,7 @@ not by omission.
    points on any continuous surface - the X1/X3 rejections above
    are that failure measured. On this mesh they are, honestly,
    not edges.
-3. **The gate question David posed is now answered for the slab
+3. **The gate question the user posed is now answered for the slab
    class.** A bevel with a real ridge (slab top) is certifiable
    as a rounded edge with stated numbers; a transition with no
    ridge (underside, core inner) is not, under any criterion this

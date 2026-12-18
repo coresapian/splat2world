@@ -1,6 +1,6 @@
 # splat2world prop subprocess prototype, ITERATION 6: RESULTS
 
-Date: 2026-11-30 (America/Denver). Ordered by David: "Iteration 6, trim the cage outside the
+Date: 2026-11-30 (America/Denver). Ordered by the user: "Iteration 6, trim the cage outside the
 rim. Delete or pull in cage material beyond the slab rim circle before subdivision, keeping
 everything else from iteration 5, and judge with the corrected slab gate, overshoot mass
 against twice the original baseline, alongside the shoulder profile numbers. This is the last
@@ -23,7 +23,7 @@ break - immediately, in the first profile bin past the rim - and the slab oversh
 from 0.76% to **0.0%**. Every measured gate in the corrected gate set passes, the first time
 any prop has done that. Prop 6 still does **NOT** ship, on one gate only: the human
 render/feature gate, and only on its core-top component (the slab component now passes). The
-shoulder question David posed is answered the other way from the closing branch: the limit was
+shoulder question the user posed is answered the other way from the closing branch: the limit was
 not the scan, it was cage material that should not have been there.
 
 ## The three questions, answered plainly
@@ -71,7 +71,7 @@ original bin for bin. That disagreement between the render read and the core num
 already recorded in iter5 and is not resolved here; the trim never touched the core. So the
 verdict is: **prop 6 does not ship under the gates as written, and the only remaining failure
 is a human render judgement on a part whose every measurement passes.** Whether that gate
-should keep veto power over a fully measured pass is a spec decision for David, recorded in
+should keep veto power over a fully measured pass is a spec decision for the user, recorded in
 the final spec below as an open decision, not silently resolved by this run.
 
 ## Step 1: the trim, defined precisely
@@ -287,13 +287,13 @@ object only, 150,000 samples each way unless stated:
   percentile. The z_p99 shoulder profile is still reported for every run as the shape
   record, and was the evidence that convicted and then vindicated the trim.
 - render/feature check: same-camera render pair (original vs fitted), human-read.
-  **OPEN DECISION (for David)**: in iter6 every measured gate passes and the render gate
+  **OPEN DECISION (for the user)**: in iter6 every measured gate passes and the render gate
   fails on the core top alone, whose profile numbers match the original bin for bin - the
   gate reads a sloping noisy cap from above, the numbers grade its cliff from the side.
   The spec does not resolve whether the render gate keeps veto power in that situation.
   Until it is decided, the render gate stands and a prop in this situation does not ship.
 
-  **DECIDED (David, 2026-11-30, button pick: "Ship prop 6: measured gates rule, render
+  **DECIDED (the user, 2026-11-30, button pick: "Ship prop 6: measured gates rule, render
   gate becomes advisory")**: when every measured gate passes, the render/feature check
   is advisory. A failed render read is recorded in the prop's metadata as a named
   warning (for prop 6: "render: core top reads soft from above, profile matches the
@@ -321,7 +321,7 @@ where the fallback is held back by a single human gate rather than by measuremen
 ## Honest limits
 
 1. The prototype question closes on the shoulder, not on everything. The trim lever was the
-   last named lever and it worked; the case is NOT closed in David's closing sense ("the
+   last named lever and it worked; the case is NOT closed in the user's closing sense ("the
    limit is the scan") - the scan's rim spread caused the defect, but a cage step fixed it,
    so the limit was the process, and the process now contains the fix.
 2. Prop 6 still does not ship: the render/feature gate fails on the core top. That gate is a
