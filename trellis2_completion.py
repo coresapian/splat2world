@@ -4,7 +4,7 @@ Step one (instance_recon.py) decomposes a scene into per-object
 MEASURED meshes: every surface in them was fused from depths the
 cameras actually observed. Most of those objects are open, because
 no camera ever saw their far side. This stage is the optional
-second step David ordered on 2026-11-30: complete each object with
+second step the user ordered on 2026-11-30: complete each object with
 TRELLIS.2 (Microsoft, "Native and Compact Structured Latents for 3D
 Generation", arXiv:2512.14692; code and weights MIT, released
 2025-11-26 / 2025-11-30).
