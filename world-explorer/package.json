@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 5173",
+    "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host 0.0.0.0 --port 5173",
+    "preview": "vite preview --host 127.0.0.1 --port 5173",
     "test": "node --test tests/"
   },
   "dependencies": {
@@ -17,9 +17,9 @@
   "devDependencies": {
     "@types/three": "^0.180.0",
     "typescript": "^5.8.3",
-    "vite": "^6.4.1"
+    "vite": "^6.4.4"
   },
   "overrides": {
-    "rollup": "4.52.5"
+    "rollup": "4.59.0"
   }
 }
