@@ -1,0 +1,28 @@
+{
+  "cage_verts_voxel": 12792,
+  "cage_faces_voxel": 12832,
+  "cage_quad_fraction": 1.0,
+  "voxel_size": 0.09,
+  "cage_verts": 12792,
+  "cage_faces": 12832,
+  "cage_edges": 25664,
+  "creased_edges": 23824,
+  "crease_dist_threshold": 0.05,
+  "subd_levels": 2,
+  "subd_verts": 205272,
+  "subd_faces_tri": 410624,
+  "dist_crop_to_subd": {
+    "mean": 0.012823780486282915,
+    "median": 0.010665969457477331,
+    "p95": 0.02942963177338242,
+    "max": 0.15680614113807678,
+    "n": 150000
+  },
+  "dist_subd_to_crop": {
+    "mean": 0.01916702307917662,
+    "median": 0.011247585993260145,
+    "p95": 0.0691074695438146,
+    "max": 0.27221915125846863,
+    "n": 150000
+  }
+}

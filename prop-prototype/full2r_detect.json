@@ -1,0 +1,337 @@
+{
+  "nv": 603824,
+  "nf": 1157532,
+  "unique_edges": 1771430,
+  "interior_edges": 1701166,
+  "mean_edge": 0.01414194751844778,
+  "smooth_k": 25,
+  "components_in_crop": 164,
+  "component_sizes_top8": [
+    553800,
+    45733,
+    4291,
+    238,
+    222,
+    119,
+    76,
+    48
+  ],
+  "target_rule": {
+    "name": "component-keeping (bbox chaining)",
+    "size_floor_verts": 500,
+    "gap_units": 0.1,
+    "kept": [
+      {
+        "label": 0,
+        "verts": 553800,
+        "bbox_min": [
+          -3.398,
+          -3.351,
+          -0.428
+        ],
+        "bbox_max": [
+          3.4,
+          3.047,
+          0.743
+        ],
+        "reason": "largest component"
+      },
+      {
+        "label": 2,
+        "verts": 45733,
+        "bbox_min": [
+          -0.769,
+          -0.977,
+          0.266
+        ],
+        "bbox_max": [
+          0.895,
+          0.733,
+          1.194
+        ],
+        "reason": "bbox intersects kept-set bbox expanded by GAP=0.1"
+      },
+      {
+        "label": 19,
+        "verts": 4291,
+        "bbox_min": [
+          -1.017,
+          2.905,
+          -0.15
+        ],
+        "bbox_max": [
+          0.717,
+          3.351,
+          0.042
+        ],
+        "reason": "bbox intersects kept-set bbox expanded by GAP=0.1"
+      }
+    ],
+    "target_verts": 603824,
+    "target_faces": 1157532
+  },
+  "frac_smoothed_ge_10": 0.04030118166010842,
+  "n_smoothed_ge_10": 68559,
+  "frac_smoothed_ge_15": 0.011930052681513738,
+  "n_smoothed_ge_15": 20295,
+  "frac_smoothed_ge_20": 0.00402958911711144,
+  "n_smoothed_ge_20": 6855,
+  "frac_smoothed_ge_25": 0.0015271878229402656,
+  "n_smoothed_ge_25": 2598,
+  "frac_smoothed_ge_30": 0.0006360343435032207,
+  "n_smoothed_ge_30": 1082,
+  "frac_smoothed_ge_35": 0.0002974430478859794,
+  "n_smoothed_ge_35": 506,
+  "frac_raw_ge_20": 0.41914898369706427,
+  "frac_raw_ge_35": 0.243755753406781,
+  "threshold_amendment": {
+    "formula": "threshold = max(floor, round(base * S_target / S_smoke))",
+    "S_smoke": 58858,
+    "S_target": 20295,
+    "ratio": 0.34481293961738424,
+    "peak_bin": {
+      "old": 300,
+      "new": 103,
+      "floor": 20
+    },
+    "cluster_support": {
+      "old": 800,
+      "new": 276,
+      "floor": 50
+    },
+    "circle_points": {
+      "old": 600,
+      "new": 207,
+      "floor": 50
+    },
+    "residual_median_max": 0.04
+  },
+  "clustering_old_thresholds": {
+    "peak_bins": 0,
+    "peak_components": 0,
+    "accepted": []
+  },
+  "clustering_amended_thresholds": {
+    "peak_bins": 39,
+    "peak_components": 15,
+    "accepted": [
+      {
+        "component": 1,
+        "support": 345,
+        "r_range": [
+          3.05,
+          3.15
+        ],
+        "z_range": [
+          -0.1,
+          -0.05
+        ],
+        "peak_bin_count": 214
+      },
+      {
+        "component": 2,
+        "support": 305,
+        "r_range": [
+          2.9,
+          3.0
+        ],
+        "z_range": [
+          -0.05,
+          0.0
+        ],
+        "peak_bin_count": 176
+      },
+      {
+        "component": 3,
+        "support": 852,
+        "r_range": [
+          0.85,
+          1.05
+        ],
+        "z_range": [
+          0.0,
+          0.2
+        ],
+        "peak_bin_count": 179
+      },
+      {
+        "component": 9,
+        "support": 491,
+        "r_range": [
+          2.3,
+          2.45
+        ],
+        "z_range": [
+          0.25,
+          0.3
+        ],
+        "peak_bin_count": 167
+      },
+      {
+        "component": 11,
+        "support": 461,
+        "r_range": [
+          2.95,
+          3.05
+        ],
+        "z_range": [
+          0.35,
+          0.45
+        ],
+        "peak_bin_count": 193
+      },
+      {
+        "component": 12,
+        "support": 381,
+        "r_range": [
+          1.85,
+          1.95
+        ],
+        "z_range": [
+          0.4,
+          0.5
+        ],
+        "peak_bin_count": 162
+      },
+      {
+        "component": 15,
+        "support": 1555,
+        "r_range": [
+          0.65,
+          1.0
+        ],
+        "z_range": [
+          0.8,
+          0.95
+        ],
+        "peak_bin_count": 196
+      }
+    ]
+  },
+  "cluster_threshold_deg": 15.0,
+  "sharp_edges": 20295,
+  "circles_fitted": [
+    {
+      "radius": 0.7943,
+      "height_z": 0.8623,
+      "n_points": 892,
+      "residual_median": 0.0404,
+      "residual_p90": 0.0713,
+      "cluster_support": 1555,
+      "cluster_peak_bin": 196,
+      "accepted": false
+    },
+    {
+      "radius": 0.9385,
+      "height_z": 0.1492,
+      "n_points": 793,
+      "residual_median": 0.043,
+      "residual_p90": 0.0826,
+      "cluster_support": 852,
+      "cluster_peak_bin": 179,
+      "accepted": false
+    },
+    {
+      "radius": 3.002,
+      "height_z": 0.4127,
+      "n_points": 501,
+      "residual_median": 0.0394,
+      "residual_p90": 0.0544,
+      "cluster_support": 461,
+      "cluster_peak_bin": 193,
+      "accepted": true
+    },
+    {
+      "radius": 2.3795,
+      "height_z": 0.2756,
+      "n_points": 491,
+      "residual_median": 0.0393,
+      "residual_p90": 0.069,
+      "cluster_support": 491,
+      "cluster_peak_bin": 167,
+      "accepted": true
+    },
+    {
+      "radius": 1.8937,
+      "height_z": 0.4547,
+      "n_points": 471,
+      "residual_median": 0.0368,
+      "residual_p90": 0.0562,
+      "cluster_support": 381,
+      "cluster_peak_bin": 162,
+      "accepted": true
+    },
+    {
+      "radius": 3.0917,
+      "height_z": -0.0684,
+      "n_points": 345,
+      "residual_median": 0.0247,
+      "residual_p90": 0.0407,
+      "cluster_support": 345,
+      "cluster_peak_bin": 214,
+      "accepted": true
+    },
+    {
+      "radius": 2.9557,
+      "height_z": -0.0293,
+      "n_points": 305,
+      "residual_median": 0.0205,
+      "residual_p90": 0.0415,
+      "cluster_support": 305,
+      "cluster_peak_bin": 176,
+      "accepted": true
+    }
+  ],
+  "sharp_midpoints_top_cells": [
+    {
+      "r_mid": 3.075,
+      "z_mid": -0.075,
+      "n": 214
+    },
+    {
+      "r_mid": 0.825,
+      "z_mid": 0.875,
+      "n": 196
+    },
+    {
+      "r_mid": 2.975,
+      "z_mid": 0.425,
+      "n": 193
+    },
+    {
+      "r_mid": 0.975,
+      "z_mid": 0.925,
+      "n": 186
+    },
+    {
+      "r_mid": 0.775,
+      "z_mid": 0.875,
+      "n": 185
+    },
+    {
+      "r_mid": 1.025,
+      "z_mid": 0.175,
+      "n": 179
+    },
+    {
+      "r_mid": 2.975,
+      "z_mid": -0.025,
+      "n": 176
+    },
+    {
+      "r_mid": 2.325,
+      "z_mid": 0.275,
+      "n": 167
+    },
+    {
+      "r_mid": 2.375,
+      "z_mid": 0.275,
+      "n": 166
+    },
+    {
+      "r_mid": 0.975,
+      "z_mid": 0.175,
+      "n": 162
+    }
+  ]
+}

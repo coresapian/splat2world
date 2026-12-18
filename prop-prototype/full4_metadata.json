@@ -1,0 +1,370 @@
+{
+ "record": "RESULTS13.md",
+ "status": "FALLBACK",
+ "prop": "circular concrete tower (same object as prop 6), from the full run TSDF mesh with subject-scoped voxel derivation, one-eighth subject box margin, and the voxel decoupled from the margin (derived from the UNEXPANDED core extent)",
+ "mesh_source": {
+  "file": "/home/data/nvme1/splat2world-run/output-full/geometry/high_quality_mesh_scoped3_clean.ply",
+  "raw_file": "/home/data/nvme1/splat2world-run/output-full/geometry/high_quality_mesh_scoped3.ply",
+  "fusion": "Open3D ScalableTSDFVolume via tsdf_mesh.py on branch tsdf-voxel-scope (commit 2550f14, decoupling iteration): voxel length 0.0149487 derived from the UNEXPANDED subject core extent 7.6538 / 512 (voxel_extent_source=subject_core_extent), while fusion integrates the EXPANDED box (expanded extent 9.5672, margin 0.9567 per side); truncation 0.05979, opacity threshold 0.5, image scale 0.5; subject box world min [-4.721,-3.221,0.458], max [4.846,4.134,5.663]",
+  "raw_counts": {
+   "vertices": 1524885,
+   "faces": 2526981
+  },
+  "cleaned_counts": {
+   "vertices": 1111137,
+   "faces": 2039883
+  },
+  "cleanup": {
+   "enabled": true,
+   "skipped": false,
+   "reason": null,
+   "vertices_before": 1524885,
+   "faces_before": 2526981,
+   "vertices_after": 1111137,
+   "faces_after": 2039883,
+   "outlier_vertices_removed": 0,
+   "outlier_faces_removed": 0,
+   "small_component_vertices_removed": 413748,
+   "small_component_faces_removed": 487098,
+   "components_before": 50069,
+   "components_after": 2,
+   "components_dropped_outlier": 0,
+   "components_dropped_small": 50067,
+   "thresholds": {
+    "outlier_sigma": 5.0,
+    "min_component_vertices": 10,
+    "min_component_fraction": 0.01
+   }
+  },
+  "subject_masked_pixels": "158601860 of 306773568 (51.7%)",
+  "stage_durations_seconds": {
+   "tsdf_mesh": 92.303154387002,
+   "mesh_cleanup": 1.899433960999886
+  }
+ },
+ "pipeline": {
+  "localisation": "RESULTS10 full local frame reused unchanged",
+  "target": "component-keeping rule (RESULTS12 fix C, GAP 0.10, floor 500) on the tower crop (cylinder local r <= 3.4, z in [-1.7, 1.35]): crop 631744 verts / 1212770 faces in 160 components; target 629341 verts / 1209731 faces, mean edge 0.0141; kept: [{\"label\": 47, \"verts\": 339056, \"bbox_min\": [-3.397, -3.386, -0.428], \"bbox_max\": [3.395, 2.896, 1.093], \"reason\": \"largest component\"}, {\"label\": 0, \"verts\": 270556, \"bbox_min\": [-3.399, -2.429, -0.309], \"bbox_max\": [3.223, 2.982, 0.947], \"reason\": \"bbox intersects kept-set bbox expanded by GAP=0.1\"}, {\"label\": 46, \"verts\": 19729, \"bbox_min\": [-0.432, 1.073, 0.081], \"bbox_max\": [1.654, 2.121, 0.436], \"reason\": \"bbox intersects kept-set bbox expanded by GAP=0.1\"}]",
+  "feature_detection": "smoothed normals (k=25 at mean edge 0.0141): 21755 sharp edges >= 15 deg (1.222% of 1779620 interior); amended clustering (peak 111 / support 296 / circle 222): 38 peak bins, 8 components, 5 clusters, 5 candidates, 2 accepted: [{\"radius\": 2.6634, \"height_z\": 0.4158, \"n_points\": 1234, \"residual_median\": 0.0535, \"residual_p90\": 0.0788, \"cluster_support\": 1853, \"cluster_peak_bin\": 230, \"accepted\": false}, {\"radius\": 3.0729, \"height_z\": 0.4032, \"n_points\": 1181, \"residual_median\": 0.0402, \"residual_p90\": 0.076, \"cluster_support\": 1972, \"cluster_peak_bin\": 424, \"accepted\": false}, {\"radius\": 2.3306, \"height_z\": 0.3142, \"n_points\": 1020, \"residual_median\": 0.0457, \"residual_p90\": 0.0723, \"cluster_support\": 1024, \"cluster_peak_bin\": 254, \"accepted\": false}, {\"radius\": 2.0602, \"height_z\": 0.3281, \"n_points\": 567, \"residual_median\": 0.0384, \"residual_p90\": 0.0724, \"cluster_support\": 703, \"cluster_peak_bin\": 203, \"accepted\": true}, {\"radius\": 2.4973, \"height_z\": 0.2982, \"n_points\": 479, \"residual_median\": 0.0298, \"residual_p90\": 0.0522, \"cluster_support\": 401, \"cluster_peak_bin\": 144, \"accepted\": true}]; radial profile: slab plateau z-mode 0.030000000000000013 (peak 20305), slab rim refined saturates at r 3.05 / z 0.589, core z-mode 0.8100000000000003 (peak 3387), core rim refined r 0.95 with z_p99 cliff 0.824 -> 0.119 (step 0.705)",
+  "cage": "not built (completeness gate stop)"
+ },
+ "measured_gates": {
+  "completeness": {
+   "verdict": "FAIL - STOP before cage work, per spec Step 4 (as amended by RESULTS12 D)",
+   "detail": "2 of 6 expected edges fitted. slab top rim NO (5,120 support verts within 0.06 of (2.80, 0.134); no accepted cluster or fitted line at rim height; profile refined rule saturates at the 3.05 table edge, z 0.589, the formwork band - same mechanical failure as RESULTS10/11/12). slab underside rim NO (4,777 support verts at (2.742, -0.021); no accepted cluster there). formwork ring YES (accepted smoothed-normal circles in the formwork band: (2.4973, 0.2982, residual 0.0298) and (2.0602, 0.3281, residual 0.0384); the candidate closest to the expected ring, (2.3306, 0.3142), was residual-rejected at 0.0457). core top inner rim NO (2,590 support verts at (0.497, 0.869); no fitted line there). core top outer rim YES (profile: z_p99 cliff 0.824 -> 0.119, step 0.705, at r 0.950). base ring top edge NO (0 support verts within 0.06 of (2.141, -0.346) in the target, the full crop, the RAW scoped3 fusion crop and the cleaned crop alike; see base_ring_investigation)."
+  },
+  "coverage_mean": {
+   "verdict": "NOT REACHED"
+  },
+  "coverage_p95": {
+   "verdict": "NOT REACHED"
+  },
+  "overshoot_mean": {
+   "verdict": "NOT REACHED"
+  },
+  "overshoot_p95": {
+   "verdict": "NOT REACHED"
+  },
+  "crease_selectivity": {
+   "verdict": "NOT REACHED"
+  },
+  "core_approach_error": {
+   "verdict": "NOT REACHED"
+  },
+  "core_cliff_position_error": {
+   "verdict": "NOT REACHED"
+  },
+  "slab_height_error": {
+   "verdict": "NOT REACHED"
+  },
+  "slab_overshoot_mass": {
+   "verdict": "NOT REACHED"
+  },
+  "render_check": {
+   "verdict": "NOT REACHED (no fitted prop)",
+   "detail": "advisory only; fallback crop render at iteration 6 cameras (render_full4_original.png / render_full4_original_zoom.png)"
+  }
+ },
+ "support_within_0.06_full4_target": {
+  "slab top rim": {
+   "within_0.06": 5120,
+   "within_0.15": 30008
+  },
+  "slab underside rim": {
+   "within_0.06": 4777,
+   "within_0.15": 32905
+  },
+  "formwork ring": {
+   "within_0.06": 5380,
+   "within_0.15": 30253
+  },
+  "core top inner rim": {
+   "within_0.06": 2590,
+   "within_0.15": 9783
+  },
+  "core top outer rim": {
+   "within_0.06": 1206,
+   "within_0.15": 4908
+  },
+  "base ring top edge": {
+   "within_0.06": 0,
+   "within_0.15": 70
+  }
+ },
+ "residual_diagnostic": {
+  "question": "should the residual acceptance (median <= 0.04) scale with voxel length?",
+  "data": {
+   "R10_unscoped": {
+    "voxel": 0.31146,
+    "candidates": []
+   },
+   "R11_scoped_full2r": {
+    "voxel": 0.0149487,
+    "candidates": [
+     {
+      "radius": 0.7943,
+      "height_z": 0.8623,
+      "residual_median": 0.0404,
+      "n_points": 892,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 0.9385,
+      "height_z": 0.1492,
+      "residual_median": 0.043,
+      "n_points": 793,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 3.002,
+      "height_z": 0.4127,
+      "residual_median": 0.0394,
+      "n_points": 501,
+      "accepted_at_0.04": true
+     },
+     {
+      "radius": 2.3795,
+      "height_z": 0.2756,
+      "residual_median": 0.0393,
+      "n_points": 491,
+      "accepted_at_0.04": true
+     },
+     {
+      "radius": 1.8937,
+      "height_z": 0.4547,
+      "residual_median": 0.0368,
+      "n_points": 471,
+      "accepted_at_0.04": true
+     },
+     {
+      "radius": 3.0917,
+      "height_z": -0.0684,
+      "residual_median": 0.0247,
+      "n_points": 345,
+      "accepted_at_0.04": true
+     },
+     {
+      "radius": 2.9557,
+      "height_z": -0.0293,
+      "residual_median": 0.0205,
+      "n_points": 305,
+      "accepted_at_0.04": true
+     }
+    ]
+   },
+   "R12_scoped2_full3": {
+    "voxel": 0.0186859,
+    "candidates": [
+     {
+      "radius": 2.251,
+      "height_z": 0.3175,
+      "residual_median": 0.0434,
+      "n_points": 1006,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 2.7017,
+      "height_z": 0.4377,
+      "residual_median": 0.0595,
+      "n_points": 752,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 3.0636,
+      "height_z": 0.4039,
+      "residual_median": 0.0446,
+      "n_points": 435,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 0.865,
+      "height_z": 0.9217,
+      "residual_median": 0.0379,
+      "n_points": 217,
+      "accepted_at_0.04": true
+     }
+    ]
+   },
+   "R13_scoped3_full4": {
+    "voxel": 0.0149487,
+    "candidates": [
+     {
+      "radius": 2.6634,
+      "height_z": 0.4158,
+      "residual_median": 0.0535,
+      "n_points": 1234,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 3.0729,
+      "height_z": 0.4032,
+      "residual_median": 0.0402,
+      "n_points": 1181,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 2.3306,
+      "height_z": 0.3142,
+      "residual_median": 0.0457,
+      "n_points": 1020,
+      "accepted_at_0.04": false
+     },
+     {
+      "radius": 2.0602,
+      "height_z": 0.3281,
+      "residual_median": 0.0384,
+      "n_points": 567,
+      "accepted_at_0.04": true
+     },
+     {
+      "radius": 2.4973,
+      "height_z": 0.2982,
+      "residual_median": 0.0298,
+      "n_points": 479,
+      "accepted_at_0.04": true
+     }
+    ]
+   }
+  },
+  "decision": "NOT SUPPORTED - tolerance stays 0.04, no amendment. The two runs at the SAME voxel 0.01495 (RESULTS11 retro and RESULTS13) span residuals 0.0205-0.0430 and 0.0298-0.0535: the spread within one voxel size (0.033) is larger than the shift between voxel sizes (candidate medians 0.0393 at voxel 0.01495, 0.0440 at 0.01869, 0.0402 at 0.01495 again). A voxel-scaled tolerance (e.g. 2.68 x voxel) would set 0.050 at voxel 0.01869 and accept a candidate at residual/voxel 2.32 while changing nothing at 0.01495, where 3 of 5 RESULTS13 candidates still fail. Residual is not a function of voxel alone on this data."
+ },
+ "base_ring_investigation": {
+  "edge_local": "(r 2.141, z -0.346)",
+  "support_within_0.06": {
+   "full4_target": 0,
+   "full4_crop_cleaned": 0,
+   "raw_scoped3_crop": 0,
+   "cleaned_scoped3_crop": 0,
+   "all_prior_full_run_targets": 0
+  },
+  "support_within_0.15": {
+   "full4_target": 70,
+   "raw_scoped3_crop": 100,
+   "cleaned_scoped3_crop": 70
+  },
+  "splat": {
+   "total_means": 3254775,
+   "near_ring_within_0.06": 18,
+   "near_ring_within_0.06_opaque_logit_gt0": 3,
+   "near_ring_within_0.15": 1853,
+   "near_ring_within_0.15_opaque_logit_gt0": 677,
+   "ring_radius_band_z_hist_0.1bins": {
+    "counts": [
+     1,
+     0,
+     1,
+     0,
+     3,
+     1,
+     44,
+     3606,
+     25053,
+     73694,
+     43313,
+     2562,
+     5,
+     1,
+     1,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "edges": [
+     -1.0,
+     -0.9,
+     -0.8,
+     -0.7,
+     -0.6,
+     -0.5,
+     -0.4,
+     -0.3,
+     -0.2,
+     -0.1,
+     -0.0,
+     0.1,
+     0.2,
+     0.3,
+     0.4,
+     0.5,
+     0.6,
+     0.7,
+     0.8,
+     0.9,
+     1.0
+    ]
+   }
+  },
+  "verdict": "ABSENT FROM THE SPLAT AS AN EDGE, therefore absent from the raw fusion; cleanup is exonerated (raw scoped3 crop also has 0 support verts within 0.06, 100 within 0.15). At the ring radius band (r 2.0-2.3) the splat means concentrate at z -0.1..+0.1 (117,007 of 148,285 in-band means), with only 44 means at z -0.4..-0.3 and 3 opaque means within 0.06 of the edge point: the low structure in the splat is a smooth slope, not a ring edge. Fusion reproduces that slope (cleaned crop z_p05 falls smoothly from -0.03 at r 1.4-1.6 to -0.31 at r 3.2-3.4)."
+ },
+ "comparison": {
+  "prop6_smoke_mesh": {
+   "completeness": "PASS 6 of 6",
+   "target_vertices": 3516258,
+   "verdict": "SHIP",
+   "voxel_length": "n/a (GOF-era smoke mesh)",
+   "core_cliff_step": 0.678
+  },
+  "results10_unscoped_tsdf": {
+   "completeness": "FAIL 0 of 6",
+   "target_vertices": 638,
+   "verdict": "FALLBACK",
+   "voxel_length": 0.31146,
+   "core_cliff_step": 0.047
+  },
+  "results11_scoped_tsdf": {
+   "completeness": "FAIL 0 of 6 (as recorded; 3 of 6 retroactively under RESULTS12 fixes C+D)",
+   "target_vertices": 553800,
+   "verdict": "FALLBACK",
+   "voxel_length": 0.0149487
+  },
+  "results12_scoped2_tsdf": {
+   "completeness": "FAIL 1 of 6",
+   "target_vertices": 375174,
+   "verdict": "FALLBACK",
+   "voxel_length": 0.0186859,
+   "core_cliff_step": 0.804
+  },
+  "results13_scoped3_tsdf": {
+   "completeness": "FAIL 2 of 6",
+   "target_vertices": 629341,
+   "verdict": "FALLBACK",
+   "voxel_length": 0.0149487,
+   "core_cliff_step": 0.705,
+   "sharp_edges_ge15": 21755,
+   "circles_accepted": 2
+  }
+ },
+ "deliverables": [
+  "full4_tower_only.ply (fallback: cleaned raw segment, component-keeping target of the scoped3 crop; on ai-gpu prop-prototype/ and this folder)",
+  "full4_metadata.json",
+  "RESULTS13.md",
+  "full4_detect.json / full4_profile.json / full4_diag.json",
+  "render_full4_original.png / render_full4_original_zoom.png (fallback crop at iteration 6 cameras, all crop components, per the RESULTS10/11/12 render convention)"
+ ],
+ "warnings": [
+  "the completeness gate stop is the spec working as designed; no gate was loosened in this iteration: the residual diagnostic was run and the measurements do NOT support scaling the 0.04 residual tolerance with voxel length, so it was left unchanged",
+  "decoupling the voxel from the margin restored the finer resolution at full margined coverage (voxel 0.0187 -> 0.01495, cleaned mesh 680,131 -> 1,111,137 verts) and doubled the fitted completeness (1 of 6 -> 2 of 6), but the slab rims and core inner rim still produce no accepted fitted line despite 2,590-5,380 support verts each, and the base ring edge is absent from the splat itself as a sharp feature"
+ ]
+}
