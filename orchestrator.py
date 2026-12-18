@@ -90,7 +90,7 @@ Completeness is TSDF closure only, recorded per object with Open3D's
 watertight verdict; no surface is hallucinated by a learned prior.
 
 Object completion (only with --complete-objects, which requires
---instance-recon) is the separate second step David ordered: for
+--instance-recon) is the separate second step the user ordered: for
 each instance, TRELLIS.2 (Microsoft, MIT, arXiv:2512.14692)
 GENERATES a complete object from a single observed view and the
 stage aligns it to the measured mesh by a similarity transform.

@@ -36,7 +36,7 @@ frame_000059.jpg (rows 0 to 95 at half scale), and the pipeline's
 background-removal step found no foreground in the resulting crop, so
 its bounding-box computation ran on an empty mask.
 
-Fixed in `368463c` (David's fix-all order, 2026-12-01): the stage now
+Fixed in `368463c` (the user's fix-all order, 2026-12-01): the stage now
 ranks up to five conditioning views by projected area and retries
 generation from the next view only for that vendor empty-foreground
 failure; any other generation error still propagates at once, and the
