@@ -2433,5 +2433,139 @@ class DvltRescaleIntrinsicsTests(unittest.TestCase):
         self.assertAlmostEqual(float(cys[0]), 1080.87, places=4)
 
 
+class PublishToSplatLibraryTests(unittest.TestCase):
+    """Publish stage: slug, record, PLY never published, failure surface."""
+
+    def _run_dir(self, tmp: Path, vertices: int = 3) -> Path:
+        run = tmp / "output-test"
+        (run / "visuals").mkdir(parents=True)
+        header = (
+            "ply\nformat ascii 1.0\n"
+            f"element vertex {vertices}\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "end_header\n"
+        )
+        body = "".join("0.0 0.0 0.0\n" for _ in range(vertices))
+        (run / "visuals" / "scene.ply").write_text(header + body)
+        return run
+
+    def test_publish_slug_sanitizes(self):
+        self.assertEqual(
+            orchestrator._publish_slug("splat2world-output phase 7!"),
+            "splat2world-output-phase-7",
+        )
+        self.assertEqual(orchestrator._publish_slug("!!!"), "scene")
+
+    def test_publish_record_and_no_ply(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = self._run_dir(Path(td))
+            commands = []
+            uploads = []
+
+            def fake_run(command, label):
+                commands.append(command)
+
+            def fake_upload(file_path, **kwargs):
+                uploads.append((Path(file_path).name, kwargs))
+
+            with mock.patch.object(orchestrator, "_publish_run", fake_run), \
+                    mock.patch.object(
+                        orchestrator, "_publish_upload", fake_upload
+                    ), \
+                    mock.patch.dict(
+                        "os.environ", {"SPLAT_PUBLISH_TOKEN": "unit-test"}
+                    ):
+                record = orchestrator.publish_to_splat_library(run)
+            self.assertEqual(record["scene_id"], "splat2world-output-test")
+            self.assertEqual(record["gaussians"], 3)
+            self.assertEqual(
+                record["link"],
+                "https://splat.coresapian.com/view/splat2world-output-test",
+            )
+            written = json.loads(
+                (run / "visuals" / "published.json").read_text()
+            )
+            self.assertEqual(written["scene_id"], record["scene_id"])
+            names = [name for name, _kwargs in uploads]
+            self.assertEqual(names, ["scene.spz"])
+            self.assertNotIn("scene.ply", names)
+            self.assertTrue(uploads[0][1]["first"])
+            self.assertTrue(uploads[0][1]["final"])
+            self.assertEqual(uploads[0][1]["token"], "unit-test")
+
+    def test_publish_upload_headers(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / "scene.spz"
+            f.write_bytes(b"spz-bytes")
+            captured = {}
+
+            class _Resp:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self):
+                    return b"{}"
+
+            def fake_urlopen(req):
+                captured["req"] = req
+                return _Resp()
+
+            with mock.patch.object(
+                orchestrator.urllib.request, "urlopen", fake_urlopen
+            ):
+                orchestrator._publish_upload(
+                    f,
+                    base_url="https://splat.coresapian.com",
+                    token="unit-test",
+                    scene_id="scene-x",
+                    name="Scene X",
+                    gaussians=5,
+                    first=True,
+                    final=True,
+                )
+            req = captured["req"]
+            self.assertEqual(req.full_url, "https://splat.coresapian.com/api/publish")
+            self.assertEqual(req.get_header("User-agent"), "splat2world-publish/1.0")
+            self.assertEqual(req.get_header("Authorization"), "Bearer unit-test")
+            self.assertEqual(req.get_header("X-scene-id"), "scene-x")
+            self.assertEqual(req.get_header("X-final"), "1")
+            self.assertEqual(req.get_header("X-first"), "1")
+
+    def test_publish_token_resolution(self):
+        with tempfile.TemporaryDirectory() as td:
+            token_file = Path(td) / "publish-token"
+            token_file.write_text("file-token\n")
+            with mock.patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("SPLAT_PUBLISH_TOKEN", None)
+                self.assertEqual(
+                    orchestrator._publish_token(token_file), "file-token"
+                )
+            with mock.patch.dict(
+                "os.environ", {"SPLAT_PUBLISH_TOKEN": "env-token"}
+            ):
+                self.assertEqual(
+                    orchestrator._publish_token(token_file), "env-token"
+                )
+            with mock.patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("SPLAT_PUBLISH_TOKEN", None)
+                with self.assertRaises(RuntimeError):
+                    orchestrator._publish_token(Path(td) / "missing")
+
+    def test_publish_missing_splat_returns_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "output-empty"
+            (run / "visuals").mkdir(parents=True)
+            self.assertEqual(
+                orchestrator._parse_publish_args(
+                    ["--output-dir", str(run)]
+                ),
+                1,
+            )
+
 if __name__ == "__main__":
     unittest.main()

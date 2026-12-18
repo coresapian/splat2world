@@ -122,6 +122,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -246,6 +249,13 @@ class Config:
     # initial pair' under the default, because the remaining static
     # features move almost purely forward; 1.0 allows those pairs.
     colmap_init_max_forward_motion: float | None = None
+    # Publish to the splat library (splat.coresapian.com), opt-in with
+    # --publish: at the end of a successful run, publish_to_splat_library
+    # registers the run's web copies in the hosted library, private by
+    # default. A publish failure is logged and never fails the run.
+    publish_enabled: bool = False
+    publish_rad_builder: str | None = None
+    publish_token_file: Path | None = None
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -4335,7 +4345,281 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), wildtrack=wildtrack_report)
     _write_metadata(cfg, metadata)
     ensure_quality_passed(quality)
+    if cfg.publish_enabled:
+        publish_start = time.perf_counter()
+        try:
+            record = publish_to_splat_library(
+                cfg.output_dir,
+                splat_transform_bin=cfg.splat_transform_bin,
+                rad_builder=cfg.publish_rad_builder,
+                token_file=cfg.publish_token_file,
+            )
+            metadata["splat_library"] = record
+        except Exception as error:  # publish must never fail the run
+            metadata["splat_library"] = {"error": str(error)}
+            print(
+                f"[publish] FAILED (run itself is unaffected): {error}",
+                flush=True,
+            )
+        durations["publish"] = time.perf_counter() - publish_start
+        _write_metadata(cfg, metadata)
     return metadata
+
+
+# ---------------------------------------------------------------------------
+# Publish to the splat library (splat.coresapian.com)
+# ---------------------------------------------------------------------------
+
+#: Gaussian count above which a RAD streaming copy is published beside
+#: the SPZ default web copy (the splat2world web delivery rule).
+RAD_GAUSSIAN_THRESHOLD = 2_000_000
+
+
+def _publish_slug(text: str) -> str:
+    """Scene id safe for the library: letters, digits, dash, underscore."""
+    slug = "".join(c if (c.isalnum() or c in "-_") else "-" for c in text)
+    return slug.strip("-") or "scene"
+
+
+def _publish_run(command: list[str], label: str) -> None:
+    """Run one publish step, raising a clear RuntimeError on failure."""
+    print(f"[publish] $ {shlex.join(command)}", flush=True)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise RuntimeError(
+            f"publish step {label!r} failed with exit code "
+            f"{result.returncode}: {tail[-1] if tail else 'no output'}"
+        )
+    for line in (result.stdout or "").strip().splitlines():
+        print(f"[publish] {line}", flush=True)
+
+
+#: Default machine publish token file (see _publish_token).
+DEFAULT_PUBLISH_TOKEN_FILE = Path("~/.config/splat2world/publish-token")
+
+
+def _publish_token(token_file: Path | None = None) -> str:
+    """Resolve the splat library machine publish token.
+
+    SPLAT_PUBLISH_TOKEN wins when set; otherwise the token file
+    (--publish-token-file, default ~/.config/splat2world/publish-token).
+    The value is never printed or logged.
+    """
+    env = os.environ.get("SPLAT_PUBLISH_TOKEN", "").strip()
+    if env:
+        return env
+    path = Path(token_file or DEFAULT_PUBLISH_TOKEN_FILE).expanduser()
+    if not path.is_file():
+        raise RuntimeError(
+            f"publish: token file not found: {path} "
+            "(or set the SPLAT_PUBLISH_TOKEN environment variable)"
+        )
+    token = path.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError(f"publish: token file is empty: {path}")
+    return token
+
+
+def _publish_upload(
+    file_path: Path,
+    *,
+    base_url: str,
+    token: str,
+    scene_id: str,
+    name: str,
+    gaussians: int,
+    first: bool,
+    final: bool,
+) -> None:
+    """Upload one file of a scene publish to POST /api/publish.
+
+    Standard library only. The file object is handed to urllib so the
+    body streams from disk instead of being buffered in memory.
+    """
+    url = base_url.rstrip("/") + "/api/publish"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        # Cloudflare bans the default Python-urllib signature at the
+        # edge (error 1010) before the request reaches the server.
+        "User-Agent": "splat2world-publish/1.0",
+        "Content-Type": "application/octet-stream",
+        "X-Scene-Id": scene_id,
+        "X-File-Name": file_path.name,
+        "X-Scene-Name": urllib.parse.quote(name, safe=""),
+        "X-Project": urllib.parse.quote("splat2world", safe=""),
+        "X-Gaussians": str(gaussians),
+    }
+    if first:
+        headers["X-First"] = "1"
+    if final:
+        headers["X-Final"] = "1"
+    size = file_path.stat().st_size
+    try:
+        with open(file_path, "rb") as body:
+            request = urllib.request.Request(
+                url, data=body, method="POST", headers=headers
+            )
+            with urllib.request.urlopen(request) as response:
+                response.read()
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", "replace")[:500]
+        raise RuntimeError(
+            f"publish: upload of {file_path.name} failed with "
+            f"HTTP {error.code}: {detail}"
+        ) from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(
+            f"publish: upload of {file_path.name} failed: {error.reason}"
+        ) from error
+    print(f"[publish] uploaded {file_path.name} ({size} bytes)", flush=True)
+
+
+def publish_to_splat_library(
+    output_dir: Path,
+    *,
+    splat_transform_bin: str = "splat-transform",
+    rad_builder: str | None = None,
+    token_file: Path | None = None,
+    base_url: str = "https://splat.coresapian.com",
+    scene_id: str | None = None,
+    name: str | None = None,
+    thumb: Path | None = None,
+) -> dict:
+    """Publish a finished run's web copies into the hosted splat library.
+
+    The SPZ copy is the default web copy (built from visuals/scene.ply
+    with splat-transform when the run does not already carry one); a RAD
+    copy is included when the scene is over RAD_GAUSSIAN_THRESHOLD and a
+    RAD file exists or a builder command (--publish-rad-builder, the
+    gaussian-splat-lite gsl-build-rad CLI) is configured. The PLY master
+    is never published. Files upload over HTTPS to the splat-viewer
+    server's POST /api/publish endpoint, one request per file, with the
+    machine publish token (SPLAT_PUBLISH_TOKEN when set, otherwise the
+    --publish-token-file, default ~/.config/splat2world/publish-token).
+    The server registers the scene in the catalog on the last file,
+    private by default (no grants and no share links are created here).
+    Publishing the same run again reuses the same scene id, and the
+    server replaces that scene's catalog entry and files: an update,
+    never a duplicate. No ssh access to the Proxmox host is needed.
+
+    Returns a dict with the scene id and the one-tap open link, also
+    written to visuals/published.json in the run folder. Raises
+    RuntimeError on any failure; run_pipeline catches that so a publish
+    failure never fails the training run itself.
+    """
+    output_dir = Path(output_dir)
+    splat = output_dir / "visuals" / "scene.ply"
+    if not splat.is_file():
+        raise RuntimeError(f"publish: trained splat not found: {splat}")
+    gaussians, _faces = read_ply_counts(splat)
+    scene_id = scene_id or _publish_slug(f"splat2world-{output_dir.name}")
+    name = name or f"splat2world {output_dir.name}"
+
+    spz = output_dir / "visuals" / "scene.spz"
+    if not spz.is_file():
+        _publish_run([splat_transform_bin, str(splat), str(spz)], "spz convert")
+    files = [spz]
+    if gaussians > RAD_GAUSSIAN_THRESHOLD:
+        rad = output_dir / "visuals" / "scene.rad"
+        if not rad.is_file() and rad_builder:
+            _publish_run(
+                [rad_builder, str(spz), str(rad)], "rad build"
+            )
+        if rad.is_file():
+            files.append(rad)
+        else:
+            print(
+                "[publish] RAD copy skipped: scene is over "
+                f"{RAD_GAUSSIAN_THRESHOLD} Gaussians but no scene.rad exists "
+                "and no RAD builder is configured (--publish-rad-builder)",
+                flush=True,
+            )
+
+    if thumb is None:
+        for candidate in (
+            output_dir / "visuals" / "thumb.jpg",
+            output_dir / "visuals" / "thumbnail.jpg",
+            output_dir / "web" / "thumb.jpg",
+            output_dir / "thumb.jpg",
+        ):
+            if candidate.is_file():
+                thumb = candidate
+                break
+    if thumb is not None and not Path(thumb).is_file():
+        raise RuntimeError(f"publish: thumbnail not found: {thumb}")
+    if thumb is None:
+        print(
+            "[publish] no thumbnail in the run folder; publishing without one",
+            flush=True,
+        )
+
+    token = _publish_token(token_file)
+    uploads = files + ([Path(thumb)] if thumb else [])
+    for index, upload in enumerate(uploads):
+        _publish_upload(
+            upload,
+            base_url=base_url,
+            token=token,
+            scene_id=scene_id,
+            name=name,
+            gaussians=gaussians,
+            first=index == 0,
+            final=index == len(uploads) - 1,
+        )
+    link = f"{base_url}/view/{scene_id}"
+    record = {
+        "scene_id": scene_id,
+        "name": name,
+        "project": "splat2world",
+        "gaussians": gaussians,
+        "files": [f.name for f in files],
+        "link": link,
+        "library": f"{base_url}/library",
+    }
+    (output_dir / "visuals" / "published.json").write_text(
+        json.dumps(record, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"[publish] published scene {scene_id} (private): {link}", flush=True)
+    return record
+
+
+def _parse_publish_args(argv: list[str]) -> int:
+    """Standalone publish command: orchestrator publish --output-dir RUN."""
+    parser = argparse.ArgumentParser(
+        prog="orchestrator publish",
+        description=(
+            "Publish a finished run's SPZ (and RAD, when over "
+            "2,000,000 Gaussians) web copies into the splat library at "
+            "splat.coresapian.com, private by default, and print the "
+            "one-tap open link. The training run is untouched."
+        ),
+    )
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--scene-id", default=None)
+    parser.add_argument("--name", default=None)
+    parser.add_argument("--thumb", type=Path, default=None)
+    parser.add_argument("--splat-transform-bin", default="splat-transform")
+    parser.add_argument("--rad-builder", default=None)
+    parser.add_argument("--publish-token-file", type=Path, default=None)
+    parser.add_argument("--base-url", default="https://splat.coresapian.com")
+    args = parser.parse_args(argv)
+    try:
+        record = publish_to_splat_library(
+            args.output_dir,
+            splat_transform_bin=args.splat_transform_bin,
+            rad_builder=args.rad_builder,
+            token_file=args.publish_token_file,
+            base_url=args.base_url,
+            scene_id=args.scene_id,
+            name=args.name,
+            thumb=args.thumb,
+        )
+    except (RuntimeError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(record["link"])
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -4438,6 +4722,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         ),
     )
     parser.add_argument("--segment", action="store_true")
+    parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--publish-rad-builder", default=None)
+    parser.add_argument("--publish-token-file", type=Path, default=None)
     parser.add_argument("--vcar-dir", type=Path, default=None)
     parser.add_argument("--vcar-config", type=Path, default=None)
     parser.add_argument("--vcar-data-root", type=Path, default=None)
@@ -4499,6 +4786,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         wildtrack_redetect_every=args.wildtrack_redetect_every,
         wildtrack_intrinsics=args.wildtrack_intrinsics,
         colmap_init_max_forward_motion=args.colmap_init_max_forward_motion,
+        publish_enabled=args.publish,
+        publish_rad_builder=args.publish_rad_builder,
+        publish_token_file=args.publish_token_file,
         vcar_dir=args.vcar_dir,
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,
@@ -4514,6 +4804,9 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "publish":
+        return _parse_publish_args(argv[1:])
     cfg, dry_run = _parse_args(argv)
     try:
         run_pipeline(cfg, dry_run=dry_run)
