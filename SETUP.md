@@ -437,6 +437,51 @@ the exported mesh's counts against the cleanup stage's own
 record, which the pipeline hands to the quality
 checks.
 
+## 9. Segment Anything (only for InstanceRecon runs, with `--instance-recon`)
+
+What it does here: predicted instance masks. The InstanceRecon stage
+(`instance_recon.py`, beside the orchestrator) runs Segment Anything's
+automatic mask generator on the posed undistorted images; everything
+after the masks (lifting, association, graph coloring, per-volume
+TSDF fusion, component extraction) uses the same Python environment
+as the TSDF stage (section 4), plus scipy, which that environment
+already carries on the target machine.
+
+Install the package into the pipeline Python environment:
+
+```
+pip install segment-anything
+```
+
+Download the checkpoint that matches `--sam-model-type` (the default
+is `vit_h`) from Meta's official release page,
+https://github.com/facebookresearch/segment-anything#model-checkpoints
+(for `vit_h`: `sam_vit_h_4b8939.pth`, about 2.6 GB), and pass its path
+with `--sam-checkpoint`. Segment Anything is Apache-2.0. The
+orchestrator checks the checkpoint file exists before any stage runs
+and stops, naming it, if it does not.
+
+There is no InstanceRecon authors' code to install: the paper
+(Schmid and others, 2026-11-27) has released no code and no weights
+(checked 2026-11-30), so the stage implements the paper's
+decomposition method itself, as its own module docstring records.
+
+## 10. TRELLIS.2 (only for completion runs, with `--complete-objects`)
+
+What it does here: per-object completion, step two of InstanceRecon. For each eligible instance, TRELLIS.2 generates a complete object from one observed view's image crop; the stage script (`trellis2_completion.py`, beside the orchestrator) aligns the generated mesh to the measured mesh and verifies the agreement. TRELLIS.2 is Microsoft's model: code at github.com/microsoft/TRELLIS.2, weights at huggingface.co/microsoft/TRELLIS.2-4B, both MIT (the pipeline also loads Meta's DINOv3 image encoder under its own licence). Paper: arXiv:2512.14692.
+
+TRELLIS.2 runs in its OWN environment, not the pipeline environment: its setup compiles custom CUDA packages (flash-attention, nvdiffrast, nvdiffrec, cumesh, o-voxel, flexgemm) against a CUDA toolkit (12.4 recommended) with PyTorch 2.6.0. Follow the repository's own installation section: clone the repository with `--recursive`, then run its `setup.sh` with the flags its README names, inside a fresh conda environment. Add Open3D and pycolmap to that environment afterwards (the completion script uses them for alignment, verification, and camera loading):
+
+```
+pip install open3d pycolmap
+```
+
+Point the orchestrator at the checkout with `--trellis2-repo` and at the environment's interpreter with `--completion-python-bin`. The weights download from Hugging Face on first pipeline load (or pre-download the `microsoft/TRELLIS.2-4B` snapshot and pass its path with `--trellis2-model`).
+
+Hardware, plainly: Microsoft states a graphics card with at least 24 GB of memory is necessary and has verified only A100 and H100 cards. On a 16 GB card the 512 resolution tier (`--completion-pipeline-tier 512`, the default) is the only tier expected to fit; prove it on one object (`--completion-max-objects 1`) before a full batch.
+
+Verified on a 16 GB card (RTX 4060 Ti, 2026-12-01, full 46-object village batch at the 512 tier, 45 completed): the vendor setup script installs unpinned dependencies, and three adjustments were needed in the TRELLIS.2 environment. Pin `transformers` to 4.57.x (with 5.x the vendor DINOv3 feature extractor fails, because the model's layer layout changed). Install `xformers` and run with the environment variable `SPARSE_ATTN_BACKEND` set to `xformers`: the sparse-attention default is flash-attention, its build is the fragile one, and the sparse config does not accept the `sdpa` backend that the dense attention accepts through `ATTN_BACKEND`. CuMesh needs newer CUDA headers than a 12.1 toolkit ships (the CUDA 12.8 CCCL headers overlaid on the local toolkit worked), and nvdiffrec needs the toolkit's stub `libcuda` directory on the library path. Full run record: `proof/trellis2-completion-results.md`.
+
 ## Troubleshooting
 
 | Problem | What it means | What to do |

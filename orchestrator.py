@@ -36,6 +36,20 @@ Pipeline (one input, end to end):
           -> mesh to GLB               (the cleaned exported mesh, converted
                                          from PLY to GLB in-process, standard
                                          library only)
+      -> instance reconstruction   (InstanceRecon, only with
+                                    --instance-recon: per-object
+                                    complete separate meshes, see
+                                    below; mutually exclusive with
+                                    --segment, because both write
+                                    output/segmentation/object_*.ply)
+      -> object completion         (TRELLIS.2, only with
+                                    --complete-objects: GENERATED
+                                    complete object per instance,
+                                    aligned to the measured mesh,
+                                    written to
+                                    segmentation/completed/; the
+                                    measured meshes are never
+                                    modified)
       -> collision mesh            (PlayCanvas splat-transform: voxelize,
                                     external fill, carve, collision mesh)
       -> quality checks            (Phase 4: verify the real outputs, see
@@ -68,6 +82,38 @@ other segmenter is substituted when VCAR or its inputs are missing.
 VCAR also needs its SAM3 service (sam3_segment_api.py) already running;
 the runner talks to it at --vcar-api-url and fails if it is not there.
 
+InstanceRecon reality check (checked against the paper, "InstanceRecon:
+Instance-Decomposed Scene Reconstruction from Sparse Views", Schmid,
+von Luetzow, Hladky, Dai, Niessner, 2026-11-27): the authors have
+released no code and no model weights, so there is no authors' program
+to drive the way VCAR is driven above. The paper's learned completion
+step (a TRELLIS.2 generative prior generating all volumes jointly) is
+therefore not part of this stage. The stage script beside this file,
+instance_recon.py, implements the paper's decomposition method with
+existing libraries: predicted instance masks from Segment Anything
+automatic mask generation on the posed undistorted images, depths
+rendered from the trained splat with gsplat, mask lifting to 3D with
+cross-view association, a proximity graph over the lifted instances,
+proximity-weighted graph coloring with soft constraints into N
+volumes (default 4, the paper's number; the largest instance, the
+terrain or room structure, is pinned to volume 0), per-volume TSDF
+fusion of only that volume's instances' depth pixels, and
+connected-component extraction into output/segmentation/object_*.ply.
+Completeness is TSDF closure only, recorded per object with Open3D's
+watertight verdict; no surface is hallucinated by a learned prior.
+
+Object completion (only with --complete-objects, which requires
+--instance-recon) is the separate second step the user ordered: for
+each instance, TRELLIS.2 (Microsoft, MIT, arXiv:2512.14692)
+GENERATES a complete object from a single observed view and the
+stage aligns it to the measured mesh by a similarity transform.
+Generated geometry is invented, not measured: it is written to
+segmentation/completed/ with _completed in every file name, the
+measured meshes are never modified, and the completion record
+names per object which file is measured and which is generated,
+with the alignment residual and depth-agreement verification
+against the measured mesh from the object's observed poses.
+
 Output layout (under --output-dir):
 
     geometry/high_quality_mesh.ply   faithful mesh from TSDF depth fusion
@@ -77,7 +123,31 @@ Output layout (under --output-dir):
     segmentation/object_*.ply        per-object Gaussian subsets from VCAR
                                      (only when --segment is given; the
                                      folder is created empty otherwise)
+                                     OR per-object complete meshes from
+                                     the InstanceRecon stage (only when
+                                     --instance-recon is given; the two
+                                     stages never run together)
     segmentation/lerf_ovs_summary.csv  VCAR runner summary (with --segment)
+    segmentation/instance_recon.json InstanceRecon stage record (with
+                                     --instance-recon): settings, the
+                                     proximity graph, the volume
+                                     coloring and its conflicts, and
+                                     per-object counts and watertight
+                                     verdicts
+    segmentation/completed/          GENERATED per-object meshes from
+                                     TRELLIS.2 completion (only when
+                                     --complete-objects is given):
+                                     object_<instance>_completed.ply,
+                                     aligned into the scene frame;
+                                     never a replacement for the
+                                     measured object_*.ply files
+    segmentation/instance_recon_completion.json
+                                     Completion stage record: per
+                                     object the measured file, the
+                                     generated file, the conditioning
+                                     view, the alignment transform
+                                     and residual, and the
+                                     depth-agreement verification
     metadata.json                    inputs, parameters, stage timings,
                                      output file paths, and (Phase 4) the
                                      quality check results under the single
@@ -256,6 +326,36 @@ class Config:
     publish_enabled: bool = False
     publish_rad_builder: str | None = None
     publish_token_file: Path | None = None
+    # InstanceRecon stage settings (only with --instance-recon).
+    # instance_recon_num_volumes = 4: the paper's volume count; touching
+    # objects are colored into different volumes so they stay separate
+    # meshes. instance_recon_proximity_distance = 0.0 means the stage
+    # script derives it from the TSDF voxel length (10x). The Segment
+    # Anything settings name the mask predictor the paper's "predicted
+    # instance masks" role is filled by in this pipeline.
+    instance_recon: bool = False
+    instance_recon_script: Path | None = None
+    sam_checkpoint: Path | None = None
+    sam_model_type: str = "vit_h"
+    instance_recon_num_volumes: int = 4
+    instance_recon_proximity_distance: float = 0.0
+    instance_recon_min_object_vertices: int = 100
+    # TRELLIS.2 completion settings (only with --complete-objects,
+    # which requires --instance-recon: it consumes that stage's
+    # record and measured meshes). Completion GENERATES a complete
+    # object per instance with TRELLIS.2 from one observed view and
+    # aligns it to the measured mesh; the measured mesh is never
+    # modified. The stage runs in the TRELLIS.2 environment, not the
+    # pipeline environment, so it has its own Python binary setting.
+    complete_objects: bool = False
+    completion_script: Path | None = None
+    completion_python_bin: str | None = None
+    trellis2_repo: Path | None = None
+    trellis2_model: str = "microsoft/TRELLIS.2-4B"
+    completion_pipeline_tier: str = "512"
+    completion_seed: int = 0
+    completion_min_measured_vertices: int = 1000
+    completion_max_objects: int = 0
     # Phase 4 quality thresholds. Every threshold is a named setting here,
     # never a number buried in a check. Reasoning for each default:
     #
@@ -370,6 +470,65 @@ class Config:
             raise ValueError(
                 f"dvlt_decode_chunk_size must be greater than zero, "
                 f"got {self.dvlt_decode_chunk_size!r}"
+            )
+        if self.instance_recon_script is None:
+            self.instance_recon_script = Path(__file__).with_name(
+                "instance_recon.py"
+            )
+        else:
+            self.instance_recon_script = Path(self.instance_recon_script)
+        if self.sam_checkpoint is not None:
+            self.sam_checkpoint = Path(self.sam_checkpoint)
+        if self.segment and self.instance_recon:
+            raise ValueError(
+                "segmentation (--segment) and instance reconstruction "
+                "(--instance-recon) cannot both be enabled: both write "
+                "output/segmentation/object_*.ply"
+            )
+        if self.instance_recon_num_volumes < 2:
+            raise ValueError(
+                "instance_recon_num_volumes must be at least 2, "
+                f"got {self.instance_recon_num_volumes!r}"
+            )
+        if self.instance_recon_proximity_distance < 0.0:
+            raise ValueError(
+                "instance_recon_proximity_distance must be zero (derive "
+                "from the voxel length) or positive, got "
+                f"{self.instance_recon_proximity_distance!r}"
+            )
+        if self.instance_recon_min_object_vertices < 1:
+            raise ValueError(
+                "instance_recon_min_object_vertices must be at least 1, "
+                f"got {self.instance_recon_min_object_vertices!r}"
+            )
+        if self.completion_script is None:
+            self.completion_script = Path(__file__).with_name(
+                "trellis2_completion.py"
+            )
+        else:
+            self.completion_script = Path(self.completion_script)
+        if self.trellis2_repo is not None:
+            self.trellis2_repo = Path(self.trellis2_repo)
+        if self.complete_objects and not self.instance_recon:
+            raise ValueError(
+                "object completion (--complete-objects) requires "
+                "instance reconstruction (--instance-recon): it "
+                "consumes that stage's record and measured meshes"
+            )
+        if self.completion_pipeline_tier not in ("512", "1024", "1536"):
+            raise ValueError(
+                "completion_pipeline_tier must be one of 512, 1024, "
+                f"1536, got {self.completion_pipeline_tier!r}"
+            )
+        if self.completion_min_measured_vertices < 1:
+            raise ValueError(
+                "completion_min_measured_vertices must be at least "
+                f"1, got {self.completion_min_measured_vertices!r}"
+            )
+        if self.completion_max_objects < 0:
+            raise ValueError(
+                "completion_max_objects must be zero (all eligible) "
+                f"or positive, got {self.completion_max_objects!r}"
             )
         if not 0.0 < self.image_scale_factor <= 1.0:
             raise ValueError(
@@ -1192,6 +1351,34 @@ def wildtrack_isolation_dir(cfg: Config) -> Path:
 def wildtrack_prune_report_path(cfg: Config) -> Path:
     """Prune/isolation counts written by the prune stage."""
     return wildtrack_out_dir(cfg) / "prune_report.json"
+def instance_recon_record_path(cfg: Config) -> Path:
+    """The InstanceRecon stage's JSON record, in the segmentation dir."""
+    return segmentation_out_dir(cfg) / "instance_recon.json"
+
+
+def completed_out_dir(cfg: Config) -> Path:
+    """Generated (completed) object meshes: their own directory.
+
+    Generated geometry never sits beside the measured meshes
+    without distinction: it lives in segmentation/completed/ and
+    every file name carries _completed.
+    """
+    return segmentation_out_dir(cfg) / "completed"
+
+
+def completion_record_path(cfg: Config) -> Path:
+    """The TRELLIS.2 completion stage's JSON record."""
+    return segmentation_out_dir(cfg) / "instance_recon_completion.json"
+
+
+def completion_python(cfg: Config) -> str:
+    """The Python that runs the completion stage.
+
+    The TRELLIS.2 environment is separate from the pipeline
+    environment; --completion-python-bin names its interpreter and
+    falls back to the pipeline Python when unset.
+    """
+    return cfg.completion_python_bin or cfg.python_bin
 
 
 def metadata_path(cfg: Config) -> Path:
@@ -1645,6 +1832,104 @@ def _atomic_write_bytes(path, data: bytes) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+def _require_instance_recon_settings(cfg: Config) -> None:
+    """InstanceRecon needs its script and a Segment Anything checkpoint."""
+    missing = []
+    if cfg.sam_checkpoint is None:
+        missing.append("--sam-checkpoint")
+    if missing:
+        raise ValueError(
+            "instance reconstruction (--instance-recon) requires "
+            + ", ".join(missing)
+        )
+
+
+def build_instance_recon_command(cfg: Config) -> list[str]:
+    """InstanceRecon stage: instance_recon.py beside this file.
+
+    The script reads the trained splat and the undistorted COLMAP
+    scene (the posed images and cameras), predicts instance masks
+    with Segment Anything, lifts and associates them in 3D, colors
+    the instances into volumes by proximity, fuses one TSDF volume
+    per volume, and writes one complete mesh per object into the
+    segmentation output directory, plus its JSON record there. It
+    runs with the caller's Python (cfg.python_bin), which must have
+    gsplat, Open3D, pycolmap, scipy and segment_anything installed;
+    see SETUP.md.
+    """
+    _require_instance_recon_settings(cfg)
+    return [
+        cfg.python_bin,
+        str(cfg.instance_recon_script),
+        "--splat",
+        str(splat_path(cfg)),
+        "--scene",
+        str(undistorted_dir(cfg)),
+        "--output-dir",
+        str(segmentation_out_dir(cfg)),
+        "--sam-checkpoint",
+        str(cfg.sam_checkpoint),
+        "--sam-model-type",
+        cfg.sam_model_type,
+        "--image-scale-factor",
+        str(cfg.image_scale_factor),
+        "--opacity-threshold",
+        str(cfg.depth_opacity_threshold),
+        "--voxel-length",
+        str(cfg.tsdf_voxel_length),
+        "--num-volumes",
+        str(cfg.instance_recon_num_volumes),
+        "--proximity-distance",
+        str(cfg.instance_recon_proximity_distance),
+        "--min-object-vertices",
+        str(cfg.instance_recon_min_object_vertices),
+    ]
+
+
+def _require_completion_settings(cfg: Config) -> None:
+    """Completion needs a TRELLIS.2 checkout to import and run."""
+    if cfg.trellis2_repo is None:
+        raise ValueError(
+            "object completion (--complete-objects) requires "
+            "--trellis2-repo"
+        )
+
+
+def build_completion_command(cfg: Config) -> list[str]:
+    """TRELLIS.2 completion stage: trellis2_completion.py.
+
+    Runs in the TRELLIS.2 environment (completion_python), reads
+    the InstanceRecon record and measured meshes from the
+    segmentation directory, and writes generated meshes to
+    segmentation/completed/ plus its record beside them. The
+    measured meshes are inputs only; the stage never writes to
+    their paths.
+    """
+    _require_completion_settings(cfg)
+    return [
+        completion_python(cfg),
+        str(cfg.completion_script),
+        "--segmentation-dir",
+        str(segmentation_out_dir(cfg)),
+        "--scene",
+        str(undistorted_dir(cfg)),
+        "--output-dir",
+        str(completed_out_dir(cfg)),
+        "--trellis2-repo",
+        str(cfg.trellis2_repo),
+        "--trellis2-model",
+        cfg.trellis2_model,
+        "--pipeline-tier",
+        cfg.completion_pipeline_tier,
+        "--seed",
+        str(cfg.completion_seed),
+        "--image-scale-factor",
+        str(cfg.image_scale_factor),
+        "--min-measured-vertices",
+        str(cfg.completion_min_measured_vertices),
+        "--max-objects",
+        str(cfg.completion_max_objects),
+    ]
 
 
 def read_vcar_targets(cfg: Config) -> list[tuple[str, str]]:
@@ -1851,6 +2136,30 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             raise FileNotFoundError(
                 f"required tool not found: DVLT source checkout "
                 f"(looked for {cfg.dvlt_src / 'src'})"
+            )
+    if cfg.instance_recon:
+        _require_instance_recon_settings(cfg)
+        if not cfg.instance_recon_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: InstanceRecon stage script "
+                f"(looked for {cfg.instance_recon_script})"
+            )
+        if not cfg.sam_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: Segment Anything checkpoint "
+                f"(looked for {cfg.sam_checkpoint})"
+            )
+    if cfg.complete_objects:
+        _require_completion_settings(cfg)
+        if not cfg.completion_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: TRELLIS.2 completion stage "
+                f"script (looked for {cfg.completion_script})"
+            )
+        if not (cfg.trellis2_repo / "trellis2").is_dir():
+            raise FileNotFoundError(
+                f"required tool not found: TRELLIS.2 checkout "
+                f"(looked for {cfg.trellis2_repo})"
             )
     # The mesh_to_glb stage has no external tool; its up-front check
     # verifies the standard library pieces it is built from.
@@ -2330,6 +2639,9 @@ def quality_thresholds(cfg: Config) -> dict:
         "quality_min_gaussians": cfg.quality_min_gaussians,
         "quality_min_collision_mesh_bytes": cfg.quality_min_collision_mesh_bytes,
         "quality_min_segment_gaussians": cfg.quality_min_segment_gaussians,
+        "instance_recon_min_object_vertices": (
+            cfg.instance_recon_min_object_vertices
+        ),
     }
 
 
@@ -2826,6 +3138,237 @@ def run_quality_checks(cfg: Config, mesh_cleanup: dict | None = None) -> dict:
             )
         )
 
+    # Check 7: InstanceRecon per-object meshes, only on an
+    # instance-recon run. The stage is opt-in (--instance-recon) and
+    # mutually exclusive with VCAR segmentation: without it this
+    # check records itself as skipped. With it, the stage record
+    # must exist, name at least one object, and every named object
+    # file must exist in output/segmentation/, parse as a PLY, and
+    # hold at least the configured minimum vertex count. Watertight
+    # verdicts are reported in the record but do not pass or fail
+    # this check: TSDF closure on partially observed objects is a
+    # measured property of the run, not a promise.
+    ir_thresholds = {
+        "instance_recon_min_object_vertices": (
+            cfg.instance_recon_min_object_vertices
+        )
+    }
+    summary["instance_recon_enabled"] = bool(cfg.instance_recon)
+    if not cfg.instance_recon:
+        summary["instance_recon_objects"] = 0
+        checks.append(
+            _skipped_check(
+                "instance_recon_outputs",
+                {"enabled": False, "record": None, "files": []},
+                ir_thresholds,
+                "instance reconstruction was not enabled for this run, "
+                "so there are no per-object meshes to check",
+            )
+        )
+    else:
+        ir_measured: dict = {
+            "enabled": True,
+            "record": str(instance_recon_record_path(cfg)),
+            "files": [],
+            "error": None,
+        }
+        ir_passed = True
+        ir_details: list[str] = []
+        record_objects: list = []
+        record_file = instance_recon_record_path(cfg)
+        if not record_file.is_file():
+            ir_passed = False
+            ir_measured["error"] = "record file does not exist"
+            ir_details.append(f"InstanceRecon record does not exist: {record_file}")
+        else:
+            try:
+                record_data = json.loads(record_file.read_text(encoding="utf-8"))
+                record_objects = record_data.get("objects") or []
+            except (OSError, json.JSONDecodeError) as error:
+                ir_passed = False
+                ir_measured["error"] = str(error)
+                ir_details.append(f"InstanceRecon record is not readable: {error}")
+        if record_file.is_file() and ir_measured["error"] is None and not record_objects:
+            ir_passed = False
+            ir_details.append("InstanceRecon record names no objects")
+        present_ir = 0
+        for obj in record_objects:
+            filename = obj.get("file") if isinstance(obj, dict) else None
+            target = segmentation_out_dir(cfg) / filename if filename else None
+            entry: dict = {
+                "file": filename,
+                "path": str(target) if target else None,
+                "vertex_count": None,
+                "error": None,
+            }
+            if target is None:
+                entry["error"] = "record entry has no file name"
+                ir_passed = False
+                ir_details.append("InstanceRecon record entry has no file name")
+            elif not target.is_file():
+                entry["error"] = "file does not exist"
+                ir_passed = False
+                ir_details.append(f"object {filename!r}: missing {target}")
+            else:
+                try:
+                    vertex_count, _face_count = read_ply_counts(target)
+                    entry["vertex_count"] = vertex_count
+                    if vertex_count >= cfg.instance_recon_min_object_vertices:
+                        present_ir += 1
+                    else:
+                        ir_passed = False
+                        ir_details.append(
+                            f"object {filename!r}: {vertex_count} vertices, "
+                            f"under the floor of "
+                            f"{cfg.instance_recon_min_object_vertices}"
+                        )
+                except ValueError as error:
+                    entry["error"] = str(error)
+                    ir_passed = False
+                    ir_details.append(
+                        f"object {filename!r}: does not parse as a PLY: {error}"
+                    )
+            ir_measured["files"].append(entry)
+        summary["instance_recon_objects"] = present_ir
+        checks.append(
+            _check(
+                "instance_recon_outputs",
+                ir_passed,
+                ir_measured,
+                ir_thresholds,
+                (
+                    f"instance reconstruction produced {present_ir} "
+                    f"per-object meshes in {segmentation_out_dir(cfg)}"
+                    if ir_passed
+                    else "instance reconstruction outputs incomplete: "
+                    + "; ".join(ir_details)
+                ),
+            )
+        )
+
+    # Check 8: TRELLIS.2 completion outputs, only on a completion
+    # run. The completion record must exist; every object it marks
+    # completed must have its generated file present in
+    # segmentation/completed/, parsing as a PLY and meeting the
+    # same vertex floor as measured objects; and the measured file
+    # it names must still exist (completion never overwrites the
+    # measured mesh). Failed or skipped objects in the record do
+    # not fail this check: they are recorded outcomes, reported in
+    # the metadata. Watertight verdicts are reported, not gated.
+    co_thresholds = {
+        "instance_recon_min_object_vertices": (
+            cfg.instance_recon_min_object_vertices
+        )
+    }
+    summary["completion_enabled"] = bool(cfg.complete_objects)
+    if not cfg.complete_objects:
+        summary["completion_objects"] = 0
+        checks.append(
+            _skipped_check(
+                "completion_outputs",
+                {"enabled": False, "record": None, "files": []},
+                co_thresholds,
+                "object completion was not enabled for this run, so "
+                "there are no generated meshes to check",
+            )
+        )
+    else:
+        co_measured: dict = {
+            "enabled": True,
+            "record": str(completion_record_path(cfg)),
+            "files": [],
+            "error": None,
+        }
+        co_passed = True
+        co_details: list[str] = []
+        record_objects = []
+        record_file = completion_record_path(cfg)
+        if not record_file.is_file():
+            co_passed = False
+            co_measured["error"] = "record file does not exist"
+            co_details.append(
+                f"completion record does not exist: {record_file}")
+        else:
+            try:
+                record_data = json.loads(
+                    record_file.read_text(encoding="utf-8"))
+                record_objects = record_data.get("objects") or []
+            except (OSError, json.JSONDecodeError) as error:
+                co_passed = False
+                co_measured["error"] = str(error)
+                co_details.append(
+                    f"completion record is not readable: {error}")
+        present_co = 0
+        for obj in record_objects:
+            if not isinstance(obj, dict) or obj.get("status") != "completed":
+                continue
+            filename = obj.get("completed_file")
+            target = completed_out_dir(cfg) / filename if filename else None
+            entry: dict = {
+                "file": filename,
+                "path": str(target) if target else None,
+                "vertex_count": None,
+                "error": None,
+            }
+            measured_name = obj.get("measured_file")
+            measured_target = (
+                segmentation_out_dir(cfg) / measured_name
+                if measured_name else None
+            )
+            if target is None:
+                entry["error"] = "record entry has no completed file name"
+                co_passed = False
+                co_details.append(
+                    "completion record entry has no completed file name")
+            elif not target.is_file():
+                entry["error"] = "file does not exist"
+                co_passed = False
+                co_details.append(
+                    f"completed object {filename!r}: missing {target}")
+            elif measured_target is None or not measured_target.is_file():
+                entry["error"] = "measured file does not exist"
+                co_passed = False
+                co_details.append(
+                    f"completed object {filename!r}: its measured "
+                    f"mesh {measured_name!r} is missing")
+            else:
+                try:
+                    vertex_count, _face_count = read_ply_counts(target)
+                    entry["vertex_count"] = vertex_count
+                    if vertex_count >= cfg.instance_recon_min_object_vertices:
+                        present_co += 1
+                    else:
+                        co_passed = False
+                        co_details.append(
+                            f"completed object {filename!r}: "
+                            f"{vertex_count} vertices, under the floor "
+                            f"of {cfg.instance_recon_min_object_vertices}"
+                        )
+                except ValueError as error:
+                    entry["error"] = str(error)
+                    co_passed = False
+                    co_details.append(
+                        f"completed object {filename!r}: does not "
+                        f"parse as a PLY: {error}"
+                    )
+            co_measured["files"].append(entry)
+        summary["completion_objects"] = present_co
+        checks.append(
+            _check(
+                "completion_outputs",
+                co_passed,
+                co_measured,
+                co_thresholds,
+                (
+                    f"object completion produced {present_co} "
+                    f"generated meshes in {completed_out_dir(cfg)}"
+                    if co_passed
+                    else "completion outputs incomplete: "
+                    + "; ".join(co_details)
+                ),
+            )
+        )
+
     graded = [entry for entry in checks if entry["passed"] is not None]
     passed = all(entry["passed"] for entry in graded)
     print(
@@ -2919,6 +3462,14 @@ def _planned_stages(cfg: Config, input_kind: str) -> list[tuple[str, list[str], 
         stages.append(("wildtrack_warp_masks", build_wildtrack_warp_command(cfg), None))
     stages.append(("fastergs_train", build_train_command(cfg), cfg.nerficg_dir))
     stages.append(("tsdf_mesh", build_tsdf_command(cfg), None))
+    if cfg.instance_recon:
+        stages.append(
+            ("instance_recon", build_instance_recon_command(cfg), None)
+        )
+    if cfg.complete_objects:
+        stages.append(
+            ("trellis2_completion", build_completion_command(cfg), None)
+        )
     if cfg.segment:
         stages.append(("vcar_segmentation", build_vcar_command(cfg), cfg.vcar_dir))
     stages.append(("collision", build_collision_command(cfg), None))
@@ -2951,6 +3502,130 @@ def _segmentation_metadata(
         "summary": (
             str(segmentation_summary_out_path(cfg)) if cfg.segment else None
         ),
+    }
+
+
+def skipped_instance_recon(cfg: Config, reason: str) -> dict:
+    """The metadata ``instance_recon`` entry when the stage did not run."""
+    return {
+        "enabled": cfg.instance_recon,
+        "ran": False,
+        "skipped": True,
+        "reason": reason,
+        "script": str(cfg.instance_recon_script),
+        "sam_checkpoint": str(cfg.sam_checkpoint) if cfg.sam_checkpoint else None,
+        "sam_model_type": cfg.sam_model_type,
+        "num_volumes": cfg.instance_recon_num_volumes,
+        "proximity_distance": cfg.instance_recon_proximity_distance,
+        "min_object_vertices": cfg.instance_recon_min_object_vertices,
+        "record": None,
+        "object_count": None,
+        "objects": [],
+    }
+
+
+def read_instance_recon_record(cfg: Config) -> dict:
+    """The metadata ``instance_recon`` entry from the stage's record.
+
+    Called once, after the stage ran, so the numbers describe exactly
+    the record the stage wrote into the segmentation directory. A
+    missing or malformed record after a successful stage is a loud
+    RuntimeError, never a silent empty entry.
+    """
+    record_file = instance_recon_record_path(cfg)
+    if not record_file.is_file():
+        raise RuntimeError(
+            f"expected output missing after instance_recon stage: {record_file}"
+        )
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"instance_recon record is not readable JSON: {record_file}: {error}"
+        ) from error
+    objects = record.get("objects")
+    if not isinstance(objects, list):
+        raise RuntimeError(
+            f"instance_recon record has no objects list: {record_file}"
+        )
+    return {
+        "enabled": True,
+        "ran": True,
+        "skipped": False,
+        "reason": None,
+        "script": str(cfg.instance_recon_script),
+        "sam_checkpoint": str(cfg.sam_checkpoint) if cfg.sam_checkpoint else None,
+        "sam_model_type": cfg.sam_model_type,
+        "num_volumes": cfg.instance_recon_num_volumes,
+        "proximity_distance": cfg.instance_recon_proximity_distance,
+        "min_object_vertices": cfg.instance_recon_min_object_vertices,
+        "record": str(record_file),
+        "method": record.get("method"),
+        "completion_method": record.get("completion_method"),
+        "global_instances": record.get("global_instances"),
+        "coloring_conflicts": record.get("coloring_conflicts"),
+        "object_count": len(objects),
+        "objects": objects,
+    }
+
+
+def skipped_object_completion(cfg: Config, reason: str) -> dict:
+    """The metadata ``object_completion`` entry when it did not run."""
+    return {
+        "enabled": cfg.complete_objects,
+        "ran": False,
+        "skipped": True,
+        "reason": reason,
+        "script": str(cfg.completion_script),
+        "trellis2_repo": str(cfg.trellis2_repo) if cfg.trellis2_repo else None,
+        "trellis2_model": cfg.trellis2_model,
+        "pipeline_tier": cfg.completion_pipeline_tier,
+        "record": None,
+        "completed_count": None,
+        "objects": [],
+    }
+
+
+def read_completion_record(cfg: Config) -> dict:
+    """The metadata ``object_completion`` entry from its record.
+
+    Same contract as read_instance_recon_record: a missing or
+    malformed record after a successful stage is a loud
+    RuntimeError.
+    """
+    record_file = completion_record_path(cfg)
+    if not record_file.is_file():
+        raise RuntimeError(
+            f"expected output missing after trellis2_completion "
+            f"stage: {record_file}"
+        )
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"completion record is not readable JSON: "
+            f"{record_file}: {error}"
+        ) from error
+    objects = record.get("objects")
+    if not isinstance(objects, list):
+        raise RuntimeError(
+            f"completion record has no objects list: {record_file}"
+        )
+    return {
+        "enabled": True,
+        "ran": True,
+        "skipped": False,
+        "reason": None,
+        "script": str(cfg.completion_script),
+        "trellis2_repo": str(cfg.trellis2_repo) if cfg.trellis2_repo else None,
+        "trellis2_model": cfg.trellis2_model,
+        "pipeline_tier": cfg.completion_pipeline_tier,
+        "record": str(record_file),
+        "method": record.get("method"),
+        "generation_honesty": record.get("generation_honesty"),
+        "completed_count": record.get("completed_count"),
+        "failed_count": record.get("failed_count"),
+        "objects": objects,
     }
 
 
@@ -3030,6 +3705,8 @@ def _base_metadata(
     mesh_cleanup: dict | None = None,
     counts: dict | None = None,
     wildtrack: dict | None = None,
+    instance_recon: dict | None = None,
+    object_completion: dict | None = None,
 ) -> dict:
     if vram is None:
         vram = _unavailable_vram(cfg, "monitoring not run")
@@ -3037,6 +3714,11 @@ def _base_metadata(
         quality_checks = skipped_quality_checks(cfg, "quality checks not run")
     if mesh_cleanup is None:
         mesh_cleanup = skipped_mesh_cleanup(cfg, "cleanup not run")
+    if instance_recon is None:
+        instance_recon = skipped_instance_recon(cfg, "instance_recon not run")
+    if object_completion is None:
+        object_completion = skipped_object_completion(
+            cfg, "object completion not run")
     if counts is None:
         # No exported files to count (a dry run): the keys are still
         # written, as null, so a reader can tell "not counted" apart
@@ -3079,6 +3761,8 @@ def _base_metadata(
             else {}
         ),
         "segmentation": _segmentation_metadata(cfg, segmentation_outputs),
+        "instance_recon": instance_recon,
+        "object_completion": object_completion,
         "outputs": output_paths(cfg),
         "output_dir": str(cfg.output_dir),
         # Phase 4: the only top-level key this branch adds. Phase 2 adds
@@ -4175,6 +4859,10 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
                 ),
                 mesh_cleanup=skipped_mesh_cleanup(
                     cfg, "dry_run: cleanup not run"),
+                instance_recon=skipped_instance_recon(
+                    cfg, "dry_run: instance reconstruction not run"),
+                object_completion=skipped_object_completion(
+                    cfg, "dry_run: object completion not run"),
             )
         )
 
@@ -4342,7 +5030,19 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     quality_start = time.perf_counter()
     quality = run_quality_checks(cfg, mesh_cleanup=mesh_cleanup)
     durations["quality_checks"] = time.perf_counter() - quality_start
-    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), wildtrack=wildtrack_report)
+    if cfg.instance_recon:
+        instance_recon_meta = read_instance_recon_record(cfg)
+    else:
+        instance_recon_meta = skipped_instance_recon(
+            cfg, "instance reconstruction not enabled for this run"
+        )
+    if cfg.complete_objects:
+        completion_meta = read_completion_record(cfg)
+    else:
+        completion_meta = skipped_object_completion(
+            cfg, "object completion not enabled for this run"
+        )
+    metadata = _base_metadata(cfg, False, durations, segmentation_outputs, vram=vram_monitor.to_dict(), quality_checks=quality, mesh_cleanup=mesh_cleanup, counts=_output_counts(cfg), wildtrack=wildtrack_report, instance_recon=instance_recon_meta, object_completion=completion_meta)
     _write_metadata(cfg, metadata)
     ensure_quality_passed(quality)
     if cfg.publish_enabled:
@@ -4729,6 +5429,22 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
     parser.add_argument("--vcar-config", type=Path, default=None)
     parser.add_argument("--vcar-data-root", type=Path, default=None)
     parser.add_argument("--vcar-api-url", default="http://localhost:8000")
+    parser.add_argument("--instance-recon", action="store_true")
+    parser.add_argument("--instance-recon-script", type=Path, default=None)
+    parser.add_argument("--sam-checkpoint", type=Path, default=None)
+    parser.add_argument("--sam-model-type", default="vit_h")
+    parser.add_argument("--instance-recon-num-volumes", type=int, default=4)
+    parser.add_argument("--instance-recon-proximity-distance", type=float, default=0.0)
+    parser.add_argument("--instance-recon-min-object-vertices", type=int, default=100)
+    parser.add_argument("--complete-objects", action="store_true")
+    parser.add_argument("--completion-script", type=Path, default=None)
+    parser.add_argument("--completion-python-bin", default=None)
+    parser.add_argument("--trellis2-repo", type=Path, default=None)
+    parser.add_argument("--trellis2-model", default="microsoft/TRELLIS.2-4B")
+    parser.add_argument("--completion-pipeline-tier", default="512")
+    parser.add_argument("--completion-seed", type=int, default=0)
+    parser.add_argument("--completion-min-measured-vertices", type=int, default=1000)
+    parser.add_argument("--completion-max-objects", type=int, default=0)
     parser.add_argument("--quality-min-registered-fraction", type=float, default=0.5)
     parser.add_argument("--quality-min-mesh-vertices", type=int, default=1000)
     parser.add_argument("--quality-min-mesh-faces", type=int, default=1000)
@@ -4793,6 +5509,22 @@ def _parse_args(argv: list[str] | None = None) -> tuple[Config, bool]:
         vcar_config=args.vcar_config,
         vcar_data_root=args.vcar_data_root,
         vcar_api_url=args.vcar_api_url,
+        instance_recon=args.instance_recon,
+        instance_recon_script=args.instance_recon_script,
+        sam_checkpoint=args.sam_checkpoint,
+        sam_model_type=args.sam_model_type,
+        instance_recon_num_volumes=args.instance_recon_num_volumes,
+        instance_recon_proximity_distance=args.instance_recon_proximity_distance,
+        instance_recon_min_object_vertices=args.instance_recon_min_object_vertices,
+        complete_objects=args.complete_objects,
+        completion_script=args.completion_script,
+        completion_python_bin=args.completion_python_bin,
+        trellis2_repo=args.trellis2_repo,
+        trellis2_model=args.trellis2_model,
+        completion_pipeline_tier=args.completion_pipeline_tier,
+        completion_seed=args.completion_seed,
+        completion_min_measured_vertices=args.completion_min_measured_vertices,
+        completion_max_objects=args.completion_max_objects,
         quality_min_registered_fraction=args.quality_min_registered_fraction,
         quality_min_mesh_vertices=args.quality_min_mesh_vertices,
         quality_min_mesh_faces=args.quality_min_mesh_faces,

@@ -38,6 +38,13 @@ from orchestrator import (  # noqa: E402
     undistorted_dir,
     build_nvidia_smi_command,
     build_vcar_command,
+    build_instance_recon_command,
+    instance_recon_record_path,
+    read_instance_recon_record,
+    build_completion_command,
+    completed_out_dir,
+    completion_record_path,
+    read_completion_record,
     check_tools,
     copy_segmentation_outputs,
     expected_segmentation_outputs,
@@ -650,6 +657,729 @@ class VcarDryRunTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# InstanceRecon tests
+# ---------------------------------------------------------------------------
+
+
+def make_instance_recon_cfg(root: Path, **overrides) -> Config:
+    """A Config with instance reconstruction on, inputs under root."""
+    checkpoint = root / "sam_vit_h.pth"
+    checkpoint.write_bytes(b"fixture-checkpoint")
+    script = root / "instance_recon.py"
+    script.write_text("# fixture stage script\n")
+    values = dict(
+        instance_recon=True,
+        sam_checkpoint=checkpoint,
+        instance_recon_script=script,
+    )
+    values.update(overrides)
+    return make_cfg(root, **values)
+
+
+class InstanceReconConfigTests(unittest.TestCase):
+    def test_instance_recon_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertIs(cfg.instance_recon, False)
+            self.assertIsNone(cfg.sam_checkpoint)
+            self.assertEqual(cfg.sam_model_type, "vit_h")
+            self.assertEqual(cfg.instance_recon_num_volumes, 4)
+            self.assertEqual(cfg.instance_recon_proximity_distance, 0.0)
+            self.assertEqual(cfg.instance_recon_min_object_vertices, 100)
+            self.assertEqual(
+                cfg.instance_recon_script.name, "instance_recon.py"
+            )
+
+    def test_instance_recon_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                make_cfg(root, instance_recon_num_volumes=1)
+            with self.assertRaises(ValueError):
+                make_cfg(root, instance_recon_proximity_distance=-1.0)
+            with self.assertRaises(ValueError):
+                make_cfg(root, instance_recon_min_object_vertices=0)
+
+    def test_segment_and_instance_recon_are_mutually_exclusive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError) as caught:
+                make_cfg(Path(tmp), segment=True, instance_recon=True)
+            self.assertIn("cannot both be enabled", str(caught.exception))
+
+
+class InstanceReconCommandTests(unittest.TestCase):
+    def test_instance_recon_command_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            command = build_instance_recon_command(cfg)
+            self.assertEqual(command[0], cfg.python_bin)
+            self.assertEqual(command[1], str(cfg.instance_recon_script))
+            self.assertEqual(arg_value(command, "--splat"), str(splat_path(cfg)))
+            self.assertEqual(
+                arg_value(command, "--scene"), str(undistorted_dir(cfg))
+            )
+            self.assertEqual(
+                arg_value(command, "--output-dir"),
+                str(segmentation_out_dir(cfg)),
+            )
+            self.assertEqual(
+                arg_value(command, "--sam-checkpoint"), str(cfg.sam_checkpoint)
+            )
+            self.assertEqual(arg_value(command, "--sam-model-type"), "vit_h")
+            self.assertEqual(arg_value(command, "--num-volumes"), "4")
+            self.assertEqual(
+                arg_value(command, "--min-object-vertices"), "100"
+            )
+
+    def test_instance_recon_command_missing_checkpoint_setting_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp), instance_recon=True)
+            with self.assertRaises(ValueError) as caught:
+                build_instance_recon_command(cfg)
+            self.assertIn("--sam-checkpoint", str(caught.exception))
+
+    def test_check_tools_missing_sam_checkpoint_raises_file_not_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            cfg.sam_checkpoint.unlink()
+            cfg.nerficg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.nerficg_dir / "train.py").write_text("")
+            method = cfg.nerficg_dir / "src" / "Methods" / "FasterGS"
+            method.mkdir(parents=True, exist_ok=True)
+            cfg.instance_recon_script.write_text("")
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("Segment Anything checkpoint", str(caught.exception))
+
+
+class InstanceReconDryRunTests(unittest.TestCase):
+    def test_dry_run_plans_stage_and_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_instance_recon_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["instance_recon"]["enabled"], True)
+            self.assertIs(result["instance_recon"]["ran"], False)
+            self.assertIn("dry_run", result["instance_recon"]["reason"])
+            stages = list(result["stage_durations_seconds"])
+            self.assertIn("instance_recon", stages)
+            self.assertLess(
+                stages.index("tsdf_mesh"), stages.index("instance_recon")
+            )
+            self.assertLess(
+                stages.index("instance_recon"), stages.index("collision")
+            )
+
+    def test_dry_run_without_instance_recon_has_no_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["instance_recon"]["enabled"], False)
+            self.assertNotIn(
+                "instance_recon", result["stage_durations_seconds"]
+            )
+
+
+class InstanceReconRecordTests(unittest.TestCase):
+    def test_read_instance_recon_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            record = {
+                "method": "fixture method",
+                "completion_method": "fixture completion",
+                "global_instances": 3,
+                "coloring_conflicts": [],
+                "objects": [
+                    {"file": "object_000.ply", "vertex_count": 500},
+                    {"file": "object_001.ply", "vertex_count": 300},
+                ],
+            }
+            path = instance_recon_record_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record))
+
+            result = read_instance_recon_record(cfg)
+
+            self.assertIs(result["ran"], True)
+            self.assertEqual(result["object_count"], 2)
+            self.assertEqual(result["global_instances"], 3)
+            self.assertEqual(result["record"], str(path))
+
+    def test_read_instance_recon_record_missing_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_instance_recon_cfg(Path(tmp))
+            with self.assertRaises(RuntimeError):
+                read_instance_recon_record(cfg)
+
+
+class InstanceReconQualityCheckTests(unittest.TestCase):
+    def test_check_skipped_when_not_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "instance_recon_outputs")
+            self.assertIsNone(entry["passed"])
+            self.assertTrue(entry["skipped"])
+            self.assertTrue(quality["passed"])
+
+    def test_check_passes_with_record_and_objects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            make_good_outputs(cfg)
+            write_ply_fixture(
+                segmentation_out_dir(cfg) / "object_000.ply", 500, 400,
+                ply_format="binary_little_endian",
+            )
+            record = {
+                "objects": [
+                    {"file": "object_000.ply", "vertex_count": 500}
+                ]
+            }
+            path = instance_recon_record_path(cfg)
+            path.write_text(json.dumps(record))
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "instance_recon_outputs")
+            self.assertIs(entry["passed"], True)
+            self.assertEqual(quality["summary"]["instance_recon_objects"], 1)
+
+    def test_check_fails_when_record_names_missing_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_instance_recon_cfg(root)
+            make_good_outputs(cfg)
+            record = {
+                "objects": [
+                    {"file": "object_009.ply", "vertex_count": 500}
+                ]
+            }
+            record_path = instance_recon_record_path(cfg)
+            record_path.parent.mkdir(parents=True, exist_ok=True)
+            record_path.write_text(json.dumps(record))
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "instance_recon_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertFalse(quality["passed"])
+
+
+class InstanceReconColoringTests(unittest.TestCase):
+    """The stage script's pure helpers, tested without a GPU."""
+
+    def test_coloring_separates_touching_instances(self):
+        import instance_recon
+
+        edges = [
+            {"a": 0, "b": 1, "distance": 0.1, "weight": 0.9},
+            {"a": 1, "b": 2, "distance": 0.2, "weight": 0.8},
+        ]
+        volumes, conflicts = instance_recon.color_instances(
+            3, edges, num_volumes=4, background_index=0
+        )
+        self.assertEqual(volumes[0], 0)
+        self.assertNotEqual(volumes[1], 0)
+        self.assertNotEqual(volumes[2], volumes[1])
+        self.assertEqual(conflicts, [])
+
+    def test_robust_extent_ignores_a_floater_gaussian(self):
+        import random
+
+        import numpy
+
+        import instance_recon
+
+        if getattr(numpy, "array", None) is None:
+            # The Mac's numpy is a broken namespace package (no
+            # array attribute); the helper needs a working numpy.
+            # The same test runs for real on ai-gpu.
+            self.skipTest("numpy is broken in this environment")
+
+        # Plain lists in and floats out: robust_extent converts
+        # internally, and this test must not depend on the test
+        # runner's own numpy being healthy.
+        centres = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]
+        rng = random.Random(7)
+        means = [
+            [rng.uniform(0.0, 10.0), rng.uniform(0.0, 10.0),
+             rng.uniform(0.0, 10.0)]
+            for _ in range(500)
+        ]
+        robust, raw = instance_recon.robust_extent(centres, means)
+        self.assertLess(robust, 11.0)
+        self.assertGreater(raw, 9.0)
+        self.assertLess(raw, 11.0)
+        floater = means + [[1000.0, 0.0, 0.0]]
+        robust2, raw2 = instance_recon.robust_extent(centres, floater)
+        self.assertEqual(raw2, 1000.0)
+        # One floater in 501 means sits outside the 1st-99th
+        # percentile range, so the robust extent barely moves.
+        self.assertLess(robust2, robust + 1.0)
+
+    def test_capped_list_keeps_first_items_and_true_count(self):
+        import instance_recon
+
+        kept, total = instance_recon.capped_list(range(2500), 1000)
+        self.assertEqual(total, 2500)
+        self.assertEqual(len(kept), 1000)
+        self.assertEqual(kept[0], 0)
+        self.assertEqual(kept[-1], 999)
+        kept, total = instance_recon.capped_list([1, 2], 1000)
+        self.assertEqual((kept, total), ([1, 2], 2))
+
+    def test_proximity_edges_find_closest_pairs_only(self):
+        import numpy
+
+        import instance_recon
+
+        if getattr(numpy, "array", None) is None:
+            self.skipTest("numpy is broken in this environment")
+        instances = [
+            {"points": numpy.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])},
+            {"points": numpy.array([[1.5, 0.0, 0.0]])},
+            {"points": numpy.array([[50.0, 0.0, 0.0]])},
+        ]
+        edges = instance_recon.proximity_edges(instances, 2.0)
+        self.assertEqual(len(edges), 1)
+        self.assertEqual((edges[0]["a"], edges[0]["b"]), (0, 1))
+        self.assertAlmostEqual(edges[0]["distance"], 0.5)
+        self.assertAlmostEqual(edges[0]["weight"], 1.0 / 1.5)
+
+    def test_association_merges_same_object_across_views(self):
+        import instance_recon
+
+        # Records 0 and 1 are the same object in views 0 and 1;
+        # records 2 and 3 are another object in views 0 and 1.
+        groups = instance_recon.greedy_view_disjoint_groups(
+            [0, 1, 0, 1],
+            [(0.9, 0, 1), (0.8, 2, 3)],
+        )
+        self.assertEqual(groups, [[0, 1], [2, 3]])
+
+    def test_association_refuses_a_second_mask_from_the_same_view(self):
+        import instance_recon
+
+        # Pair (1, 2) scores lower than (0, 1) and would put two
+        # view-0 masks (0 and 2) in one group through record 1;
+        # the view-disjoint rule refuses it, so record 2 instead
+        # merges with its own match in view 1 (record 3).
+        groups = instance_recon.greedy_view_disjoint_groups(
+            [0, 1, 0, 1],
+            [(0.9, 0, 1), (0.85, 1, 2), (0.8, 2, 3)],
+        )
+        self.assertEqual(groups, [[0, 1], [2, 3]])
+
+    def test_association_takes_the_best_scoring_pair_first(self):
+        import instance_recon
+
+        # Record 1 can merge with record 0 (score 0.5) or record 2
+        # (score 0.9); the better pair wins, and record 0 is then
+        # blocked from joining by the shared view 1... record 0 is
+        # in view 0 and the group {1, 2} holds views {1, 0}, so the
+        # (0, 1) merge is refused and 0 stays alone.
+        groups = instance_recon.greedy_view_disjoint_groups(
+            [0, 1, 0],
+            [(0.5, 0, 1), (0.9, 1, 2)],
+        )
+        self.assertEqual(groups, [[0], [1, 2]])
+
+    def test_coloring_records_soft_conflict_when_volumes_run_out(self):
+        import instance_recon
+
+        # A triangle of touching instances with only 2 volumes cannot
+        # be colored without one shared volume.
+        edges = [
+            {"a": 0, "b": 1, "distance": 0.1, "weight": 0.9},
+            {"a": 0, "b": 2, "distance": 0.1, "weight": 0.9},
+            {"a": 1, "b": 2, "distance": 0.1, "weight": 0.9},
+        ]
+        volumes, conflicts = instance_recon.color_instances(
+            3, edges, num_volumes=2, background_index=0
+        )
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(volumes[conflicts[0]["a"]], volumes[conflicts[0]["b"]])
+
+
+# ---------------------------------------------------------------------------
+# TRELLIS.2 completion tests
+# ---------------------------------------------------------------------------
+
+
+def make_completion_cfg(root: Path, **overrides) -> Config:
+    """An instance-recon Config with completion on and fixtures."""
+    repo = root / "TRELLIS.2"
+    (repo / "trellis2").mkdir(parents=True, exist_ok=True)
+    script = root / "trellis2_completion.py"
+    script.write_text("# fixture completion script\n")
+    values = dict(
+        complete_objects=True,
+        trellis2_repo=repo,
+        completion_script=script,
+    )
+    values.update(overrides)
+    return make_instance_recon_cfg(root, **values)
+
+
+class CompletionConfigTests(unittest.TestCase):
+    def test_completion_defaults_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            self.assertIs(cfg.complete_objects, False)
+            self.assertIsNone(cfg.trellis2_repo)
+            self.assertEqual(cfg.trellis2_model, "microsoft/TRELLIS.2-4B")
+            self.assertEqual(cfg.completion_pipeline_tier, "512")
+            self.assertEqual(cfg.completion_min_measured_vertices, 1000)
+            self.assertEqual(cfg.completion_max_objects, 0)
+            self.assertEqual(
+                cfg.completion_script.name, "trellis2_completion.py"
+            )
+
+    def test_completion_requires_instance_recon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError) as caught:
+                make_cfg(Path(tmp), complete_objects=True)
+            self.assertIn("requires", str(caught.exception))
+
+    def test_completion_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError):
+                make_completion_cfg(root, completion_pipeline_tier="256")
+            with self.assertRaises(ValueError):
+                make_completion_cfg(
+                    root, completion_min_measured_vertices=0)
+            with self.assertRaises(ValueError):
+                make_completion_cfg(root, completion_max_objects=-1)
+
+
+class CompletionCommandTests(unittest.TestCase):
+    def test_completion_command_structure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_completion_cfg(
+                root, completion_python_bin="/envs/trellis2/bin/python")
+            command = build_completion_command(cfg)
+            self.assertEqual(command[0], "/envs/trellis2/bin/python")
+            self.assertEqual(command[1], str(cfg.completion_script))
+            self.assertEqual(
+                arg_value(command, "--segmentation-dir"),
+                str(segmentation_out_dir(cfg)),
+            )
+            self.assertEqual(
+                arg_value(command, "--output-dir"),
+                str(completed_out_dir(cfg)),
+            )
+            self.assertEqual(
+                arg_value(command, "--trellis2-repo"),
+                str(cfg.trellis2_repo),
+            )
+            self.assertEqual(arg_value(command, "--pipeline-tier"), "512")
+            self.assertEqual(
+                arg_value(command, "--min-measured-vertices"), "1000")
+
+    def test_completion_command_missing_repo_setting_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_instance_recon_cfg(
+                Path(tmp), complete_objects=True)
+            with self.assertRaises(ValueError) as caught:
+                build_completion_command(cfg)
+            self.assertIn("--trellis2-repo", str(caught.exception))
+
+    def test_check_tools_missing_trellis2_checkout_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_completion_cfg(root)
+            (cfg.trellis2_repo / "trellis2").rmdir()
+            cfg.nerficg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.nerficg_dir / "train.py").write_text("")
+            method = cfg.nerficg_dir / "src" / "Methods" / "FasterGS"
+            method.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(
+                orchestrator.shutil, "which", return_value="/usr/bin/tool"
+            ):
+                with self.assertRaises(FileNotFoundError) as caught:
+                    check_tools(cfg, "images")
+            self.assertIn("TRELLIS.2 checkout", str(caught.exception))
+
+
+class CompletionDryRunTests(unittest.TestCase):
+    def test_dry_run_plans_stage_after_instance_recon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            input_dir = root / "input"
+            input_dir.mkdir(parents=True)
+            (input_dir / "frame_000001.jpg").write_bytes(b"placeholder")
+            cfg = make_completion_cfg(root, input_path=input_dir)
+
+            result = run_pipeline(cfg, dry_run=True)
+
+            self.assertIs(result["object_completion"]["enabled"], True)
+            self.assertIs(result["object_completion"]["ran"], False)
+            self.assertIn(
+                "dry_run", result["object_completion"]["reason"])
+            stages = list(result["stage_durations_seconds"])
+            self.assertLess(
+                stages.index("instance_recon"),
+                stages.index("trellis2_completion"),
+            )
+            self.assertLess(
+                stages.index("trellis2_completion"),
+                stages.index("collision"),
+            )
+
+
+class CompletionRecordTests(unittest.TestCase):
+    def test_read_completion_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_completion_cfg(root)
+            record = {
+                "method": "fixture method",
+                "generation_honesty": "fixture honesty",
+                "completed_count": 1,
+                "failed_count": 0,
+                "objects": [
+                    {"instance": 7, "status": "completed",
+                     "completed_file": "object_007_completed.ply"},
+                ],
+            }
+            path = completion_record_path(cfg)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(record))
+
+            result = read_completion_record(cfg)
+
+            self.assertIs(result["ran"], True)
+            self.assertEqual(result["completed_count"], 1)
+            self.assertEqual(result["record"], str(path))
+
+    def test_read_completion_record_missing_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_completion_cfg(Path(tmp))
+            with self.assertRaises(RuntimeError):
+                read_completion_record(cfg)
+
+
+class CompletionQualityCheckTests(unittest.TestCase):
+    def _write_records(self, cfg, *, measured_exists=True):
+        make_good_outputs(cfg)
+        write_ply_fixture(
+            segmentation_out_dir(cfg) / "object_000.ply", 500, 400,
+            ply_format="binary_little_endian",
+        )
+        completed_dir = completed_out_dir(cfg)
+        completed_dir.mkdir(parents=True, exist_ok=True)
+        write_ply_fixture(
+            completed_dir / "object_000_completed.ply", 600, 500,
+            ply_format="binary_little_endian",
+        )
+        record = {
+            "objects": [
+                {"instance": 0, "status": "completed",
+                 "measured_file": "object_000.ply",
+                 "completed_file": "object_000_completed.ply"},
+                {"instance": 1, "status": "failed",
+                 "measured_file": "object_001.ply",
+                 "completed_file": None},
+            ]
+        }
+        path = completion_record_path(cfg)
+        path.write_text(json.dumps(record))
+        if not measured_exists:
+            (segmentation_out_dir(cfg) / "object_000.ply").unlink()
+
+    def test_check_skipped_when_not_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(Path(tmp))
+            make_good_outputs(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "completion_outputs")
+            self.assertIsNone(entry["passed"])
+            self.assertTrue(entry["skipped"])
+            self.assertTrue(quality["passed"])
+
+    def test_check_passes_with_record_and_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_completion_cfg(Path(tmp))
+            self._write_records(cfg)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "completion_outputs")
+            self.assertIs(entry["passed"], True)
+            self.assertEqual(quality["summary"]["completion_objects"], 1)
+
+    def test_check_fails_when_measured_mesh_is_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_completion_cfg(Path(tmp))
+            self._write_records(cfg, measured_exists=False)
+            quality = run_quality_checks(cfg)
+            entry = check_by_name(quality, "completion_outputs")
+            self.assertIs(entry["passed"], False)
+            self.assertFalse(quality["passed"])
+
+
+class CompletionHelperTests(unittest.TestCase):
+    """The completion stage script's pure helpers, no GPU needed."""
+
+    def test_axis_rotation_matrices_are_the_24_proper_rotations(self):
+        import trellis2_completion
+
+        rotations = trellis2_completion.axis_rotation_matrices()
+        self.assertEqual(len(rotations), 24)
+        for matrix in rotations:
+            flat = [abs(v) for row in matrix for v in row]
+            self.assertEqual(sorted(flat), [0] * 6 + [1] * 3)
+
+    def test_bbox_similarity_maps_centre_and_scale(self):
+        import trellis2_completion
+
+        identity = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        scale, _rotation, translation = \
+            trellis2_completion.bbox_similarity(
+                [-0.5, -0.5, -0.5], [0.5, 0.5, 0.5],
+                [10.0, 20.0, 30.0], [14.0, 24.0, 34.0],
+                identity,
+            )
+        self.assertAlmostEqual(scale, 4.0)
+        self.assertEqual(translation, [12.0, 22.0, 32.0])
+
+    def test_eligible_instances_group_floor_and_order(self):
+        import trellis2_completion
+
+        record = {
+            "objects": [
+                {"instance": 3, "file": "object_003.ply",
+                 "vertex_count": 500, "face_count": 600,
+                 "watertight": False, "views_seen": ["a.jpg"]},
+                {"instance": 3, "file": "object_003_part2.ply",
+                 "vertex_count": 1500, "face_count": 1600,
+                 "watertight": False, "views_seen": ["a.jpg"]},
+                {"instance": 5, "file": "object_005.ply",
+                 "vertex_count": 300, "face_count": 300,
+                 "watertight": False, "views_seen": []},
+                {"instance": 9, "file": "object_009.ply",
+                 "vertex_count": 4000, "face_count": 4000,
+                 "watertight": False, "views_seen": ["b.jpg"]},
+            ]
+        }
+        eligible, skipped = trellis2_completion.eligible_instances(
+            record, 1000)
+        self.assertEqual(
+            [entry["instance"] for entry in eligible], [9, 3])
+        self.assertEqual(
+            eligible[1]["measured_file"], "object_003_part2.ply")
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]["instance"], 5)
+        self.assertIn("under the completion floor", skipped[0]["reason"])
+
+    def test_completed_file_name(self):
+        import trellis2_completion
+
+        self.assertEqual(
+            trellis2_completion.completed_file_name("object_027.ply"),
+            "object_027_completed.ply")
+        self.assertEqual(
+            trellis2_completion.completed_file_name(
+                "object_027_part2.ply"),
+            "object_027_completed.ply")
+
+    def test_resolve_views_accepts_indices_and_names(self):
+        import trellis2_completion
+
+        views = [{"name": "a.jpg"}, {"name": "b.jpg"}, {"name": "c.jpg"}]
+        by_index = trellis2_completion._resolve_views([2, 0], views)
+        self.assertEqual(
+            [v["name"] for v in by_index], ["c.jpg", "a.jpg"])
+        by_name = trellis2_completion._resolve_views(["b.jpg"], views)
+        self.assertEqual([v["name"] for v in by_name], ["b.jpg"])
+        missing = trellis2_completion._resolve_views([9, "z.jpg"], views)
+        self.assertEqual(missing, [])
+
+    def test_depth_agreement(self):
+        import numpy
+
+        import trellis2_completion
+
+        if getattr(numpy, "array", None) is None:
+            self.skipTest("numpy is broken in this environment")
+        measured = numpy.array([[10.0, 0.0], [10.0, 12.0]])
+        completed = numpy.array([[10.5, 9.0], [0.0, 12.25]])
+        result = trellis2_completion.depth_agreement(
+            measured, completed, tolerance=0.3)
+        self.assertEqual(result["pixels"], 2)
+        self.assertAlmostEqual(result["median_abs_diff"], 0.375)
+        self.assertAlmostEqual(
+            result["within_tolerance_fraction"], 0.5)
+        self.assertIsNone(trellis2_completion.depth_agreement(
+            numpy.zeros((2, 2)), numpy.zeros((2, 2)), 0.3))
+
+
+    def test_generate_with_fallback_uses_first_working_crop(self):
+        import trellis2_completion
+
+        empty = ValueError(
+            "zero-size array to reduction operation minimum which "
+            "has no identity")
+        calls = []
+
+        def generate(crop):
+            calls.append(crop)
+            if crop == "edge-sliver":
+                raise empty
+            return (f"vertices-{crop}", f"faces-{crop}")
+
+        index, vertices, faces, attempts = \
+            trellis2_completion._generate_with_fallback(
+                generate, ["edge-sliver", "full-view", "unused"])
+        self.assertEqual(index, 1)
+        self.assertEqual(vertices, "vertices-full-view")
+        self.assertEqual(faces, "faces-full-view")
+        self.assertEqual(calls, ["edge-sliver", "full-view"])
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["crop_index"], 0)
+        self.assertIn("zero-size array", attempts[0]["error"])
+
+    def test_generate_with_fallback_propagates_other_errors(self):
+        import trellis2_completion
+
+        def generate(crop):
+            raise RuntimeError("out of memory")
+
+        with self.assertRaises(RuntimeError):
+            trellis2_completion._generate_with_fallback(
+                generate, ["a", "b"])
+
+    def test_generate_with_fallback_all_crops_empty(self):
+        import trellis2_completion
+
+        def generate(crop):
+            raise ValueError(
+                "zero-size array to reduction operation minimum "
+                "which has no identity")
+
+        with self.assertRaises(ValueError) as caught:
+            trellis2_completion._generate_with_fallback(
+                generate, ["a", "b"])
+        self.assertIn("no foreground in any of the 2",
+                      str(caught.exception))
+
+
+# ---------------------------------------------------------------------------
 # Phase 4 tests (added by the union merge with the phase4-quality branch)
 # ---------------------------------------------------------------------------
 
@@ -965,11 +1695,17 @@ class QualityCheckTests(unittest.TestCase):
                     "splat_gaussian_count",
                     "collision_mesh_glb",
                     "segmentation_outputs",
+                    "instance_recon_outputs",
+                    "completion_outputs",
                 ],
             )
             for entry in quality["checks"]:
-                if entry["name"] == "segmentation_outputs":
-                    # No segmentation in this run: skipped, not passed.
+                if entry["name"] in (
+                    "segmentation_outputs",
+                    "instance_recon_outputs",
+                    "completion_outputs",
+                ):
+                    # No opt-in stage ran: skipped, not passed.
                     self.assertIsNone(entry["passed"], entry)
                     self.assertIs(entry["skipped"], True, entry)
                 else:

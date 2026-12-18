@@ -1,0 +1,647 @@
+[instance_recon] 153 views, 3254775 Gaussians
+[instance_recon] scene extent 109.153 (raw 159.468), voxel length 0.21319, truncation 0.85276, proximity distance 2.132, association cell 1.706
+[instance_recon] rendered depth 1/153 (frame_000001.jpg)
+[instance_recon] rendered depth 2/153 (frame_000002.jpg)
+[instance_recon] rendered depth 3/153 (frame_000003.jpg)
+[instance_recon] rendered depth 4/153 (frame_000004.jpg)
+[instance_recon] rendered depth 5/153 (frame_000005.jpg)
+[instance_recon] rendered depth 6/153 (frame_000006.jpg)
+[instance_recon] rendered depth 7/153 (frame_000007.jpg)
+[instance_recon] rendered depth 8/153 (frame_000008.jpg)
+[instance_recon] rendered depth 9/153 (frame_000009.jpg)
+[instance_recon] rendered depth 10/153 (frame_000010.jpg)
+[instance_recon] rendered depth 11/153 (frame_000011.jpg)
+[instance_recon] rendered depth 12/153 (frame_000012.jpg)
+[instance_recon] rendered depth 13/153 (frame_000013.jpg)
+[instance_recon] rendered depth 14/153 (frame_000014.jpg)
+[instance_recon] rendered depth 15/153 (frame_000015.jpg)
+[instance_recon] rendered depth 16/153 (frame_000016.jpg)
+[instance_recon] rendered depth 17/153 (frame_000017.jpg)
+[instance_recon] rendered depth 18/153 (frame_000018.jpg)
+[instance_recon] rendered depth 19/153 (frame_000019.jpg)
+[instance_recon] rendered depth 20/153 (frame_000020.jpg)
+[instance_recon] rendered depth 21/153 (frame_000021.jpg)
+[instance_recon] rendered depth 22/153 (frame_000022.jpg)
+[instance_recon] rendered depth 23/153 (frame_000023.jpg)
+[instance_recon] rendered depth 24/153 (frame_000024.jpg)
+[instance_recon] rendered depth 25/153 (frame_000025.jpg)
+[instance_recon] rendered depth 26/153 (frame_000026.jpg)
+[instance_recon] rendered depth 27/153 (frame_000027.jpg)
+[instance_recon] rendered depth 28/153 (frame_000028.jpg)
+[instance_recon] rendered depth 29/153 (frame_000029.jpg)
+[instance_recon] rendered depth 30/153 (frame_000030.jpg)
+[instance_recon] rendered depth 31/153 (frame_000031.jpg)
+[instance_recon] rendered depth 32/153 (frame_000032.jpg)
+[instance_recon] rendered depth 33/153 (frame_000033.jpg)
+[instance_recon] rendered depth 34/153 (frame_000034.jpg)
+[instance_recon] rendered depth 35/153 (frame_000035.jpg)
+[instance_recon] rendered depth 36/153 (frame_000036.jpg)
+[instance_recon] rendered depth 37/153 (frame_000037.jpg)
+[instance_recon] rendered depth 38/153 (frame_000038.jpg)
+[instance_recon] rendered depth 39/153 (frame_000039.jpg)
+[instance_recon] rendered depth 40/153 (frame_000040.jpg)
+[instance_recon] rendered depth 41/153 (frame_000041.jpg)
+[instance_recon] rendered depth 42/153 (frame_000042.jpg)
+[instance_recon] rendered depth 43/153 (frame_000043.jpg)
+[instance_recon] rendered depth 44/153 (frame_000044.jpg)
+[instance_recon] rendered depth 45/153 (frame_000045.jpg)
+[instance_recon] rendered depth 46/153 (frame_000046.jpg)
+[instance_recon] rendered depth 47/153 (frame_000047.jpg)
+[instance_recon] rendered depth 48/153 (frame_000048.jpg)
+[instance_recon] rendered depth 49/153 (frame_000049.jpg)
+[instance_recon] rendered depth 50/153 (frame_000050.jpg)
+[instance_recon] rendered depth 51/153 (frame_000051.jpg)
+[instance_recon] rendered depth 52/153 (frame_000052.jpg)
+[instance_recon] rendered depth 53/153 (frame_000053.jpg)
+[instance_recon] rendered depth 54/153 (frame_000054.jpg)
+[instance_recon] rendered depth 55/153 (frame_000055.jpg)
+[instance_recon] rendered depth 56/153 (frame_000056.jpg)
+[instance_recon] rendered depth 57/153 (frame_000057.jpg)
+[instance_recon] rendered depth 58/153 (frame_000058.jpg)
+[instance_recon] rendered depth 59/153 (frame_000059.jpg)
+[instance_recon] rendered depth 60/153 (frame_000060.jpg)
+[instance_recon] rendered depth 61/153 (frame_000061.jpg)
+[instance_recon] rendered depth 62/153 (frame_000062.jpg)
+[instance_recon] rendered depth 63/153 (frame_000063.jpg)
+[instance_recon] rendered depth 64/153 (frame_000064.jpg)
+[instance_recon] rendered depth 65/153 (frame_000065.jpg)
+[instance_recon] rendered depth 66/153 (frame_000066.jpg)
+[instance_recon] rendered depth 67/153 (frame_000067.jpg)
+[instance_recon] rendered depth 68/153 (frame_000068.jpg)
+[instance_recon] rendered depth 69/153 (frame_000069.jpg)
+[instance_recon] rendered depth 70/153 (frame_000070.jpg)
+[instance_recon] rendered depth 71/153 (frame_000071.jpg)
+[instance_recon] rendered depth 72/153 (frame_000072.jpg)
+[instance_recon] rendered depth 73/153 (frame_000073.jpg)
+[instance_recon] rendered depth 74/153 (frame_000074.jpg)
+[instance_recon] rendered depth 75/153 (frame_000075.jpg)
+[instance_recon] rendered depth 76/153 (frame_000076.jpg)
+[instance_recon] rendered depth 77/153 (frame_000077.jpg)
+[instance_recon] rendered depth 78/153 (frame_000078.jpg)
+[instance_recon] rendered depth 79/153 (frame_000079.jpg)
+[instance_recon] rendered depth 80/153 (frame_000080.jpg)
+[instance_recon] rendered depth 81/153 (frame_000081.jpg)
+[instance_recon] rendered depth 82/153 (frame_000082.jpg)
+[instance_recon] rendered depth 83/153 (frame_000083.jpg)
+[instance_recon] rendered depth 84/153 (frame_000084.jpg)
+[instance_recon] rendered depth 85/153 (frame_000085.jpg)
+[instance_recon] rendered depth 86/153 (frame_000086.jpg)
+[instance_recon] rendered depth 87/153 (frame_000087.jpg)
+[instance_recon] rendered depth 88/153 (frame_000088.jpg)
+[instance_recon] rendered depth 89/153 (frame_000089.jpg)
+[instance_recon] rendered depth 90/153 (frame_000090.jpg)
+[instance_recon] rendered depth 91/153 (frame_000091.jpg)
+[instance_recon] rendered depth 92/153 (frame_000092.jpg)
+[instance_recon] rendered depth 93/153 (frame_000093.jpg)
+[instance_recon] rendered depth 94/153 (frame_000094.jpg)
+[instance_recon] rendered depth 95/153 (frame_000095.jpg)
+[instance_recon] rendered depth 96/153 (frame_000096.jpg)
+[instance_recon] rendered depth 97/153 (frame_000097.jpg)
+[instance_recon] rendered depth 98/153 (frame_000098.jpg)
+[instance_recon] rendered depth 99/153 (frame_000099.jpg)
+[instance_recon] rendered depth 100/153 (frame_000100.jpg)
+[instance_recon] rendered depth 101/153 (frame_000101.jpg)
+[instance_recon] rendered depth 102/153 (frame_000102.jpg)
+[instance_recon] rendered depth 103/153 (frame_000103.jpg)
+[instance_recon] rendered depth 104/153 (frame_000104.jpg)
+[instance_recon] rendered depth 105/153 (frame_000105.jpg)
+[instance_recon] rendered depth 106/153 (frame_000106.jpg)
+[instance_recon] rendered depth 107/153 (frame_000107.jpg)
+[instance_recon] rendered depth 108/153 (frame_000108.jpg)
+[instance_recon] rendered depth 109/153 (frame_000109.jpg)
+[instance_recon] rendered depth 110/153 (frame_000110.jpg)
+[instance_recon] rendered depth 111/153 (frame_000111.jpg)
+[instance_recon] rendered depth 112/153 (frame_000112.jpg)
+[instance_recon] rendered depth 113/153 (frame_000113.jpg)
+[instance_recon] rendered depth 114/153 (frame_000114.jpg)
+[instance_recon] rendered depth 115/153 (frame_000115.jpg)
+[instance_recon] rendered depth 116/153 (frame_000116.jpg)
+[instance_recon] rendered depth 117/153 (frame_000117.jpg)
+[instance_recon] rendered depth 118/153 (frame_000118.jpg)
+[instance_recon] rendered depth 119/153 (frame_000119.jpg)
+[instance_recon] rendered depth 120/153 (frame_000120.jpg)
+[instance_recon] rendered depth 121/153 (frame_000121.jpg)
+[instance_recon] rendered depth 122/153 (frame_000122.jpg)
+[instance_recon] rendered depth 123/153 (frame_000123.jpg)
+[instance_recon] rendered depth 124/153 (frame_000124.jpg)
+[instance_recon] rendered depth 125/153 (frame_000125.jpg)
+[instance_recon] rendered depth 126/153 (frame_000126.jpg)
+[instance_recon] rendered depth 127/153 (frame_000127.jpg)
+[instance_recon] rendered depth 128/153 (frame_000128.jpg)
+[instance_recon] rendered depth 129/153 (frame_000129.jpg)
+[instance_recon] rendered depth 130/153 (frame_000130.jpg)
+[instance_recon] rendered depth 131/153 (frame_000131.jpg)
+[instance_recon] rendered depth 132/153 (frame_000132.jpg)
+[instance_recon] rendered depth 133/153 (frame_000133.jpg)
+[instance_recon] rendered depth 134/153 (frame_000134.jpg)
+[instance_recon] rendered depth 135/153 (frame_000135.jpg)
+[instance_recon] rendered depth 136/153 (frame_000136.jpg)
+[instance_recon] rendered depth 137/153 (frame_000137.jpg)
+[instance_recon] rendered depth 138/153 (frame_000138.jpg)
+[instance_recon] rendered depth 139/153 (frame_000139.jpg)
+[instance_recon] rendered depth 140/153 (frame_000140.jpg)
+[instance_recon] rendered depth 141/153 (frame_000141.jpg)
+[instance_recon] rendered depth 142/153 (frame_000142.jpg)
+[instance_recon] rendered depth 143/153 (frame_000143.jpg)
+[instance_recon] rendered depth 144/153 (frame_000144.jpg)
+[instance_recon] rendered depth 145/153 (frame_000145.jpg)
+[instance_recon] rendered depth 146/153 (frame_000146.jpg)
+[instance_recon] rendered depth 147/153 (frame_000147.jpg)
+[instance_recon] rendered depth 148/153 (frame_000148.jpg)
+[instance_recon] rendered depth 149/153 (frame_000149.jpg)
+[instance_recon] rendered depth 150/153 (frame_000150.jpg)
+[instance_recon] rendered depth 151/153 (frame_000151.jpg)
+[instance_recon] rendered depth 152/153 (frame_000152.jpg)
+[instance_recon] rendered depth 153/153 (frame_000153.jpg)
+[instance_recon] loading Segment Anything (vit_h) from sam_vit_h_4b8939.pth
+[instance_recon] view 1/153 (frame_000001.jpg): 106 masks, 107 with valid depth
+[instance_recon] view 2/153 (frame_000002.jpg): 105 masks, 106 with valid depth
+[instance_recon] view 3/153 (frame_000003.jpg): 107 masks, 107 with valid depth
+[instance_recon] view 4/153 (frame_000004.jpg): 106 masks, 107 with valid depth
+[instance_recon] view 5/153 (frame_000005.jpg): 112 masks, 113 with valid depth
+[instance_recon] view 6/153 (frame_000006.jpg): 108 masks, 109 with valid depth
+[instance_recon] view 7/153 (frame_000007.jpg): 103 masks, 104 with valid depth
+[instance_recon] view 8/153 (frame_000008.jpg): 105 masks, 106 with valid depth
+[instance_recon] view 9/153 (frame_000009.jpg): 103 masks, 104 with valid depth
+[instance_recon] view 10/153 (frame_000010.jpg): 108 masks, 109 with valid depth
+[instance_recon] view 11/153 (frame_000011.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 12/153 (frame_000012.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 13/153 (frame_000013.jpg): 120 masks, 121 with valid depth
+[instance_recon] view 14/153 (frame_000014.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 15/153 (frame_000015.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 16/153 (frame_000016.jpg): 104 masks, 105 with valid depth
+[instance_recon] view 17/153 (frame_000017.jpg): 97 masks, 98 with valid depth
+[instance_recon] view 18/153 (frame_000018.jpg): 101 masks, 102 with valid depth
+[instance_recon] view 19/153 (frame_000019.jpg): 101 masks, 102 with valid depth
+[instance_recon] view 20/153 (frame_000020.jpg): 107 masks, 107 with valid depth
+[instance_recon] view 21/153 (frame_000021.jpg): 106 masks, 107 with valid depth
+[instance_recon] view 22/153 (frame_000022.jpg): 110 masks, 111 with valid depth
+[instance_recon] view 23/153 (frame_000023.jpg): 120 masks, 121 with valid depth
+[instance_recon] view 24/153 (frame_000024.jpg): 108 masks, 109 with valid depth
+[instance_recon] view 25/153 (frame_000025.jpg): 112 masks, 113 with valid depth
+[instance_recon] view 26/153 (frame_000026.jpg): 109 masks, 110 with valid depth
+[instance_recon] view 27/153 (frame_000027.jpg): 119 masks, 120 with valid depth
+[instance_recon] view 28/153 (frame_000028.jpg): 105 masks, 106 with valid depth
+[instance_recon] view 29/153 (frame_000029.jpg): 127 masks, 128 with valid depth
+[instance_recon] view 30/153 (frame_000030.jpg): 121 masks, 122 with valid depth
+[instance_recon] view 31/153 (frame_000031.jpg): 115 masks, 116 with valid depth
+[instance_recon] view 32/153 (frame_000032.jpg): 105 masks, 106 with valid depth
+[instance_recon] view 33/153 (frame_000033.jpg): 103 masks, 104 with valid depth
+[instance_recon] view 34/153 (frame_000034.jpg): 103 masks, 104 with valid depth
+[instance_recon] view 35/153 (frame_000035.jpg): 102 masks, 103 with valid depth
+[instance_recon] view 36/153 (frame_000036.jpg): 80 masks, 81 with valid depth
+[instance_recon] view 37/153 (frame_000037.jpg): 102 masks, 103 with valid depth
+[instance_recon] view 38/153 (frame_000038.jpg): 102 masks, 103 with valid depth
+[instance_recon] view 39/153 (frame_000039.jpg): 104 masks, 105 with valid depth
+[instance_recon] view 40/153 (frame_000040.jpg): 99 masks, 100 with valid depth
+[instance_recon] view 41/153 (frame_000041.jpg): 112 masks, 113 with valid depth
+[instance_recon] view 42/153 (frame_000042.jpg): 113 masks, 114 with valid depth
+[instance_recon] view 43/153 (frame_000043.jpg): 112 masks, 113 with valid depth
+[instance_recon] view 44/153 (frame_000044.jpg): 116 masks, 117 with valid depth
+[instance_recon] view 45/153 (frame_000045.jpg): 134 masks, 135 with valid depth
+[instance_recon] view 46/153 (frame_000046.jpg): 135 masks, 136 with valid depth
+[instance_recon] view 47/153 (frame_000047.jpg): 143 masks, 144 with valid depth
+[instance_recon] view 48/153 (frame_000048.jpg): 133 masks, 134 with valid depth
+[instance_recon] view 49/153 (frame_000049.jpg): 145 masks, 146 with valid depth
+[instance_recon] view 50/153 (frame_000050.jpg): 162 masks, 162 with valid depth
+[instance_recon] view 51/153 (frame_000051.jpg): 129 masks, 130 with valid depth
+[instance_recon] view 52/153 (frame_000052.jpg): 143 masks, 144 with valid depth
+[instance_recon] view 53/153 (frame_000053.jpg): 154 masks, 155 with valid depth
+[instance_recon] view 54/153 (frame_000054.jpg): 152 masks, 153 with valid depth
+[instance_recon] view 55/153 (frame_000055.jpg): 161 masks, 161 with valid depth
+[instance_recon] view 56/153 (frame_000056.jpg): 157 masks, 158 with valid depth
+[instance_recon] view 57/153 (frame_000057.jpg): 157 masks, 158 with valid depth
+[instance_recon] view 58/153 (frame_000058.jpg): 154 masks, 155 with valid depth
+[instance_recon] view 59/153 (frame_000059.jpg): 158 masks, 159 with valid depth
+[instance_recon] view 60/153 (frame_000060.jpg): 138 masks, 139 with valid depth
+[instance_recon] view 61/153 (frame_000061.jpg): 143 masks, 144 with valid depth
+[instance_recon] view 62/153 (frame_000062.jpg): 131 masks, 132 with valid depth
+[instance_recon] view 63/153 (frame_000063.jpg): 121 masks, 122 with valid depth
+[instance_recon] view 64/153 (frame_000064.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 65/153 (frame_000065.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 66/153 (frame_000066.jpg): 116 masks, 117 with valid depth
+[instance_recon] view 67/153 (frame_000067.jpg): 97 masks, 97 with valid depth
+[instance_recon] view 68/153 (frame_000068.jpg): 110 masks, 110 with valid depth
+[instance_recon] view 69/153 (frame_000069.jpg): 88 masks, 89 with valid depth
+[instance_recon] view 70/153 (frame_000070.jpg): 103 masks, 104 with valid depth
+[instance_recon] view 71/153 (frame_000071.jpg): 90 masks, 91 with valid depth
+[instance_recon] view 72/153 (frame_000072.jpg): 110 masks, 111 with valid depth
+[instance_recon] view 73/153 (frame_000073.jpg): 113 masks, 114 with valid depth
+[instance_recon] view 74/153 (frame_000074.jpg): 118 masks, 119 with valid depth
+[instance_recon] view 75/153 (frame_000075.jpg): 124 masks, 125 with valid depth
+[instance_recon] view 76/153 (frame_000076.jpg): 115 masks, 116 with valid depth
+[instance_recon] view 77/153 (frame_000077.jpg): 110 masks, 111 with valid depth
+[instance_recon] view 78/153 (frame_000078.jpg): 107 masks, 108 with valid depth
+[instance_recon] view 79/153 (frame_000079.jpg): 113 masks, 114 with valid depth
+[instance_recon] view 80/153 (frame_000080.jpg): 106 masks, 107 with valid depth
+[instance_recon] view 81/153 (frame_000081.jpg): 125 masks, 126 with valid depth
+[instance_recon] view 82/153 (frame_000082.jpg): 109 masks, 110 with valid depth
+[instance_recon] view 83/153 (frame_000083.jpg): 110 masks, 111 with valid depth
+[instance_recon] view 84/153 (frame_000084.jpg): 128 masks, 129 with valid depth
+[instance_recon] view 85/153 (frame_000085.jpg): 120 masks, 121 with valid depth
+[instance_recon] view 86/153 (frame_000086.jpg): 127 masks, 128 with valid depth
+[instance_recon] view 87/153 (frame_000087.jpg): 129 masks, 130 with valid depth
+[instance_recon] view 88/153 (frame_000088.jpg): 135 masks, 136 with valid depth
+[instance_recon] view 89/153 (frame_000089.jpg): 135 masks, 136 with valid depth
+[instance_recon] view 90/153 (frame_000090.jpg): 135 masks, 136 with valid depth
+[instance_recon] view 91/153 (frame_000091.jpg): 125 masks, 126 with valid depth
+[instance_recon] view 92/153 (frame_000092.jpg): 136 masks, 137 with valid depth
+[instance_recon] view 93/153 (frame_000093.jpg): 115 masks, 116 with valid depth
+[instance_recon] view 94/153 (frame_000094.jpg): 116 masks, 117 with valid depth
+[instance_recon] view 95/153 (frame_000095.jpg): 106 masks, 107 with valid depth
+[instance_recon] view 96/153 (frame_000096.jpg): 109 masks, 110 with valid depth
+[instance_recon] view 97/153 (frame_000097.jpg): 107 masks, 108 with valid depth
+[instance_recon] view 98/153 (frame_000098.jpg): 101 masks, 102 with valid depth
+[instance_recon] view 99/153 (frame_000099.jpg): 124 masks, 125 with valid depth
+[instance_recon] view 100/153 (frame_000100.jpg): 104 masks, 104 with valid depth
+[instance_recon] view 101/153 (frame_000101.jpg): 115 masks, 116 with valid depth
+[instance_recon] view 102/153 (frame_000102.jpg): 107 masks, 107 with valid depth
+[instance_recon] view 103/153 (frame_000103.jpg): 111 masks, 112 with valid depth
+[instance_recon] view 104/153 (frame_000104.jpg): 105 masks, 106 with valid depth
+[instance_recon] view 105/153 (frame_000105.jpg): 96 masks, 97 with valid depth
+[instance_recon] view 106/153 (frame_000106.jpg): 117 masks, 118 with valid depth
+[instance_recon] view 107/153 (frame_000107.jpg): 121 masks, 122 with valid depth
+[instance_recon] view 108/153 (frame_000108.jpg): 98 masks, 99 with valid depth
+[instance_recon] view 109/153 (frame_000109.jpg): 89 masks, 90 with valid depth
+[instance_recon] view 110/153 (frame_000110.jpg): 101 masks, 102 with valid depth
+[instance_recon] view 111/153 (frame_000111.jpg): 80 masks, 81 with valid depth
+[instance_recon] view 112/153 (frame_000112.jpg): 89 masks, 90 with valid depth
+[instance_recon] view 113/153 (frame_000113.jpg): 95 masks, 96 with valid depth
+[instance_recon] view 114/153 (frame_000114.jpg): 82 masks, 83 with valid depth
+[instance_recon] view 115/153 (frame_000115.jpg): 90 masks, 91 with valid depth
+[instance_recon] view 116/153 (frame_000116.jpg): 98 masks, 98 with valid depth
+[instance_recon] view 117/153 (frame_000117.jpg): 77 masks, 78 with valid depth
+[instance_recon] view 118/153 (frame_000118.jpg): 77 masks, 78 with valid depth
+[instance_recon] view 119/153 (frame_000119.jpg): 87 masks, 88 with valid depth
+[instance_recon] view 120/153 (frame_000120.jpg): 82 masks, 83 with valid depth
+[instance_recon] view 121/153 (frame_000121.jpg): 77 masks, 77 with valid depth
+[instance_recon] view 122/153 (frame_000122.jpg): 85 masks, 86 with valid depth
+[instance_recon] view 123/153 (frame_000123.jpg): 93 masks, 94 with valid depth
+[instance_recon] view 124/153 (frame_000124.jpg): 81 masks, 82 with valid depth
+[instance_recon] view 125/153 (frame_000125.jpg): 78 masks, 79 with valid depth
+[instance_recon] view 126/153 (frame_000126.jpg): 69 masks, 70 with valid depth
+[instance_recon] view 127/153 (frame_000127.jpg): 88 masks, 89 with valid depth
+[instance_recon] view 128/153 (frame_000128.jpg): 85 masks, 86 with valid depth
+[instance_recon] view 129/153 (frame_000129.jpg): 74 masks, 75 with valid depth
+[instance_recon] view 130/153 (frame_000130.jpg): 84 masks, 85 with valid depth
+[instance_recon] view 131/153 (frame_000131.jpg): 69 masks, 70 with valid depth
+[instance_recon] view 132/153 (frame_000132.jpg): 75 masks, 76 with valid depth
+[instance_recon] view 133/153 (frame_000133.jpg): 65 masks, 66 with valid depth
+[instance_recon] view 134/153 (frame_000134.jpg): 58 masks, 59 with valid depth
+[instance_recon] view 135/153 (frame_000135.jpg): 71 masks, 72 with valid depth
+[instance_recon] view 136/153 (frame_000136.jpg): 58 masks, 59 with valid depth
+[instance_recon] view 137/153 (frame_000137.jpg): 70 masks, 71 with valid depth
+[instance_recon] view 138/153 (frame_000138.jpg): 58 masks, 59 with valid depth
+[instance_recon] view 139/153 (frame_000139.jpg): 62 masks, 63 with valid depth
+[instance_recon] view 140/153 (frame_000140.jpg): 58 masks, 59 with valid depth
+[instance_recon] view 141/153 (frame_000141.jpg): 60 masks, 61 with valid depth
+[instance_recon] view 142/153 (frame_000142.jpg): 64 masks, 65 with valid depth
+[instance_recon] view 143/153 (frame_000143.jpg): 61 masks, 62 with valid depth
+[instance_recon] view 144/153 (frame_000144.jpg): 88 masks, 89 with valid depth
+[instance_recon] view 145/153 (frame_000145.jpg): 70 masks, 71 with valid depth
+[instance_recon] view 146/153 (frame_000146.jpg): 71 masks, 72 with valid depth
+[instance_recon] view 147/153 (frame_000147.jpg): 66 masks, 67 with valid depth
+[instance_recon] view 148/153 (frame_000148.jpg): 74 masks, 75 with valid depth
+[instance_recon] view 149/153 (frame_000149.jpg): 68 masks, 69 with valid depth
+[instance_recon] view 150/153 (frame_000150.jpg): 76 masks, 77 with valid depth
+[instance_recon] view 151/153 (frame_000151.jpg): 79 masks, 80 with valid depth
+[instance_recon] view 152/153 (frame_000152.jpg): 67 masks, 68 with valid depth
+[instance_recon] view 153/153 (frame_000153.jpg): 61 masks, 62 with valid depth
+[instance_recon] 16042 lifted masks -> 4039 global instances (8379 groups dropped under the point floor); background instance 0 (1342159 points)
+[instance_recon] proximity graph: 3900805 edges; coloring into 4 volumes with 967845 soft conflicts
+[instance_recon] volume 0: 1004 instances, fused mesh 234843 vertices, 284066 faces
+[instance_recon] wrote object_429.ply: 2463 vertices, 3750 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_429_part2.ply: 4628 vertices, 7331 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_008.ply: 10470 vertices, 17187 faces, instance 8, volume 0, watertight False
+[instance_recon] wrote object_026.ply: 7676 vertices, 12092 faces, instance 26, volume 0, watertight False
+[instance_recon] wrote object_026_part2.ply: 657 vertices, 946 faces, instance 26, volume 0, watertight False
+[instance_recon] wrote object_026_part3.ply: 130 vertices, 179 faces, instance 26, volume 0, watertight False
+[instance_recon] wrote object_068.ply: 628 vertices, 822 faces, instance 68, volume 0, watertight False
+[instance_recon] wrote object_036.ply: 883 vertices, 1417 faces, instance 36, volume 0, watertight False
+[instance_recon] wrote object_124.ply: 1304 vertices, 1978 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_124_part2.ply: 153 vertices, 177 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_068_part2.ply: 13553 vertices, 22170 faces, instance 68, volume 0, watertight False
+[instance_recon] wrote object_206.ply: 170 vertices, 243 faces, instance 206, volume 0, watertight False
+[instance_recon] wrote object_206_part2.ply: 143 vertices, 203 faces, instance 206, volume 0, watertight False
+[instance_recon] wrote object_1321.ply: 1105 vertices, 1704 faces, instance 1321, volume 0, watertight False
+[instance_recon] wrote object_429_part3.ply: 249 vertices, 327 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_042.ply: 142 vertices, 170 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_429_part4.ply: 159 vertices, 214 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_042_part2.ply: 901 vertices, 1303 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_429_part5.ply: 317 vertices, 417 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_041.ply: 2657 vertices, 4289 faces, instance 41, volume 0, watertight False
+[instance_recon] wrote object_042_part3.ply: 906 vertices, 1411 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_023.ply: 8692 vertices, 14544 faces, instance 23, volume 0, watertight False
+[instance_recon] wrote object_006.ply: 1064 vertices, 1647 faces, instance 6, volume 0, watertight False
+[instance_recon] wrote object_006_part2.ply: 737 vertices, 1092 faces, instance 6, volume 0, watertight False
+[instance_recon] wrote object_429_part6.ply: 6749 vertices, 10975 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_042_part4.ply: 109 vertices, 136 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_042_part5.ply: 225 vertices, 381 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_042_part6.ply: 236 vertices, 279 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_006_part3.ply: 1736 vertices, 2670 faces, instance 6, volume 0, watertight False
+[instance_recon] wrote object_124_part3.ply: 582 vertices, 842 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_036_part2.ply: 292 vertices, 391 faces, instance 36, volume 0, watertight False
+[instance_recon] wrote object_036_part3.ply: 788 vertices, 1164 faces, instance 36, volume 0, watertight False
+[instance_recon] wrote object_074.ply: 1951 vertices, 3124 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_074_part2.ply: 147 vertices, 181 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_068_part3.ply: 260 vertices, 372 faces, instance 68, volume 0, watertight False
+[instance_recon] wrote object_023_part2.ply: 8359 vertices, 13715 faces, instance 23, volume 0, watertight False
+[instance_recon] wrote object_124_part4.ply: 202 vertices, 240 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_429_part7.ply: 157 vertices, 200 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_020.ply: 142 vertices, 178 faces, instance 20, volume 0, watertight False
+[instance_recon] wrote object_206_part3.ply: 4300 vertices, 6794 faces, instance 206, volume 0, watertight False
+[instance_recon] wrote object_026_part4.ply: 436 vertices, 708 faces, instance 26, volume 0, watertight False
+[instance_recon] wrote object_026_part5.ply: 180 vertices, 235 faces, instance 26, volume 0, watertight False
+[instance_recon] wrote object_501.ply: 916 vertices, 1298 faces, instance 501, volume 0, watertight False
+[instance_recon] wrote object_124_part5.ply: 190 vertices, 225 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_429_part8.ply: 169 vertices, 222 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_074_part3.ply: 2712 vertices, 4107 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_074_part4.ply: 266 vertices, 398 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_501_part2.ply: 102 vertices, 111 faces, instance 501, volume 0, watertight False
+[instance_recon] wrote object_041_part2.ply: 1527 vertices, 2539 faces, instance 41, volume 0, watertight False
+[instance_recon] wrote object_054.ply: 597 vertices, 896 faces, instance 54, volume 0, watertight False
+[instance_recon] wrote object_077.ply: 3074 vertices, 4870 faces, instance 77, volume 0, watertight False
+[instance_recon] wrote object_074_part5.ply: 168 vertices, 213 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_1411.ply: 392 vertices, 552 faces, instance 1411, volume 0, watertight False
+[instance_recon] wrote object_020_part2.ply: 199 vertices, 312 faces, instance 20, volume 0, watertight False
+[instance_recon] wrote object_036_part4.ply: 115 vertices, 145 faces, instance 36, volume 0, watertight False
+[instance_recon] wrote object_008_part2.ply: 265 vertices, 359 faces, instance 8, volume 0, watertight False
+[instance_recon] wrote object_020_part3.ply: 130 vertices, 164 faces, instance 20, volume 0, watertight False
+[instance_recon] wrote object_020_part4.ply: 114 vertices, 129 faces, instance 20, volume 0, watertight False
+[instance_recon] wrote object_310.ply: 758 vertices, 1196 faces, instance 310, volume 0, watertight False
+[instance_recon] wrote object_429_part9.ply: 103 vertices, 199 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_429_part10.ply: 197 vertices, 389 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_310_part2.ply: 6499 vertices, 10497 faces, instance 310, volume 0, watertight False
+[instance_recon] wrote object_124_part6.ply: 827 vertices, 1175 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_429_part11.ply: 103 vertices, 125 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_074_part6.ply: 151 vertices, 186 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_074_part7.ply: 104 vertices, 147 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_310_part3.ply: 1166 vertices, 1644 faces, instance 310, volume 0, watertight False
+[instance_recon] wrote object_020_part5.ply: 105 vertices, 124 faces, instance 20, volume 0, watertight False
+[instance_recon] wrote object_006_part4.ply: 411 vertices, 559 faces, instance 6, volume 0, watertight False
+[instance_recon] wrote object_006_part5.ply: 315 vertices, 468 faces, instance 6, volume 0, watertight False
+[instance_recon] wrote object_1321_part2.ply: 163 vertices, 214 faces, instance 1321, volume 0, watertight False
+[instance_recon] wrote object_074_part8.ply: 132 vertices, 156 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_2929.ply: 1963 vertices, 3044 faces, instance 2929, volume 0, watertight False
+[instance_recon] wrote object_074_part9.ply: 125 vertices, 163 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_023_part3.ply: 143 vertices, 191 faces, instance 23, volume 0, watertight False
+[instance_recon] wrote object_3206.ply: 104 vertices, 109 faces, instance 3206, volume 0, watertight False
+[instance_recon] wrote object_128.ply: 314 vertices, 452 faces, instance 128, volume 0, watertight False
+[instance_recon] wrote object_074_part10.ply: 157 vertices, 223 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_023_part4.ply: 198 vertices, 248 faces, instance 23, volume 0, watertight False
+[instance_recon] wrote object_420.ply: 1736 vertices, 2801 faces, instance 420, volume 0, watertight False
+[instance_recon] wrote object_074_part11.ply: 943 vertices, 1456 faces, instance 74, volume 0, watertight False
+[instance_recon] wrote object_128_part2.ply: 176 vertices, 249 faces, instance 128, volume 0, watertight False
+[instance_recon] wrote object_042_part7.ply: 110 vertices, 147 faces, instance 42, volume 0, watertight False
+[instance_recon] wrote object_420_part2.ply: 182 vertices, 239 faces, instance 420, volume 0, watertight False
+[instance_recon] wrote object_1013.ply: 100 vertices, 120 faces, instance 1013, volume 0, watertight False
+[instance_recon] wrote object_124_part7.ply: 325 vertices, 475 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_006_part6.ply: 101 vertices, 135 faces, instance 6, volume 0, watertight False
+[instance_recon] wrote object_023_part5.ply: 139 vertices, 193 faces, instance 23, volume 0, watertight False
+[instance_recon] wrote object_206_part4.ply: 934 vertices, 1455 faces, instance 206, volume 0, watertight False
+[instance_recon] wrote object_206_part5.ply: 298 vertices, 414 faces, instance 206, volume 0, watertight False
+[instance_recon] wrote object_026_part6.ply: 1124 vertices, 1809 faces, instance 26, volume 0, watertight False
+[instance_recon] wrote object_206_part6.ply: 319 vertices, 382 faces, instance 206, volume 0, watertight False
+[instance_recon] wrote object_124_part8.ply: 416 vertices, 605 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_068_part4.ply: 169 vertices, 211 faces, instance 68, volume 0, watertight False
+[instance_recon] wrote object_068_part5.ply: 101 vertices, 124 faces, instance 68, volume 0, watertight False
+[instance_recon] wrote object_706.ply: 115 vertices, 169 faces, instance 706, volume 0, watertight False
+[instance_recon] wrote object_429_part12.ply: 131 vertices, 194 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_706_part2.ply: 342 vertices, 548 faces, instance 706, volume 0, watertight False
+[instance_recon] wrote object_124_part9.ply: 137 vertices, 180 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_429_part13.ply: 123 vertices, 171 faces, instance 429, volume 0, watertight False
+[instance_recon] wrote object_124_part10.ply: 124 vertices, 147 faces, instance 124, volume 0, watertight False
+[instance_recon] wrote object_008_part3.ply: 102 vertices, 152 faces, instance 8, volume 0, watertight False
+[instance_recon] wrote object_068_part6.ply: 102 vertices, 125 faces, instance 68, volume 0, watertight False
+[instance_recon] volume 1: 1010 instances, fused mesh 160501 vertices, 199224 faces
+[instance_recon] wrote object_024.ply: 193 vertices, 275 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_024_part2.ply: 227 vertices, 326 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_803.ply: 553 vertices, 846 faces, instance 803, volume 1, watertight False
+[instance_recon] wrote object_803_part2.ply: 261 vertices, 400 faces, instance 803, volume 1, watertight False
+[instance_recon] wrote object_027.ply: 496 vertices, 763 faces, instance 27, volume 1, watertight False
+[instance_recon] wrote object_326.ply: 1393 vertices, 2107 faces, instance 326, volume 1, watertight False
+[instance_recon] wrote object_326_part2.ply: 354 vertices, 487 faces, instance 326, volume 1, watertight False
+[instance_recon] wrote object_326_part3.ply: 154 vertices, 205 faces, instance 326, volume 1, watertight False
+[instance_recon] wrote object_027_part2.ply: 21699 vertices, 38717 faces, instance 27, volume 1, watertight False
+[instance_recon] wrote object_065.ply: 233 vertices, 317 faces, instance 65, volume 1, watertight False
+[instance_recon] wrote object_028.ply: 2086 vertices, 3033 faces, instance 28, volume 1, watertight False
+[instance_recon] wrote object_027_part3.ply: 142 vertices, 286 faces, instance 27, volume 1, watertight False
+[instance_recon] wrote object_027_part4.ply: 132 vertices, 260 faces, instance 27, volume 1, watertight True
+[instance_recon] wrote object_591.ply: 149 vertices, 182 faces, instance 591, volume 1, watertight False
+[instance_recon] wrote object_028_part2.ply: 1216 vertices, 1899 faces, instance 28, volume 1, watertight False
+[instance_recon] wrote object_028_part3.ply: 111 vertices, 142 faces, instance 28, volume 1, watertight False
+[instance_recon] wrote object_220.ply: 783 vertices, 1119 faces, instance 220, volume 1, watertight False
+[instance_recon] wrote object_591_part2.ply: 373 vertices, 500 faces, instance 591, volume 1, watertight False
+[instance_recon] wrote object_591_part3.ply: 205 vertices, 275 faces, instance 591, volume 1, watertight False
+[instance_recon] wrote object_220_part2.ply: 635 vertices, 903 faces, instance 220, volume 1, watertight False
+[instance_recon] wrote object_217.ply: 477 vertices, 760 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part2.ply: 503 vertices, 805 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part3.ply: 1940 vertices, 3086 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part4.ply: 145 vertices, 200 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part5.ply: 2136 vertices, 3308 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part6.ply: 290 vertices, 411 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_134.ply: 113 vertices, 161 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_1410.ply: 204 vertices, 290 faces, instance 1410, volume 1, watertight False
+[instance_recon] wrote object_217_part7.ply: 795 vertices, 1203 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part8.ply: 174 vertices, 241 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_794.ply: 169 vertices, 227 faces, instance 794, volume 1, watertight False
+[instance_recon] wrote object_024_part3.ply: 342 vertices, 496 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_097.ply: 292 vertices, 387 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_097_part2.ply: 188 vertices, 267 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_024_part4.ply: 7222 vertices, 11934 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_134_part2.ply: 813 vertices, 1218 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_030.ply: 8323 vertices, 13536 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_030_part2.ply: 110 vertices, 151 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_030_part3.ply: 754 vertices, 1166 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_016.ply: 525 vertices, 820 faces, instance 16, volume 1, watertight False
+[instance_recon] wrote object_001.ply: 2643 vertices, 4433 faces, instance 1, volume 1, watertight False
+[instance_recon] wrote object_024_part5.ply: 611 vertices, 878 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_024_part6.ply: 152 vertices, 192 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_024_part7.ply: 172 vertices, 223 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_134_part3.ply: 257 vertices, 324 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_217_part9.ply: 2921 vertices, 4365 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_217_part10.ply: 1627 vertices, 2547 faces, instance 217, volume 1, watertight False
+[instance_recon] wrote object_097_part3.ply: 188 vertices, 250 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_097_part4.ply: 157 vertices, 201 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_030_part4.ply: 1210 vertices, 1881 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_030_part5.ply: 1057 vertices, 1551 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_024_part8.ply: 109 vertices, 140 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_163.ply: 524 vertices, 767 faces, instance 163, volume 1, watertight False
+[instance_recon] wrote object_024_part9.ply: 270 vertices, 431 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_134_part4.ply: 203 vertices, 300 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_030_part6.ply: 110 vertices, 129 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_030_part7.ply: 159 vertices, 193 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_030_part8.ply: 142 vertices, 197 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_134_part5.ply: 587 vertices, 859 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_049.ply: 104 vertices, 136 faces, instance 49, volume 1, watertight False
+[instance_recon] wrote object_030_part9.ply: 114 vertices, 162 faces, instance 30, volume 1, watertight False
+[instance_recon] wrote object_059.ply: 1343 vertices, 2171 faces, instance 59, volume 1, watertight False
+[instance_recon] wrote object_097_part5.ply: 1152 vertices, 1781 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_163_part2.ply: 164 vertices, 230 faces, instance 163, volume 1, watertight False
+[instance_recon] wrote object_024_part10.ply: 176 vertices, 236 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_049_part2.ply: 3650 vertices, 5796 faces, instance 49, volume 1, watertight False
+[instance_recon] wrote object_024_part11.ply: 369 vertices, 530 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_220_part3.ply: 125 vertices, 179 faces, instance 220, volume 1, watertight False
+[instance_recon] wrote object_024_part12.ply: 192 vertices, 274 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_097_part6.ply: 1299 vertices, 1986 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_024_part13.ply: 169 vertices, 229 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_185.ply: 241 vertices, 298 faces, instance 185, volume 1, watertight False
+[instance_recon] wrote object_090.ply: 166 vertices, 220 faces, instance 90, volume 1, watertight False
+[instance_recon] wrote object_090_part2.ply: 101 vertices, 183 faces, instance 90, volume 1, watertight False
+[instance_recon] wrote object_134_part6.ply: 106 vertices, 142 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_024_part14.ply: 101 vertices, 140 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_024_part15.ply: 101 vertices, 122 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_097_part7.ply: 108 vertices, 149 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_097_part8.ply: 101 vertices, 135 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_097_part9.ply: 255 vertices, 355 faces, instance 97, volume 1, watertight False
+[instance_recon] wrote object_024_part16.ply: 211 vertices, 282 faces, instance 24, volume 1, watertight False
+[instance_recon] wrote object_163_part3.ply: 107 vertices, 159 faces, instance 163, volume 1, watertight False
+[instance_recon] wrote object_134_part7.ply: 276 vertices, 370 faces, instance 134, volume 1, watertight False
+[instance_recon] wrote object_185_part2.ply: 873 vertices, 1304 faces, instance 185, volume 1, watertight False
+[instance_recon] volume 2: 1024 instances, fused mesh 135764 vertices, 153709 faces
+[instance_recon] wrote object_557.ply: 108 vertices, 188 faces, instance 557, volume 2, watertight False
+[instance_recon] wrote object_213.ply: 298 vertices, 396 faces, instance 213, volume 2, watertight False
+[instance_recon] wrote object_213_part2.ply: 2234 vertices, 3468 faces, instance 213, volume 2, watertight False
+[instance_recon] wrote object_201.ply: 117 vertices, 159 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_201_part2.ply: 118 vertices, 155 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_201_part3.ply: 762 vertices, 1169 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_201_part4.ply: 290 vertices, 387 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_201_part5.ply: 228 vertices, 375 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_201_part6.ply: 472 vertices, 640 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_201_part7.ply: 115 vertices, 137 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_1179.ply: 562 vertices, 741 faces, instance 1179, volume 2, watertight False
+[instance_recon] wrote object_145.ply: 6470 vertices, 10340 faces, instance 145, volume 2, watertight False
+[instance_recon] wrote object_145_part2.ply: 125 vertices, 154 faces, instance 145, volume 2, watertight False
+[instance_recon] wrote object_145_part3.ply: 336 vertices, 453 faces, instance 145, volume 2, watertight False
+[instance_recon] wrote object_057.ply: 544 vertices, 824 faces, instance 57, volume 2, watertight False
+[instance_recon] wrote object_184.ply: 351 vertices, 547 faces, instance 184, volume 2, watertight False
+[instance_recon] wrote object_184_part2.ply: 457 vertices, 740 faces, instance 184, volume 2, watertight False
+[instance_recon] wrote object_184_part3.ply: 517 vertices, 718 faces, instance 184, volume 2, watertight False
+[instance_recon] wrote object_003.ply: 2181 vertices, 3627 faces, instance 3, volume 2, watertight False
+[instance_recon] wrote object_201_part8.ply: 183 vertices, 263 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_232.ply: 279 vertices, 416 faces, instance 232, volume 2, watertight False
+[instance_recon] wrote object_232_part2.ply: 774 vertices, 1153 faces, instance 232, volume 2, watertight False
+[instance_recon] wrote object_1121.ply: 365 vertices, 565 faces, instance 1121, volume 2, watertight False
+[instance_recon] wrote object_658.ply: 500 vertices, 796 faces, instance 658, volume 2, watertight False
+[instance_recon] wrote object_193.ply: 2044 vertices, 3246 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_193_part2.ply: 341 vertices, 536 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_193_part3.ply: 127 vertices, 167 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_193_part4.ply: 3676 vertices, 6070 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_013.ply: 4292 vertices, 7049 faces, instance 13, volume 2, watertight False
+[instance_recon] wrote object_040.ply: 341 vertices, 498 faces, instance 40, volume 2, watertight False
+[instance_recon] wrote object_007.ply: 113 vertices, 157 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_197.ply: 423 vertices, 589 faces, instance 197, volume 2, watertight False
+[instance_recon] wrote object_259.ply: 336 vertices, 467 faces, instance 259, volume 2, watertight False
+[instance_recon] wrote object_095.ply: 707 vertices, 1062 faces, instance 95, volume 2, watertight False
+[instance_recon] wrote object_007_part2.ply: 8209 vertices, 13399 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_071.ply: 240 vertices, 337 faces, instance 71, volume 2, watertight False
+[instance_recon] wrote object_007_part3.ply: 132 vertices, 164 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_007_part4.ply: 125 vertices, 167 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_201_part9.ply: 284 vertices, 427 faces, instance 201, volume 2, watertight False
+[instance_recon] wrote object_076.ply: 3051 vertices, 4779 faces, instance 76, volume 2, watertight False
+[instance_recon] wrote object_193_part5.ply: 134 vertices, 204 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_040_part2.ply: 3970 vertices, 6133 faces, instance 40, volume 2, watertight False
+[instance_recon] wrote object_061.ply: 813 vertices, 1177 faces, instance 61, volume 2, watertight False
+[instance_recon] wrote object_380.ply: 2320 vertices, 3507 faces, instance 380, volume 2, watertight False
+[instance_recon] wrote object_197_part2.ply: 248 vertices, 332 faces, instance 197, volume 2, watertight False
+[instance_recon] wrote object_076_part2.ply: 846 vertices, 1294 faces, instance 76, volume 2, watertight False
+[instance_recon] wrote object_095_part2.ply: 1406 vertices, 2057 faces, instance 95, volume 2, watertight False
+[instance_recon] wrote object_095_part3.ply: 180 vertices, 247 faces, instance 95, volume 2, watertight False
+[instance_recon] wrote object_007_part5.ply: 137 vertices, 205 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_426.ply: 479 vertices, 735 faces, instance 426, volume 2, watertight False
+[instance_recon] wrote object_095_part4.ply: 238 vertices, 313 faces, instance 95, volume 2, watertight False
+[instance_recon] wrote object_1144.ply: 201 vertices, 280 faces, instance 1144, volume 2, watertight False
+[instance_recon] wrote object_114.ply: 157 vertices, 219 faces, instance 114, volume 2, watertight False
+[instance_recon] wrote object_007_part6.ply: 386 vertices, 584 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_013_part2.ply: 377 vertices, 519 faces, instance 13, volume 2, watertight False
+[instance_recon] wrote object_426_part2.ply: 596 vertices, 814 faces, instance 426, volume 2, watertight False
+[instance_recon] wrote object_193_part6.ply: 107 vertices, 147 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_007_part7.ply: 492 vertices, 680 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_007_part8.ply: 141 vertices, 172 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_061_part2.ply: 110 vertices, 142 faces, instance 61, volume 2, watertight False
+[instance_recon] wrote object_193_part7.ply: 233 vertices, 331 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_007_part9.ply: 242 vertices, 325 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_007_part10.ply: 528 vertices, 745 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_557_part2.ply: 121 vertices, 151 faces, instance 557, volume 2, watertight False
+[instance_recon] wrote object_095_part5.ply: 115 vertices, 173 faces, instance 95, volume 2, watertight False
+[instance_recon] wrote object_658_part2.ply: 228 vertices, 305 faces, instance 658, volume 2, watertight False
+[instance_recon] wrote object_007_part11.ply: 134 vertices, 192 faces, instance 7, volume 2, watertight False
+[instance_recon] wrote object_193_part8.ply: 214 vertices, 316 faces, instance 193, volume 2, watertight False
+[instance_recon] wrote object_739.ply: 157 vertices, 182 faces, instance 739, volume 2, watertight False
+[instance_recon] wrote object_193_part9.ply: 113 vertices, 150 faces, instance 193, volume 2, watertight False
+[instance_recon] volume 3: 1001 instances, fused mesh 165177 vertices, 195331 faces
+[instance_recon] wrote object_468.ply: 109 vertices, 134 faces, instance 468, volume 3, watertight False
+[instance_recon] wrote object_029.ply: 5167 vertices, 8286 faces, instance 29, volume 3, watertight False
+[instance_recon] wrote object_014.ply: 844 vertices, 1180 faces, instance 14, volume 3, watertight False
+[instance_recon] wrote object_004.ply: 223 vertices, 315 faces, instance 4, volume 3, watertight False
+[instance_recon] wrote object_070.ply: 310 vertices, 417 faces, instance 70, volume 3, watertight False
+[instance_recon] wrote object_070_part2.ply: 714 vertices, 1116 faces, instance 70, volume 3, watertight False
+[instance_recon] wrote object_070_part3.ply: 1076 vertices, 1626 faces, instance 70, volume 3, watertight False
+[instance_recon] wrote object_070_part4.ply: 189 vertices, 243 faces, instance 70, volume 3, watertight False
+[instance_recon] wrote object_070_part5.ply: 719 vertices, 1108 faces, instance 70, volume 3, watertight False
+[instance_recon] wrote object_1657.ply: 397 vertices, 590 faces, instance 1657, volume 3, watertight False
+[instance_recon] wrote object_045.ply: 6317 vertices, 9948 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_140.ply: 169 vertices, 227 faces, instance 140, volume 3, watertight False
+[instance_recon] wrote object_045_part2.ply: 441 vertices, 643 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part3.ply: 150 vertices, 237 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part4.ply: 1254 vertices, 1929 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part5.ply: 173 vertices, 285 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part6.ply: 184 vertices, 273 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part7.ply: 104 vertices, 150 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part8.ply: 493 vertices, 790 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_248.ply: 1826 vertices, 2716 faces, instance 248, volume 3, watertight False
+[instance_recon] wrote object_019.ply: 2135 vertices, 3653 faces, instance 19, volume 3, watertight False
+[instance_recon] wrote object_045_part9.ply: 122 vertices, 162 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_045_part10.ply: 279 vertices, 408 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_531.ply: 101 vertices, 132 faces, instance 531, volume 3, watertight False
+[instance_recon] wrote object_045_part11.ply: 185 vertices, 268 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_051.ply: 148 vertices, 178 faces, instance 51, volume 3, watertight False
+[instance_recon] wrote object_130.ply: 456 vertices, 671 faces, instance 130, volume 3, watertight False
+[instance_recon] wrote object_130_part2.ply: 5741 vertices, 9087 faces, instance 130, volume 3, watertight False
+[instance_recon] wrote object_009.ply: 225 vertices, 333 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_223.ply: 462 vertices, 658 faces, instance 223, volume 3, watertight False
+[instance_recon] wrote object_009_part2.ply: 593 vertices, 906 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_045_part12.ply: 321 vertices, 467 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_009_part3.ply: 478 vertices, 699 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_009_part4.ply: 10438 vertices, 17954 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_009_part5.ply: 2080 vertices, 3275 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_044.ply: 3703 vertices, 6055 faces, instance 44, volume 3, watertight False
+[instance_recon] wrote object_021.ply: 8608 vertices, 13590 faces, instance 21, volume 3, watertight False
+[instance_recon] wrote object_021_part2.ply: 104 vertices, 172 faces, instance 21, volume 3, watertight False
+[instance_recon] wrote object_021_part3.ply: 108 vertices, 144 faces, instance 21, volume 3, watertight False
+[instance_recon] wrote object_021_part4.ply: 109 vertices, 132 faces, instance 21, volume 3, watertight False
+[instance_recon] wrote object_021_part5.ply: 171 vertices, 211 faces, instance 21, volume 3, watertight False
+[instance_recon] wrote object_130_part3.ply: 166 vertices, 211 faces, instance 130, volume 3, watertight False
+[instance_recon] wrote object_004_part2.ply: 304 vertices, 424 faces, instance 4, volume 3, watertight False
+[instance_recon] wrote object_010.ply: 630 vertices, 898 faces, instance 10, volume 3, watertight False
+[instance_recon] wrote object_531_part2.ply: 107 vertices, 143 faces, instance 531, volume 3, watertight False
+[instance_recon] wrote object_130_part4.ply: 581 vertices, 909 faces, instance 130, volume 3, watertight False
+[instance_recon] wrote object_038.ply: 138 vertices, 175 faces, instance 38, volume 3, watertight False
+[instance_recon] wrote object_202.ply: 611 vertices, 953 faces, instance 202, volume 3, watertight False
+[instance_recon] wrote object_092.ply: 470 vertices, 689 faces, instance 92, volume 3, watertight False
+[instance_recon] wrote object_140_part2.ply: 321 vertices, 411 faces, instance 140, volume 3, watertight False
+[instance_recon] wrote object_004_part3.ply: 1575 vertices, 2657 faces, instance 4, volume 3, watertight False
+[instance_recon] wrote object_167.ply: 729 vertices, 1051 faces, instance 167, volume 3, watertight False
+[instance_recon] wrote object_005.ply: 138 vertices, 195 faces, instance 5, volume 3, watertight False
+[instance_recon] wrote object_009_part6.ply: 122 vertices, 166 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_092_part2.ply: 692 vertices, 1017 faces, instance 92, volume 3, watertight False
+[instance_recon] wrote object_005_part2.ply: 7260 vertices, 12613 faces, instance 5, volume 3, watertight False
+[instance_recon] wrote object_035.ply: 572 vertices, 911 faces, instance 35, volume 3, watertight False
+[instance_recon] wrote object_010_part2.ply: 150 vertices, 216 faces, instance 10, volume 3, watertight False
+[instance_recon] wrote object_005_part3.ply: 269 vertices, 392 faces, instance 5, volume 3, watertight False
+[instance_recon] wrote object_021_part6.ply: 140 vertices, 182 faces, instance 21, volume 3, watertight False
+[instance_recon] wrote object_009_part7.ply: 132 vertices, 173 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_009_part8.ply: 129 vertices, 161 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_045_part13.ply: 263 vertices, 348 faces, instance 45, volume 3, watertight False
+[instance_recon] wrote object_092_part3.ply: 133 vertices, 172 faces, instance 92, volume 3, watertight False
+[instance_recon] wrote object_531_part3.ply: 144 vertices, 185 faces, instance 531, volume 3, watertight False
+[instance_recon] wrote object_005_part4.ply: 500 vertices, 701 faces, instance 5, volume 3, watertight False
+[instance_recon] wrote object_009_part9.ply: 141 vertices, 203 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_009_part10.ply: 123 vertices, 143 faces, instance 9, volume 3, watertight False
+[instance_recon] wrote object_092_part4.ply: 126 vertices, 172 faces, instance 92, volume 3, watertight False
+[instance_recon] wrote object_130_part5.ply: 208 vertices, 271 faces, instance 130, volume 3, watertight False
+[instance_recon] wrote object_202_part2.ply: 588 vertices, 895 faces, instance 202, volume 3, watertight False
+[instance_recon] wrote object_038_part2.ply: 123 vertices, 192 faces, instance 38, volume 3, watertight False
+[instance_recon] wrote object_092_part5.ply: 132 vertices, 178 faces, instance 92, volume 3, watertight False
+[instance_recon] wrote object_130_part6.ply: 150 vertices, 247 faces, instance 130, volume 3, watertight False
+[instance_recon] 331 object meshes written to /home/data/nvme1/splat2world-run/instance-recon/output-full/segmentation; record written to /home/data/nvme1/splat2world-run/instance-recon/output-full/segmentation/instance_recon.json
