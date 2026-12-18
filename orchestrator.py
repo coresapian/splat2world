@@ -2114,29 +2114,6 @@ def check_tools(cfg: Config, input_kind: str) -> None:
                 f"required tool not found: VCAR data root "
                 f"(looked for {cfg.vcar_data_root})"
             )
-    if cfg.pose_source == "dvlt-refined":
-        if shutil.which(cfg.dvlt_python_bin) is None:
-            raise FileNotFoundError(
-                f"required tool not found: Python (for the DVLT pose "
-                f"stage) (looked for {cfg.dvlt_python_bin!r} on PATH)"
-            )
-        if not cfg.dvlt_script.is_file():
-            raise FileNotFoundError(
-                f"required tool not found: DVLT pose script "
-                f"(looked for {cfg.dvlt_script})"
-            )
-        if cfg.dvlt_weights is None or not (
-            cfg.dvlt_weights / "model.safetensors"
-        ).is_file():
-            raise FileNotFoundError(
-                f"required tool not found: DVLT weights "
-                f"(looked for model.safetensors in {cfg.dvlt_weights})"
-            )
-        if cfg.dvlt_src is not None and not (cfg.dvlt_src / "src").is_dir():
-            raise FileNotFoundError(
-                f"required tool not found: DVLT source checkout "
-                f"(looked for {cfg.dvlt_src / 'src'})"
-            )
     if cfg.instance_recon:
         _require_instance_recon_settings(cfg)
         if not cfg.instance_recon_script.is_file():
@@ -2160,6 +2137,29 @@ def check_tools(cfg: Config, input_kind: str) -> None:
             raise FileNotFoundError(
                 f"required tool not found: TRELLIS.2 checkout "
                 f"(looked for {cfg.trellis2_repo})"
+            )
+    if cfg.pose_source == "dvlt-refined":
+        if shutil.which(cfg.dvlt_python_bin) is None:
+            raise FileNotFoundError(
+                f"required tool not found: Python (for the DVLT pose "
+                f"stage) (looked for {cfg.dvlt_python_bin!r} on PATH)"
+            )
+        if not cfg.dvlt_script.is_file():
+            raise FileNotFoundError(
+                f"required tool not found: DVLT pose script "
+                f"(looked for {cfg.dvlt_script})"
+            )
+        if cfg.dvlt_weights is None or not (
+            cfg.dvlt_weights / "model.safetensors"
+        ).is_file():
+            raise FileNotFoundError(
+                f"required tool not found: DVLT weights "
+                f"(looked for model.safetensors in {cfg.dvlt_weights})"
+            )
+        if cfg.dvlt_src is not None and not (cfg.dvlt_src / "src").is_dir():
+            raise FileNotFoundError(
+                f"required tool not found: DVLT source checkout "
+                f"(looked for {cfg.dvlt_src / 'src'})"
             )
     # The mesh_to_glb stage has no external tool; its up-front check
     # verifies the standard library pieces it is built from.
