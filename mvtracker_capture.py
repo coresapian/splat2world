@@ -130,6 +130,8 @@ def simultaneous(feed_dirs: list[Path], out_dir: Path,
     Output frame t = feed frame (t + offset[v]) for view v. Feeds are
     trimmed to their common overlap after offsetting.
     """
+    if not feed_dirs:
+        raise ValueError("at least one feed directory is required")
     feeds = [list_frames(d) for d in feed_dirs]
     counts = [len(f) for f in feeds]
     intermediates = {"frame_counts": counts, "flash": [], "brightness_files": []}
@@ -195,6 +197,10 @@ def repeat_passes(pass_dirs: list[Path], out_dir: Path,
     recorded at a different frame rate or slightly different duration
     still maps move-start to move-start and move-end to move-end.
     """
+    if not pass_dirs:
+        raise ValueError("at least one pass directory is required")
+    if frames_out is not None and frames_out < 1:
+        raise ValueError(f"frames_out must be at least 1, got {frames_out}")
     passes = []
     for i, d in enumerate(pass_dirs):
         frames = list_frames(d)
@@ -203,7 +209,7 @@ def repeat_passes(pass_dirs: list[Path], out_dir: Path,
             raise ValueError(f"trim {start}:{end} outside pass {i} ({len(frames)} frames)")
         passes.append(frames[start:end])
     lengths = [len(p) for p in passes]
-    T = frames_out or lengths[0]
+    T = frames_out if frames_out is not None else lengths[0]
     ref_len = lengths[0]
     skews = [abs(L - ref_len) / ref_len for L in lengths]
     worst = max(skews)

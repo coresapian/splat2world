@@ -66,13 +66,35 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".heic"}
 
 def count_gaussians(ply_path: Path) -> int:
     """Return the vertex count from a binary or ASCII PLY header."""
+    lines: list[str] = []
+    bytes_read = 0
+    saw_end_header = False
     with ply_path.open("rb") as handle:
-        header = handle.read(65536)
-    text = header.split(b"end_header")[0].decode("ascii", errors="strict")
-    for line in text.splitlines():
+        while bytes_read < 65536:
+            raw_line = handle.readline(65536 - bytes_read)
+            if not raw_line:
+                break
+            bytes_read += len(raw_line)
+            try:
+                line = raw_line.decode("ascii").strip()
+            except UnicodeDecodeError:
+                raise RuntimeError(f"PLY header is not ASCII text: {ply_path}") from None
+            lines.append(line)
+            if line == "end_header":
+                saw_end_header = True
+                break
+    if not lines or lines[0] != "ply" or not saw_end_header:
+        raise RuntimeError(f"invalid or truncated PLY header: {ply_path}")
+    for line in lines[1:-1]:
         parts = line.split()
         if len(parts) == 3 and parts[0] == "element" and parts[1] == "vertex":
-            return int(parts[2])
+            try:
+                count = int(parts[2])
+            except ValueError:
+                raise RuntimeError(f"malformed vertex count in PLY header: {ply_path}") from None
+            if count < 0:
+                raise RuntimeError(f"negative vertex count in PLY header: {ply_path}")
+            return count
     raise RuntimeError(f"no 'element vertex' line in PLY header: {ply_path}")
 
 

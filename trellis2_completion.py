@@ -535,6 +535,19 @@ def main(argv: list[str] | None = None) -> int:
                              "units; 0 means 2x the voxel length")
     args = parser.parse_args(argv)
 
+    if not 0.0 < args.image_scale_factor <= 1.0:
+        raise ValueError(
+            f"--image-scale-factor must be in (0, 1], got {args.image_scale_factor}"
+        )
+    if args.min_measured_vertices < 1:
+        raise ValueError(
+            f"--min-measured-vertices must be at least 1, got {args.min_measured_vertices}"
+        )
+    if args.max_objects < 0:
+        raise ValueError(
+            f"--max-objects must be zero or positive, got {args.max_objects}"
+        )
+
     import numpy as np
     import open3d as o3d
 
@@ -632,8 +645,8 @@ def main(argv: list[str] | None = None) -> int:
             scale = args.image_scale_factor
             crops = []
             for _area, view, view_box in candidates:
-                image = Image.open(images_dir / view["name"]).convert(
-                    "RGB")
+                with Image.open(images_dir / view["name"]) as raw_im:
+                    image = raw_im.convert("RGB")
                 box = [int(v / scale) for v in view_box]
                 margin = int(0.15 * max(box[2] - box[0],
                                         box[3] - box[1]))
@@ -641,12 +654,13 @@ def main(argv: list[str] | None = None) -> int:
                 # the PIL crop right and lower edges are exclusive:
                 # add one pixel, or a single-pixel object crops to
                 # zero width and every object loses its last row and
-                # column.
-                crop_box = (
-                    max(0, box[0] - margin), max(0, box[1] - margin),
-                    min(image.width, box[2] + margin + 1),
-                    min(image.height, box[3] + margin + 1),
-                )
+                # column. The clamp also keeps the box non-empty when
+                # it sits partly or wholly outside the image.
+                x0 = min(max(0, box[0] - margin), max(0, image.width - 1))
+                y0 = min(max(0, box[1] - margin), max(0, image.height - 1))
+                x1 = min(image.width, max(x0 + 1, box[2] + margin + 1))
+                y1 = min(image.height, max(y0 + 1, box[3] + margin + 1))
+                crop_box = (x0, y0, x1, y1)
                 crops.append((view, crop_box, image.crop(crop_box)))
 
             chosen, gen_vertices, gen_faces, attempts = \

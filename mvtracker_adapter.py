@@ -142,6 +142,8 @@ def camera_centers(extrs: np.ndarray) -> np.ndarray:
 
 def normalization_scale(extrs: np.ndarray, target_radius: float = 6.3) -> float:
     """Scale that brings the camera-centre radius to target_radius."""
+    if target_radius <= 0:
+        raise ValueError(f"target_radius must be positive, got {target_radius}")
     centers = camera_centers(extrs).reshape(-1, 3)
     radius = float(np.linalg.norm(centers - centers.mean(axis=0), axis=1).max())
     if radius <= 0:
@@ -173,8 +175,10 @@ def grid_query_points(intrs, extrs, image_shape, frame=0, count=384):
     camera on an even pixel grid, so the bundle shape and the
     validation still exercise the real code paths.
     """
+    if count <= 0 or intrs.shape[0] == 0:
+        return np.empty((0, 4), dtype=np.float32)
     H, W = image_shape
-    per_view = max(1, count // max(1, intrs.shape[0]))
+    per_view = max(1, int(np.ceil(count / intrs.shape[0])))
     side = int(np.ceil(np.sqrt(per_view)))
     xs = np.linspace(0, W - 1, side + 2)[1:-1]
     ys = np.linspace(0, H - 1, side + 2)[1:-1]
@@ -227,7 +231,8 @@ def sample_query_points(depths, intrs, extrs, frame=0, count=384, seed=72):
 
 def read_manifest(path: Path):
     """Manifest CSV with header: frame,view,image,depth"""
-    rows = list(csv.DictReader(open(path)))
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        rows = list(csv.DictReader(handle))
     for r in rows:
         r["frame"] = int(r["frame"])
         r["view"] = int(r["view"])
@@ -242,6 +247,8 @@ def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero
     """
     import cv2
 
+    if not rows:
+        raise ValueError("manifest has no rows")
     views = sorted({r["view"] for r in rows})
     frames = sorted({r["frame"] for r in rows})
     if views != list(range(len(views))) or frames != list(range(len(frames))):
@@ -255,9 +262,12 @@ def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero
     depths = np.zeros((V, T, 1, H, W), dtype=np.float32)
     intrs = np.zeros((V, T, 3, 3), dtype=np.float32)
     extrs = np.zeros((V, T, 3, 4), dtype=np.float32)
+    resolved_image_dir = image_dir.resolve()
     seen = set()
     for r in rows:
         v, t = r["view"], r["frame"]
+        if (v, t) in seen:
+            raise ValueError(f"duplicate manifest entry for view={v}, frame={t}")
         seen.add((v, t))
         img = cv2.imread(str(image_dir / r["image"]), cv2.IMREAD_COLOR)
         if img is None or img.shape[:2] != (H, W):
@@ -265,8 +275,18 @@ def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero
         rgbs[v, t] = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
         # Match the camera by the manifest's full relative image
         # path: a basename match collides when two cameras share
-        # file names (cam0/0001.jpg and cam1/0001.jpg).
+        # file names (cam0/0001.jpg and cam1/0001.jpg). When the
+        # manifest carries an absolute path inside image_dir (as
+        # mvtracker_capture writes), strip image_dir first.
         cam = cameras_by_name.get(r["image"])
+        if cam is None:
+            img_path = Path(r["image"])
+            if img_path.is_absolute():
+                try:
+                    rel = img_path.resolve().relative_to(resolved_image_dir).as_posix()
+                    cam = cameras_by_name.get(rel)
+                except ValueError:
+                    pass
         if cam is None:
             raise ValueError(
                 f"no COLMAP camera for manifest image {r['image']!r}")
@@ -294,10 +314,14 @@ def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero
 
 def validate_bundle(rgbs, depths, intrs, extrs, query_points):
     V, T, _, H, W = rgbs.shape
-    assert depths.shape == (V, T, 1, H, W), depths.shape
-    assert intrs.shape == (V, T, 3, 3), intrs.shape
-    assert extrs.shape == (V, T, 3, 4), extrs.shape
-    assert query_points.ndim == 2 and query_points.shape[1] == 4, query_points.shape
+    if depths.shape != (V, T, 1, H, W):
+        raise ValueError(f"depths shape {depths.shape} != {(V, T, 1, H, W)}")
+    if intrs.shape != (V, T, 3, 3):
+        raise ValueError(f"intrs shape {intrs.shape} != {(V, T, 3, 3)}")
+    if extrs.shape != (V, T, 3, 4):
+        raise ValueError(f"extrs shape {extrs.shape} != {(V, T, 3, 4)}")
+    if query_points.ndim != 2 or query_points.shape[1] != 4:
+        raise ValueError(f"query_points shape {query_points.shape} must be (N, 4)")
     valid = float((depths > 0).mean())
     return {
         "views": V, "frames": T, "height": H, "width": W,

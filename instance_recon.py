@@ -522,7 +522,7 @@ def _render_depths(splat, views, opacity_threshold: float):
             )
             depth = colours[0, ..., 0].detach().cpu().numpy()
             opacity = alphas[0, ..., 0].detach().cpu().numpy()
-            valid = (opacity >= opacity_threshold) & (depth > 0.0)
+            valid = (opacity >= opacity_threshold) & (depth > 0.0) & np.isfinite(depth)
             rendered.append((depth.astype(np.float32), valid))
             print(f"[instance_recon] rendered depth "
                   f"{index + 1}/{len(views)} ({view['name']})",

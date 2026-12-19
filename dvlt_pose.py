@@ -74,6 +74,12 @@ FILTER_MIN_TRI_ANGLE = 1.5
 
 
 def run_infer(args: argparse.Namespace) -> int:
+    if not 8 <= args.k <= 16:
+        raise SystemExit(f"--k must be between 8 and 16, got {args.k}")
+    if args.decode_chunk_size <= 0:
+        raise SystemExit(
+            f"--decode-chunk-size must be positive, got {args.decode_chunk_size}"
+        )
     import glob
     import os
     import resource
@@ -114,7 +120,11 @@ def run_infer(args: argparse.Namespace) -> int:
     model.model.inference_steps = args.k
     print("inference_steps now:", model.model.inference_steps, flush=True)
     model.setup_test(acc)
-    frames = [Image.open(f) for f in files]
+    frames = []
+    for f in files:
+        with Image.open(f) as im:
+            im.load()
+            frames.append(im.copy())
     batch = preprocess_images(
         frames, img_size=DVLT_IMG_SIZE, patch_size=DVLT_PATCH_SIZE,
         device=acc.device,
@@ -213,10 +223,12 @@ def run_build_input(args: argparse.Namespace) -> int:
     d = np.load(str(args.npz), allow_pickle=False)
     meta = json.loads(str(d["meta"]))
     files = meta["files"]
+    if not files:
+        raise SystemExit("DVLT output contains no frame names")
     extr = d["extrinsics_c2w"]
     intr = d["intrinsics"]
-    first = Image.open(Path(args.images) / files[0])
-    width, height = first.size
+    with Image.open(Path(args.images) / files[0]) as first:
+        width, height = first.size
     fxs, fys, _cxs, _cys = rescale_intrinsics(intr, width, height)
     focal = float(np.median(fxs))
     cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
@@ -229,28 +241,30 @@ def run_build_input(args: argparse.Namespace) -> int:
 
     poses = {}
     for i, name in enumerate(files):
-        R = extr[i, :, :3]
-        C = extr[i, :, 3]
+        R = extr[i, :3, :3]
+        C = extr[i, :3, 3]
         Rw = R.T
         tw = -Rw @ C
         poses[name] = (Rw, tw)
 
     db = pycolmap.Database.open(str(args.database))
-    db_images = db.read_all_images()
-    # The database camera becomes the prescribed camera, so the model
-    # written below and the database the triangulator reads agree.
-    cameras = db.read_all_cameras()
-    if len(cameras) != 1:
-        raise SystemExit(
-            f"expected exactly one camera in the database, "
-            f"found {len(cameras)}"
-        )
-    camera = cameras[0]
-    camera.model = pycolmap.CameraModelId.SIMPLE_RADIAL
-    camera.width, camera.height = width, height
-    camera.params = [focal, cx, cy, 0.0]
-    db.update_camera(camera)
-    db.close()
+    try:
+        db_images = db.read_all_images()
+        # The database camera becomes the prescribed camera, so the model
+        # written below and the database the triangulator reads agree.
+        cameras = db.read_all_cameras()
+        if len(cameras) != 1:
+            raise SystemExit(
+                f"expected exactly one camera in the database, "
+                f"found {len(cameras)}"
+            )
+        camera = cameras[0]
+        camera.model = pycolmap.CameraModelId.SIMPLE_RADIAL
+        camera.width, camera.height = width, height
+        camera.params = [focal, cx, cy, 0.0]
+        db.update_camera(camera)
+    finally:
+        db.close()
     print(f"database images: {len(db_images)}, DVLT poses: {len(poses)}")
 
     out = Path(args.out)
