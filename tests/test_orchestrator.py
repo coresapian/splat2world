@@ -3245,8 +3245,9 @@ class PublishToSplatLibraryTests(unittest.TestCase):
                 def read(self):
                     return b"{}"
 
-            def fake_urlopen(req):
+            def fake_urlopen(req, **kwargs):
                 captured["req"] = req
+                captured["timeout"] = kwargs.get("timeout")
                 return _Resp()
 
             with mock.patch.object(

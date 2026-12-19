@@ -408,6 +408,20 @@ class Config:
             self.dvlt_weights = Path(self.dvlt_weights)
         if self.dvlt_src is not None:
             self.dvlt_src = Path(self.dvlt_src)
+        if self.publish_token_file is not None:
+            self.publish_token_file = Path(self.publish_token_file)
+        if self.iterations <= 0:
+            raise ValueError(
+                f"iterations must be greater than zero, got {self.iterations!r}"
+            )
+        if self.fps <= 0:
+            raise ValueError(
+                f"fps must be greater than zero, got {self.fps!r}"
+            )
+        if self.voxel_size <= 0:
+            raise ValueError(
+                f"voxel_size must be greater than zero, got {self.voxel_size!r}"
+            )
         if self.wildtrack_script is None:
             self.wildtrack_script = Path(__file__).with_name("wildtrack3d_adapter.py")
         else:
@@ -834,94 +848,104 @@ def _read_ply_binary_numpy(path, fmt, endian, elements, body_start,
         for _k, ptype, pname in vertex[2]
     ])
     file_size = path.stat().st_size
+    if file_size == 0 or offsets["vertex"] + vertex_count * vertex_dtype.itemsize > file_size:
+        return None
     with open(path, "rb") as handle:
         import mmap
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            vrows = np.frombuffer(mm, dtype=vertex_dtype,
-                                  count=vertex_count,
-                                  offset=offsets["vertex"])
-            def column(name):
-                return np.asarray(vrows[name])
-            positions = np.stack(
-                [column(a).astype(np.float32) for a in ("x", "y", "z")],
-                axis=1).reshape(-1)
-            normals = None
-            _prop_names = [p[2] for p in vertex[2]]
-            if all(n in _prop_names for n in ("nx", "ny", "nz")):
-                normals = np.stack(
-                    [column(a).astype(np.float32) for a in ("nx", "ny", "nz")],
+            # Every frombuffer array is a view on the map; the finally
+            # block drops them all so the map can always close, on the
+            # success, fallback (None) and error paths alike. Returning
+            # or raising with a view alive raises BufferError from the
+            # mmap close, masking the real outcome.
+            vrows = frows = raw_indices = None
+            try:
+                vrows = np.frombuffer(mm, dtype=vertex_dtype,
+                                      count=vertex_count,
+                                      offset=offsets["vertex"])
+                positions = np.stack(
+                    [np.asarray(vrows[a]).astype(np.float32) for a in ("x", "y", "z")],
                     axis=1).reshape(-1)
-            colours = None
-            prop_types = {p[2]: p[1] for p in vertex[2]}
-            if all(n in prop_types for n in ("red", "green", "blue")):
-                cols = []
-                for n in ("red", "green", "blue"):
-                    values = column(n).astype(np.float32)
-                    if prop_types[n] in ("uchar", "uint8"):
-                        values = values / 255.0
-                    cols.append(values)
-                colours = np.stack(cols, axis=1).reshape(-1)
-            uvs = None
-            uv_names = next(
-                ((a, b) for a, b in (("s", "t"), ("u", "v"),
-                                     ("texture_u", "texture_v"))
-                 if a in prop_types and b in prop_types), None)
-            if uv_names is not None:
-                uvs = np.stack(
-                    [column(a).astype(np.float32) for a in uv_names],
-                    axis=1).reshape(-1)
-            # Faces: one list property, uniform item count per face.
-            _kind, (count_type, item_type), _lname = by_name["face"][2][0]
-            count_code, count_size = _PLY_SCALAR_TYPES[count_type]
-            item_code, item_size = _PLY_SCALAR_TYPES[item_type]
-            face_offset = offsets["face"]
-            if face_count == 0:
-                triangles = np.zeros(0, dtype=np.uint32)
+                normals = None
+                _prop_names = [p[2] for p in vertex[2]]
+                if all(n in _prop_names for n in ("nx", "ny", "nz")):
+                    normals = np.stack(
+                        [np.asarray(vrows[a]).astype(np.float32) for a in ("nx", "ny", "nz")],
+                        axis=1).reshape(-1)
+                colours = None
+                prop_types = {p[2]: p[1] for p in vertex[2]}
+                if all(n in prop_types for n in ("red", "green", "blue")):
+                    cols = []
+                    for n in ("red", "green", "blue"):
+                        values = np.asarray(vrows[n]).astype(np.float32)
+                        if prop_types[n] in ("uchar", "uint8"):
+                            values = values / 255.0
+                        cols.append(values)
+                    colours = np.stack(cols, axis=1).reshape(-1)
+                uvs = None
+                uv_names = next(
+                    ((a, b) for a, b in (("s", "t"), ("u", "v"),
+                                         ("texture_u", "texture_v"))
+                     if a in prop_types and b in prop_types), None)
+                if uv_names is not None:
+                    uvs = np.stack(
+                        [np.asarray(vrows[a]).astype(np.float32) for a in uv_names],
+                        axis=1).reshape(-1)
+                # Faces: one list property, uniform item count per face.
+                _kind, (count_type, item_type), _lname = by_name["face"][2][0]
+                count_code, count_size = _PLY_SCALAR_TYPES[count_type]
+                item_code, item_size = _PLY_SCALAR_TYPES[item_type]
+                face_offset = offsets["face"]
+                if face_count == 0:
+                    triangles = np.zeros(0, dtype=np.uint32)
+                    positions = np.array(positions)
+                    normals = None if normals is None else np.array(normals)
+                    colours = None if colours is None else np.array(colours)
+                    uvs = None if uvs is None else np.array(uvs)
+                    return {
+                        "positions": positions, "normals": normals,
+                        "colours": colours, "uvs": uvs,
+                        "triangles": triangles,
+                        "vertex_count": vertex_count, "face_count": 0,
+                        "triangle_count": 0, "numpy": np,
+                    }
+                if face_offset + count_size > file_size:
+                    return None
+                (k,) = struct.unpack_from(endian + count_code, mm, face_offset)
+                if k < 3:
+                    raise ValueError(
+                        f"PLY face has fewer than 3 vertices in {path}: {k}")
+                stride = count_size + k * item_size
+                if face_offset + face_count * stride != file_size:
+                    return None
+                face_dtype = np.dtype([
+                    ("n", endian + np_codes[count_code]),
+                    ("idx", endian + np_codes[item_code], (k,)),
+                ])
+                frows = np.frombuffer(mm, dtype=face_dtype, count=face_count,
+                                      offset=face_offset)
+                if int((frows["n"] != k).sum()) != 0:
+                    return None
+                raw_indices = frows["idx"]
+                if raw_indices.size:
+                    if int(raw_indices.min()) < 0 or int(raw_indices.max()) >= vertex_count:
+                        raise ValueError(
+                            f"PLY face index out of range for {vertex_count} "
+                            f"vertices in {path}")
+                indices = raw_indices.astype(np.uint32)
+                fan = [[0, i, i + 1] for i in range(1, k - 1)]
+                triangles = indices[:, fan].reshape(-1)
+                # Copy out of the mmap before it closes: frombuffer arrays
+                # are views on it and would dangle (and block the close).
                 positions = np.array(positions)
                 normals = None if normals is None else np.array(normals)
                 colours = None if colours is None else np.array(colours)
                 uvs = None if uvs is None else np.array(uvs)
-                del vrows
-                return {
-                    "positions": positions, "normals": normals,
-                    "colours": colours, "uvs": uvs,
-                    "triangles": triangles,
-                    "vertex_count": vertex_count, "face_count": 0,
-                    "triangle_count": 0, "numpy": np,
-                }
-            (k,) = struct.unpack_from(endian + count_code, mm, face_offset)
-            if k < 3:
-                raise ValueError(
-                    f"PLY face has fewer than 3 vertices in {path}: {k}")
-            stride = count_size + k * item_size
-            if face_offset + face_count * stride != file_size:
-                return None
-            face_dtype = np.dtype([
-                ("n", endian + np_codes[count_code]),
-                ("idx", endian + np_codes[item_code], (k,)),
-            ])
-            frows = np.frombuffer(mm, dtype=face_dtype, count=face_count,
-                                  offset=face_offset)
-            if int((frows["n"] != k).sum()) != 0:
-                return None
-            raw_indices = frows["idx"]
-            if raw_indices.size:
-                if int(raw_indices.min()) < 0 or int(raw_indices.max()) >= vertex_count:
-                    raise ValueError(
-                        f"PLY face index out of range for {vertex_count} "
-                        f"vertices in {path}")
-            indices = raw_indices.astype(np.uint32)
-            del raw_indices
-            fan = [[0, i, i + 1] for i in range(1, k - 1)]
-            triangles = indices[:, fan].reshape(-1)
-            # Copy out of the mmap before it closes: frombuffer arrays
-            # are views on it and would dangle (and block the close).
-            positions = np.array(positions)
-            normals = None if normals is None else np.array(normals)
-            colours = None if colours is None else np.array(colours)
-            uvs = None if uvs is None else np.array(uvs)
-            triangles = np.array(triangles)
-            del vrows, frows
+                triangles = np.array(triangles)
+            finally:
+                raw_indices = None
+                frows = None
+                vrows = None
     return {
         "positions": positions, "normals": normals,
         "colours": colours, "uvs": uvs, "triangles": triangles,
@@ -2209,6 +2233,12 @@ def check_tsdf_python_imports(cfg: Config) -> None:
             [cfg.python_bin, "-c", code],
             capture_output=True, text=True, timeout=120,
         )
+    except subprocess.TimeoutExpired:
+        raise FileNotFoundError(
+            f"required tool not found: Python for the TSDF stage "
+            f"({cfg.python_bin!r}: the import check timed out after "
+            f"120 seconds)"
+        ) from None
     except OSError as error:
         raise FileNotFoundError(
             f"required tool not found: Python for the TSDF stage "
@@ -3800,6 +3830,8 @@ def _parse_ply_header(raw):
             fmt = parts[1]
         elif parts[0] == "comment":
             comments.append(line[len("comment"):].strip())
+        elif parts[0] == "obj_info":
+            continue
         elif parts[0] == "element":
             current = [parts[1], int(parts[2]), []]
             elements.append(current)
@@ -4627,130 +4659,148 @@ def _clean_mesh_file_binary_fast(path, cfg):
         return None
     np = libs[0]
     path = Path(path)
+    if path.stat().st_size == 0:
+        return None
+    tmp_path = None
     with open(path, "rb") as handle:
         with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            # Find the header/body split by scanning lines in the map;
-            # only the header bytes are ever materialized.
-            pos = 0
-            body_start = None
-            while True:
-                end = mm.find(b"\n", pos)
-                if end == -1:
+            # Every frombuffer array is a view on the map; the finally
+            # block drops them all so the map can always close, and the
+            # temp file replaces the input only after the map is closed.
+            rows = vertex_rows = face_rows = kept_face_rows = None
+            try:
+                # Find the header/body split by scanning lines in the map;
+                # only the header bytes are ever materialized.
+                pos = 0
+                body_start = None
+                while True:
+                    end = mm.find(b"\n", pos)
+                    if end == -1:
+                        return None
+                    line = mm[pos:end].rstrip(b"\r")
+                    pos = end + 1
+                    if line == b"end_header":
+                        body_start = pos
+                        break
+                fmt, comments, elements, _body = _parse_ply_header(
+                    bytes(mm[:body_start]))
+                body_len = len(mm) - body_start
+                if fmt == "ascii" or [e[0] for e in elements] != ["vertex", "face"]:
                     return None
-                line = mm[pos:end].rstrip(b"\r")
-                pos = end + 1
-                if line == b"end_header":
-                    body_start = pos
+                _vn, vertex_count, vertex_props = elements[0]
+                _fn, face_count, face_props = elements[1]
+                if any(kind[0] != "scalar" for _name, kind in vertex_props):
+                    return None
+                if len(face_props) != 1 or face_props[0][1][0] != "list":
+                    return None
+                endian = "<" if fmt == "binary_little_endian" else ">"
+                names = [name for name, _kind in vertex_props]
+                if not all(axis in names for axis in ("x", "y", "z")):
+                    return None
+                for axis in ("x", "y", "z"):
+                    kind = vertex_props[names.index(axis)][1]
+                    if _PLY_SCALAR_TYPES[kind[1]][0] not in "fd":
+                        return None
+                vertex_dtype = np.dtype([
+                    (name, endian + _PLY_SCALAR_TYPES[kind[1]][0])
+                    for name, kind in vertex_props])
+                _list_name, list_kind = face_props[0]
+                if _PLY_SCALAR_TYPES[list_kind[2]][0] in "fd":
+                    return None
+                count_dtype = np.dtype(endian + _PLY_SCALAR_TYPES[list_kind[1]][0])
+                item_dtype = np.dtype(endian + _PLY_SCALAR_TYPES[list_kind[2]][0])
+                vertex_bytes = vertex_count * vertex_dtype.itemsize
+                if body_len < vertex_bytes:
+                    return None
+                face_dtype = None
+                for width in (3, 4, 2, 5, 6, 1, 7, 8):
+                    candidate = np.dtype([("count", count_dtype),
+                                          ("idx", item_dtype, width)])
+                    if vertex_bytes + face_count * candidate.itemsize != body_len:
+                        continue
+                    rows = np.frombuffer(mm, dtype=candidate, count=face_count,
+                                         offset=body_start + vertex_bytes)
+                    if face_count and not bool((rows["count"] == width).all()):
+                        rows = None
+                        continue
+                    face_dtype = candidate
+                    rows = None
                     break
-            fmt, comments, elements, _body = _parse_ply_header(
-                bytes(mm[:body_start]))
-            body_len = len(mm) - body_start
-            if fmt == "ascii" or [e[0] for e in elements] != ["vertex", "face"]:
-                return None
-            _vn, vertex_count, vertex_props = elements[0]
-            _fn, face_count, face_props = elements[1]
-            if any(kind[0] != "scalar" for _name, kind in vertex_props):
-                return None
-            if len(face_props) != 1 or face_props[0][1][0] != "list":
-                return None
-            endian = "<" if fmt == "binary_little_endian" else ">"
-            names = [name for name, _kind in vertex_props]
-            if not all(axis in names for axis in ("x", "y", "z")):
-                return None
-            for axis in ("x", "y", "z"):
-                kind = vertex_props[names.index(axis)][1]
-                if _PLY_SCALAR_TYPES[kind[1]][0] not in "fd":
+                if face_dtype is None:
                     return None
-            vertex_dtype = np.dtype([
-                (name, endian + _PLY_SCALAR_TYPES[kind[1]][0])
-                for name, kind in vertex_props])
-            _list_name, list_kind = face_props[0]
-            if _PLY_SCALAR_TYPES[list_kind[2]][0] in "fd":
-                return None
-            count_dtype = np.dtype(endian + _PLY_SCALAR_TYPES[list_kind[1]][0])
-            item_dtype = np.dtype(endian + _PLY_SCALAR_TYPES[list_kind[2]][0])
-            vertex_bytes = vertex_count * vertex_dtype.itemsize
-            if body_len < vertex_bytes:
-                return None
-            face_dtype = None
-            for width in (3, 4, 2, 5, 6, 1, 7, 8):
-                candidate = np.dtype([("count", count_dtype),
-                                      ("idx", item_dtype, width)])
-                if vertex_bytes + face_count * candidate.itemsize != body_len:
-                    continue
-                rows = np.frombuffer(mm, dtype=candidate, count=face_count,
-                                     offset=body_start + vertex_bytes)
-                if face_count and not bool((rows["count"] == width).all()):
-                    continue
-                face_dtype = candidate
-                break
-            del rows
-            if face_dtype is None:
-                return None
-            vertex_rows = np.frombuffer(mm, dtype=vertex_dtype,
-                                        count=vertex_count, offset=body_start)
-            face_rows = np.frombuffer(mm, dtype=face_dtype, count=face_count,
-                                      offset=body_start + vertex_bytes)
-            faces_arr = face_rows["idx"].astype(np.int64)
-            if face_count and (int(faces_arr.min()) < 0
-                               or int(faces_arr.max()) >= vertex_count):
-                return None
-            positions = np.stack(
-                [vertex_rows[axis].astype(np.float64) for axis in ("x", "y", "z")],
-                axis=1)
-            workers = os.cpu_count() or 1
-            print(f"[mesh_cleanup] fast path: numpy/scipy, binary PLY via numpy, "
-                  f"up to {workers} worker processes for connected components",
-                  flush=True)
-            cleaned = _clean_mesh_fast_arrays(
-                libs, positions, faces_arr, cfg.cleanup_outlier_sigma,
-                cfg.cleanup_min_component_vertices,
-                cfg.cleanup_min_component_fraction, workers)
-            if cleaned is None:
-                del vertex_rows, face_rows
-                return None
-            keep_vertices, keep_faces, stats = cleaned
-            result = {"enabled": True, "skipped": False, "reason": None}
-            result.update(stats)
-            removed = (stats["vertices_before"] - stats["vertices_after"]
-                       + stats["faces_before"] - stats["faces_after"])
-            if removed:
-                header_lines = ["ply", f"format {fmt} 1.0"]
-                for comment in comments:
-                    header_lines.append(
-                        f"comment {comment}" if comment else "comment")
-                header_lines.append(f"element vertex {len(keep_vertices)}")
-                for pname, kind in vertex_props:
-                    header_lines.append(f"property {kind[1]} {pname}")
-                header_lines.append(f"element face {len(keep_faces)}")
-                for pname, kind in face_props:
-                    header_lines.append(
-                        f"property list {kind[1]} {kind[2]} {pname}")
-                header_lines.append("end_header")
-                header = ("\n".join(header_lines) + "\n").encode("ascii")
-                remap = np.zeros(vertex_count, dtype=np.int64)
-                remap[np.asarray(keep_vertices, dtype=np.int64)] = np.arange(
-                    len(keep_vertices))
-                new_faces = np.empty(len(keep_faces), dtype=face_dtype)
-                kept_face_rows = face_rows[np.asarray(keep_faces, dtype=np.int64)]
-                new_faces["count"] = kept_face_rows["count"]
-                new_faces["idx"] = remap[kept_face_rows["idx"]].astype(
-                    face_rows["idx"].dtype)
-                kept_vertices = np.asarray(keep_vertices, dtype=np.int64)
-                tmp_path = path.parent / (path.name + ".tmp")
-                try:
-                    with open(tmp_path, "wb") as out:
-                        out.write(header)
-                        for start in range(0, len(kept_vertices), 65536):
-                            out.write(
-                                vertex_rows[kept_vertices[start:start + 65536]]
-                                .tobytes())
-                        out.write(new_faces.tobytes())
-                    os.replace(tmp_path, path)
-                except BaseException:
-                    tmp_path.unlink(missing_ok=True)
-                    raise
-            del vertex_rows, face_rows
+                vertex_rows = np.frombuffer(mm, dtype=vertex_dtype,
+                                            count=vertex_count, offset=body_start)
+                face_rows = np.frombuffer(mm, dtype=face_dtype, count=face_count,
+                                          offset=body_start + vertex_bytes)
+                faces_arr = face_rows["idx"].astype(np.int64)
+                if face_count and (int(faces_arr.min()) < 0
+                                   or int(faces_arr.max()) >= vertex_count):
+                    return None
+                positions = np.stack(
+                    [vertex_rows[axis].astype(np.float64) for axis in ("x", "y", "z")],
+                    axis=1)
+                workers = os.cpu_count() or 1
+                print(f"[mesh_cleanup] fast path: numpy/scipy, binary PLY via numpy, "
+                      f"up to {workers} worker processes for connected components",
+                      flush=True)
+                cleaned = _clean_mesh_fast_arrays(
+                    libs, positions, faces_arr, cfg.cleanup_outlier_sigma,
+                    cfg.cleanup_min_component_vertices,
+                    cfg.cleanup_min_component_fraction, workers)
+                if cleaned is None:
+                    return None
+                keep_vertices, keep_faces, stats = cleaned
+                result = {"enabled": True, "skipped": False, "reason": None}
+                result.update(stats)
+                removed = (stats["vertices_before"] - stats["vertices_after"]
+                           + stats["faces_before"] - stats["faces_after"])
+                if removed:
+                    header_lines = ["ply", f"format {fmt} 1.0"]
+                    for comment in comments:
+                        header_lines.append(
+                            f"comment {comment}" if comment else "comment")
+                    header_lines.append(f"element vertex {len(keep_vertices)}")
+                    for pname, kind in vertex_props:
+                        header_lines.append(f"property {kind[1]} {pname}")
+                    header_lines.append(f"element face {len(keep_faces)}")
+                    for pname, kind in face_props:
+                        header_lines.append(
+                            f"property list {kind[1]} {kind[2]} {pname}")
+                    header_lines.append("end_header")
+                    header = ("\n".join(header_lines) + "\n").encode("ascii")
+                    remap = np.zeros(vertex_count, dtype=np.int64)
+                    remap[np.asarray(keep_vertices, dtype=np.int64)] = np.arange(
+                        len(keep_vertices))
+                    new_faces = np.empty(len(keep_faces), dtype=face_dtype)
+                    kept_face_rows = face_rows[np.asarray(keep_faces, dtype=np.int64)]
+                    new_faces["count"] = kept_face_rows["count"]
+                    new_faces["idx"] = remap[kept_face_rows["idx"]].astype(
+                        face_rows["idx"].dtype)
+                    kept_vertices = np.asarray(keep_vertices, dtype=np.int64)
+                    tmp_path = path.parent / (path.name + ".tmp")
+                    try:
+                        with open(tmp_path, "wb") as out:
+                            out.write(header)
+                            for start in range(0, len(kept_vertices), 65536):
+                                out.write(
+                                    vertex_rows[kept_vertices[start:start + 65536]]
+                                    .tobytes())
+                            out.write(new_faces.tobytes())
+                    except BaseException:
+                        tmp_path.unlink(missing_ok=True)
+                        tmp_path = None
+                        raise
+            finally:
+                kept_face_rows = None
+                face_rows = None
+                vertex_rows = None
+                rows = None
+    if tmp_path is not None:
+        try:
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     print(f"[mesh_cleanup] {path}: vertices "
           f"{stats['vertices_before']} -> {stats['vertices_after']}, "
           f"faces {stats['faces_before']} -> {stats['faces_after']} "
@@ -4829,12 +4879,14 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
                     flush=True,
                 )
             print(f"[{stage}] would run: {shlex.join(command)}", flush=True)
-            if stage == "wildtrack_track" and cfg.wildtrack_enabled:
+            if stage == "tsdf_mesh" and cfg.wildtrack_enabled:
                 print(
                     f"[wildtrack_prune] would run: {shlex.join(build_wildtrack_prune_command(cfg))}",
                     flush=True,
                 )
         durations = {stage: 0.0 for stage, _cmd, _cwd in planned}
+        if cfg.wildtrack_enabled:
+            durations["wildtrack_prune"] = 0.0
         vram = _unavailable_vram(cfg, "dry_run: monitoring not run")
         planned_outputs: list[str] = []
         if cfg.segment and cfg.vcar_config is not None and cfg.vcar_config.is_file():
@@ -4876,9 +4928,12 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     if input_kind == "images":
         start = time.perf_counter()
         images = find_images(cfg.input_path)
-        print(f"[prepare_images] copying {len(images)} images into {images_dir(cfg)}", flush=True)
+        dest_dir = images_dir(cfg)
+        print(f"[prepare_images] copying {len(images)} images into {dest_dir}", flush=True)
         for image in images:
-            shutil.copy2(image, images_dir(cfg) / image.name)
+            target = dest_dir / image.name
+            if image.resolve() != target.resolve():
+                shutil.copy2(image, target)
         durations["prepare_images"] = time.perf_counter() - start
 
     # VRAM monitoring covers only the training stage: that is the stage
@@ -5029,13 +5084,22 @@ def run_pipeline(cfg: Config, dry_run: bool = False) -> dict:
     quality = run_quality_checks(cfg, mesh_cleanup=mesh_cleanup)
     durations["quality_checks"] = time.perf_counter() - quality_start
     if cfg.instance_recon:
-        instance_recon_meta = read_instance_recon_record(cfg)
+        try:
+            instance_recon_meta = read_instance_recon_record(cfg)
+        except RuntimeError as error:
+            # Record the error rather than raising before metadata.json
+            # is written; ensure_quality_passed below raises loudly on
+            # the failed instance_recon_outputs check.
+            instance_recon_meta = skipped_instance_recon(cfg, str(error))
     else:
         instance_recon_meta = skipped_instance_recon(
             cfg, "instance reconstruction not enabled for this run"
         )
     if cfg.complete_objects:
-        completion_meta = read_completion_record(cfg)
+        try:
+            completion_meta = read_completion_record(cfg)
+        except RuntimeError as error:
+            completion_meta = skipped_object_completion(cfg, str(error))
     else:
         completion_meta = skipped_object_completion(
             cfg, "object completion not enabled for this run"
@@ -5136,6 +5200,11 @@ def _publish_upload(
     Standard library only. The file object is handed to urllib so the
     body streams from disk instead of being buffered in memory.
     """
+    parsed_base = urllib.parse.urlparse(base_url)
+    if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+        raise RuntimeError(
+            f"publish: base_url must be an http(s) URL, got {base_url!r}"
+        )
     url = base_url.rstrip("/") + "/api/publish"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -5160,7 +5229,7 @@ def _publish_upload(
             request = urllib.request.Request(
                 url, data=body, method="POST", headers=headers
             )
-            with urllib.request.urlopen(request) as response:
+            with urllib.request.urlopen(request, timeout=300) as response:
                 response.read()
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")[:500]
@@ -5213,8 +5282,12 @@ def publish_to_splat_library(
     if not splat.is_file():
         raise RuntimeError(f"publish: trained splat not found: {splat}")
     gaussians, _faces = read_ply_counts(splat)
-    scene_id = scene_id or _publish_slug(f"splat2world-{output_dir.name}")
-    name = name or f"splat2world {output_dir.name}"
+    scene_id = (
+        _publish_slug(scene_id)
+        if scene_id
+        else _publish_slug(f"splat2world-{output_dir.resolve().name}")
+    )
+    name = name or f"splat2world {output_dir.resolve().name}"
 
     spz = output_dir / "visuals" / "scene.spz"
     if not spz.is_file():
@@ -5267,7 +5340,8 @@ def publish_to_splat_library(
             first=index == 0,
             final=index == len(uploads) - 1,
         )
-    link = f"{base_url}/view/{scene_id}"
+    clean_base = base_url.rstrip("/")
+    link = f"{clean_base}/view/{scene_id}"
     record = {
         "scene_id": scene_id,
         "name": name,
@@ -5275,7 +5349,7 @@ def publish_to_splat_library(
         "gaussians": gaussians,
         "files": [f.name for f in files],
         "link": link,
-        "library": f"{base_url}/library",
+        "library": f"{clean_base}/library",
     }
     _atomic_write_bytes(
         output_dir / "visuals" / "published.json",
@@ -5316,7 +5390,7 @@ def _parse_publish_args(argv: list[str]) -> int:
             name=args.name,
             thumb=args.thumb,
         )
-    except (RuntimeError, OSError) as error:
+    except (RuntimeError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(record["link"])
