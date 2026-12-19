@@ -688,7 +688,7 @@ def _process_chunk(frames, box, K, labels):
     records = []
     label = labels[0] if labels else 'object'
     for t, r in enumerate(results):
-        if len(r.get('score', ())) > 0:
+        if r.get('score') is not None and len(r['score']) > 0:
             per_frame_rows.append(result_rows([r], labels, start_frame=t)[0])
             records.append(frame_record(r, 0, -1, ''))
         else:
@@ -831,6 +831,8 @@ async def live_ws(ws: WebSocket):
                 frame = decode_jpeg(msg['bytes'])
                 h, w = frame.shape[:2]
                 if sess['K'] is None or sess.get('frame_hw') != (h, w):
+                    if sess['buffer']:
+                        await flush_chunk()
                     sess['frame_hw'] = (h, w)
                     sess['K'] = default_intrinsics(h, w)
                 sess['buffer'].append((sess['next_frame'], frame))

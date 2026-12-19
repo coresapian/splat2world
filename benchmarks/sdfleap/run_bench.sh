@@ -31,7 +31,7 @@ echo "=== SIDE B splat2world $(date -Is) ==="
 start_poll sideB; T0=$(date +%s)
 $B/miniforge3/envs/fgsbench/bin/python $B/harness/run_sideb.py > $B/logs/sideB.log 2>&1
 echo "sideB rc=$? wall=$(( $(date +%s) - T0 ))s" | tee -a $B/logs/sideB.log
-kill $P 2>/dev/null
+kill "$P" 2>/dev/null
 echo "sideB peak VRAM MiB: $(peak sideB)" | tee -a $B/logs/peaks.txt
 
 echo "=== EVAL $(date -Is) ==="

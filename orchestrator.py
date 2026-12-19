@@ -4715,7 +4715,7 @@ def _clean_mesh_file_binary_fast(path, cfg):
                 face_dtype = None
                 for width in (3, 4, 2, 5, 6, 1, 7, 8):
                     candidate = np.dtype([("count", count_dtype),
-                                          ("idx", item_dtype, width)])
+                                          ("idx", item_dtype, (width,))])
                     if vertex_bytes + face_count * candidate.itemsize != body_len:
                         continue
                     rows = np.frombuffer(mm, dtype=candidate, count=face_count,
