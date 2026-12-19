@@ -7,6 +7,7 @@ VRAM=$B/logs/vram-barn-extractA2.log
 rm -f $VRAM
 bash $B/harness/vram_poll.sh $VRAM &
 POLL=$!
+trap 'kill $POLL 2>/dev/null' EXIT INT TERM
 cd $B/SDFleap
 S=$(date +%s)
 HF_HOME=$B/hf-home HF_HUB_DISABLE_XET=1 $B/miniforge3/envs/sdfleap/bin/python scripts/eval_tnt/extract.py --run out/tnt/Barn --gt_root data/tnt > $LOG 2>&1

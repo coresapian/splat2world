@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from remotezip import RemoteZip
 
-MIRRORS = ["https://storage.yandexcloud.net/skoltech3d", "https://storage.yandexcloud.net/skoltech3d"]
+MIRRORS = ["https://storage.yandexcloud.net/skoltech3d"]
 
 # 10 benchmark scenes with fine relief and rough surfaces.
 SCENES = [

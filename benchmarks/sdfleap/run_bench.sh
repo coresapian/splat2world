@@ -8,7 +8,10 @@ export HF_HUB_DISABLE_XET=1
 cd $B/SDFleap
 source $B/miniforge3/etc/profile.d/conda.sh
 
-poll() { bash $B/harness/vram_poll.sh $B/logs/vram-$1.log >/dev/null 2>&1 & echo $!; }
+POLL_PIDS=()
+poll() { bash $B/harness/vram_poll.sh $B/logs/vram-$1.log >/dev/null 2>&1 & POLL_PIDS+=($!); echo $!; }
+cleanup_polls() { for p in "${POLL_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; }
+trap cleanup_polls EXIT INT TERM
 peak() { awk '{if($2>m)m=$2} END{print m+0}' $B/logs/vram-$1.log; }
 
 echo "=== SIDE A SDFleap $(date -Is) ==="

@@ -9,6 +9,7 @@ source $B/miniforge3/etc/profile.d/conda.sh
 conda activate sdfleap
 bash $B/harness/vram_poll.sh $B/logs/vram-barn-sideA.log >/dev/null 2>&1 &
 P=$!
+trap 'kill $P 2>/dev/null' EXIT INT TERM
 T0=$(date +%s)
 echo "=== BARN SIDE A SDFleap $(date -Is) ==="
 python scripts/reconstruct.py --scan data/tnt/Barn --config configs/tnt.json --out out/tnt/Barn > $B/logs/barn-sideA.log 2>&1
