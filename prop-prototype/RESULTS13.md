@@ -57,7 +57,7 @@ tmux route before this retest, remote-verified:
 refs/heads/tsdf-voxel-scope`. Main untouched. No code changed in
 this iteration, so this branch has no new commit from RESULTS13.
 
-## Fix B: the rebuild (ai-gpu, tmux `tsdf-scoped3`, already landed)
+## Fix B: the rebuild (the GPU workstation, tmux `tsdf-scoped3`, already landed)
 
 Same driver shape as RESULTS11/12, stage script pointed at the
 branch copy at 2550f14. First attempt failed before fusion (gsplat
@@ -266,7 +266,7 @@ training), which is outside this pipeline's scope.
 Repo: branch `tsdf-voxel-scope` at 2550f14 (`tsdf_mesh.py`,
 `tests/test_tsdf_mesh.py`) - no new commit in this iteration.
 
-On ai-gpu (`/home/data/nvme1/splat2world-run/`):
+On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/`):
 `output-full/geometry/high_quality_mesh_scoped3.ply` (raw
 fusion) and `high_quality_mesh_scoped3_clean.ply` (cleaned),
 `work-full/model/tsdf/mesh_scoped3.ply` + record,
@@ -277,7 +277,7 @@ fusion) and `high_quality_mesh_scoped3_clean.ply` (cleaned),
 `full4_detect.json`, `full4_diag.json`,
 `full4_metadata.json`, logs).
 
-On the Mac (`~/splat2world-prop-prototype/`):
+On the Mac (`<LOCAL_FOLDER>/`):
 `full4_tower_crop.ply`, `full4_renders.py`,
 `render_full4_original.png`,
 `render_full4_original_zoom.png`.

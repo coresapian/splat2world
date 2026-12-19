@@ -1,7 +1,7 @@
 # LiDAR capture format, phase 1 (iPhone built-in only)
 
 Design note, paper only. No code, no run, no downloads.
-Written 2026-12-03, after David's phased LiDAR decision: start with the iPhone 15 Pro Max's built-in LiDAR only, measure the audit's LiDAR agreement numbers on real captures, and buy a dedicated external scanner only if those numbers show the phone sensor is the limiting factor.
+Written 2026-12-03, after the maintainer's phased LiDAR decision: start with the iPhone 15 Pro Max's built-in LiDAR only, measure the audit's LiDAR agreement numbers on real captures, and buy a dedicated external scanner only if those numbers show the phone sensor is the limiting factor.
 
 This note is the contract a capture app must meet for phase 1 to work. It exists because the audit design in `ARC3D-audit-loop-InstanceRecon-mapping.md` needs per-frame LiDAR depth, confidence, and poses, and a capture that exports only a finished mesh, or only a video, cannot feed it.
 
@@ -37,7 +37,7 @@ One capture is one folder:
   poses.json                        (per-frame ARKit pose + intrinsics + timestamp)
 ```
 
-`manifest.json` records, for the whole capture: device model, iOS version, capture app name and version, start time, frame count, depth map size, the held-out frame rule (below), and a checksum per file. Per David's standing rule to save all intermediary files, the raw depth, smoothed depth, and confidence files are kept, not just the fused result. File formats (binary depth encoding, image compression) are the implementer's choice; the manifest must name them.
+`manifest.json` records, for the whole capture: device model, iOS version, capture app name and version, start time, frame count, depth map size, the held-out frame rule (below), and a checksum per file. Per the maintainer's standing rule to save all intermediary files, the raw depth, smoothed depth, and confidence files are kept, not just the fused result. File formats (binary depth encoding, image compression) are the implementer's choice; the manifest must name them.
 
 ## Held-out frames for the audit
 
@@ -81,8 +81,8 @@ A capture that fails the count or timestamp checks is rejected. A capture with p
 
 ## Which app records it: decided
 
-David decided on 2026-12-03: build this capture format into SiteReConstruction directly, without checking scanscape first. SiteReConstruction is our iOS capture app, already on TestFlight. The scanscape question is closed by that decision, not left open: no scanscape verification is part of this work.
+the maintainer decided on 2026-12-03: build this capture format into SiteReConstruction directly, without checking scanscape first. SiteReConstruction is our iOS capture app, already on TestFlight. The scanscape question is closed by that decision, not left open: no scanscape verification is part of this work.
 
 ## Bottom line
 
-Phase 1 needs exactly one new thing: a capture that records RGB, unsmoothed and smoothed depth, confidence, ARKit pose, and intrinsics per frame, with every fifth depth frame held out for audit. Everything downstream of that, scale, fusion, ground contact, and the audit gate, is already specified in the mapping note. David approved building the capture feature into SiteReConstruction on 2026-12-03.
+Phase 1 needs exactly one new thing: a capture that records RGB, unsmoothed and smoothed depth, confidence, ARKit pose, and intrinsics per frame, with every fifth depth frame held out for audit. Everything downstream of that, scale, fusion, ground contact, and the audit gate, is already specified in the mapping note. the maintainer approved building the capture feature into SiteReConstruction on 2026-12-03.

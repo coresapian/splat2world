@@ -107,7 +107,7 @@ verdict, for the per-edge reasons below.
 ## Variant experiments (all measured, none adopted)
 
 Scripts `full5_test2.py`, `full5_test3.py`, `full5_test4.py`;
-full numbers in their logs on ai-gpu.
+full numbers in their logs on the GPU workstation.
 
 1. **Peak-cell-only band fits** (test2): fitting only the
    midpoints inside a cluster's own peak cells instead of its
@@ -233,7 +233,7 @@ not hidden by thresholds any more.
 Repo: branch `tsdf-voxel-scope` at 2550f14 - no new commit in
 this iteration (no repo code changed; the harness is prop-side).
 
-On ai-gpu (`/home/data/nvme1/splat2world-run/prop-prototype/`):
+On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/prop-prototype/`):
 `full5_detect.py`, `full5_detect.json`, `full5_profile.json`,
 `full5_metadata.json`, `full5_metadata_build.py`,
 `full5_tower_only.ply`, `full5_toweronly_local.npy`,
@@ -244,7 +244,7 @@ Mesh inputs untouched: `output-full/geometry/
 high_quality_mesh_scoped3_clean.ply` and the full4 crop/target
 files.
 
-On the Mac (`~/splat2world-prop-prototype/`):
+On the Mac (`<LOCAL_FOLDER>/`):
 `full5_renders.py`, `full5_renders.log`,
 `render_full5_original.png`, `render_full5_original_zoom.png`
 (crop input is `full4_tower_crop.ply`, reused).

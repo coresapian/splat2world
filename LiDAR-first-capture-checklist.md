@@ -55,4 +55,4 @@ Get the folder off the phone the way you normally export a walk or calibration c
 
 ## What happens next
 
-Once a real capture exists and its folder checks out, the three gate numbers from the phased plan can be measured on it: share of audited objects with enough held-out LiDAR coverage to be checked at all, median held-out LiDAR versus measured mesh depth difference within 3 metres, and the LiDAR versus splat depth disagreement rate. Those numbers decide whether the phone sensor is enough or an external scanner comes back for a decision. No scanner purchase happens before that report reaches David.
+Once a real capture exists and its folder checks out, the three gate numbers from the phased plan can be measured on it: share of audited objects with enough held-out LiDAR coverage to be checked at all, median held-out LiDAR versus measured mesh depth difference within 3 metres, and the LiDAR versus splat depth disagreement rate. Those numbers decide whether the phone sensor is enough or an external scanner comes back for a decision. No scanner purchase happens before that report reaches the maintainer.

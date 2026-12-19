@@ -172,9 +172,9 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
   fallback segment, two cameras (no fitted counterpart exists)
 - `scripts/crop_truck.py`, `scripts/truck_target.py`, `scripts/detect_truck.py`,
   `scripts/crop_generic.py` (cabinet check), `scripts/test_renders.py`
-- On ai-gpu (`/home/data/nvme1/splat2world-run/prop-prototype/`): `truck_crop.ply`
+- On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/prop-prototype/`): `truck_crop.ply`
   (world coords), `truck_region.ply`, `truck_crop_local.ply`, `cabinet_crop_local.ply`,
   `cabinet_target.ply` (largest-component by-product of the cabinet check, a terrain
   sheet - not the cabinet)
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`):
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`):
   `proto_test_renders.log` and copies of the renders

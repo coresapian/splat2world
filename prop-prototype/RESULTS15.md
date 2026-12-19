@@ -28,7 +28,7 @@ The mesh is a fixed input, reused unchanged: the committed target
 `full5_tower_only.ply` (629,341 verts / 1,209,731 faces, 23,278,902
 bytes, md5 `08b95b083072a9c39783fd16066e3071`; vertex array
 byte-identical to the full4 target per RESULTS14). The run is CPU
-analysis on the Mac (ai-gpu unreachable on 2026-12-02; nothing here
+analysis on the Mac (the GPU workstation unreachable on 2026-12-02; nothing here
 needs it): venv with numpy 2.5.5 / scipy 1.18.1, tmux session
 `gate15`. The detector machinery is replicated exactly - the run
 asserts the full5 record's edge counts (1,849,573 unique /
@@ -201,7 +201,7 @@ In this folder: `RESULTS15.md` (this file), `full6_gate.json`
 rejected candidates, and the validation table),
 `scripts/full6_gate.py`.
 
-On the Mac (`~/splat2world-prop-prototype/`): `full6_gate.log`,
+On the Mac (`<LOCAL_FOLDER>/`): `full6_gate.log`,
 `gate15-venv/` (numpy 2.5.5, scipy 1.18.1, plyfile; created for
 this run because the Mac's system numpy is broken).
 

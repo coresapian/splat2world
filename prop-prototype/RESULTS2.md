@@ -2,11 +2,11 @@
 
 Date: 2026-11-30 (America/Denver). Ordered by the user: "Iteration 2: feature lines first, then cage and creases."
 Implements the draft spec from iteration 1 (RESULTS.md, steps 3-6 and its error gates) on the same object:
-the circular concrete tower cropped from the ai-gpu smoke mesh (`tower_crop.ply`, 3,804,371 verts /
+the circular concrete tower cropped from the GPU workstation smoke mesh (`tower_crop.ply`, 3,804,371 verts /
 7,638,004 faces, prop-local frame: tower centre at origin, up = +Z, ground at Z ~ 0).
 Blender 5.2.2 LTS on the Mac, headless, tmux session `propproto`. Iteration 1 files untouched.
 New scripts: `scripts/iter2_features.py`, `scripts/iter2_cluster.py`, `scripts/iter2_cluster_b.py`,
-`scripts/iter2_mask.py` (ai-gpu, numpy/scipy), `scripts/iter2_blender.py` (Mac).
+`scripts/iter2_mask.py` (the GPU workstation, numpy/scipy), `scripts/iter2_blender.py` (Mac).
 
 **Headline**: crease selectivity is fixed (13.9% of cage edges creased, gate <=25%, vs 92.8% in iteration 1)
 and object-only fit gates mostly pass, but the render/feature gate still fails: the slab top rim was never
@@ -15,7 +15,7 @@ ship; the fallback (cleaned raw segment mesh) still applies. The shrinkage-compe
 be a no-op: the measured signed bias is ~0, so iteration 1's "systematic inward bias" hypothesis is not
 supported (see step 4).
 
-## Step 1: feature lines first (ai-gpu, iter2_features.py + iter2_cluster*.py)
+## Step 1: feature lines first (the GPU workstation, iter2_features.py + iter2_cluster*.py)
 
 **Smoothed normal field, exact method.** Face normals (area-weighted) were averaged to vertex normals, then
 smoothed by 25 iterations of row-normalised mesh-adjacency averaging (each iteration replaces a vertex normal
@@ -69,7 +69,7 @@ weak candidate (theta 233 deg, r 0.573, 288 points, z -0.13..+0.90, on the core 
 formwork seam on the core, not a structural edge. No column edges, as expected for round columns. No
 vertical line was used.
 
-## Step 2: object-only mask (ai-gpu, iter2_mask.py)
+## Step 2: object-only mask (the GPU workstation, iter2_mask.py)
 
 A first mask based on near-horizontal smoothed normals (|nz| > 0.93 in height bands) removed only 47,540
 faces: the crop's site-level surface is rough dirt/concrete (median |nz| ~ 0.78 in the z ~ 0 band), not a
@@ -84,7 +84,7 @@ profile. A vertex is an object point if any of:
 Result: **3,510,044 object vertices, 294,327 non-object vertices** (294,132 of them the ground annulus
 r > 2.80, z < 0.12). Faces with all 3 vertices non-object removed: **579,185 faces removed, 7,058,819
 kept**. Tower-only mesh: `tower_only.ply` (world frame, 3,516,258 verts including boundary-face verts,
-133,959,977 bytes; copy in this folder as `tower_only2.ply`, original on ai-gpu under
+133,959,977 bytes; copy in this folder as `tower_only2.ply`, original on the GPU workstation under
 `splat2world-run/prop-prototype/iter2/`). Stated limit: dirt at site level *inside* r = 2.80 that is not
 covered by the slab cannot be separated from the slab underside by geometry alone; only the segmentation
 stage removes that class. The cage and all "object-only" measurements below use this tower-only mesh.
@@ -237,16 +237,16 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
 - `RESULTS2.md` - this file
 - `feature_lines2.json` - threshold choice, variant A (6) and variant B (12) circle tables, vertical-line candidate
 - `fit_stats2.json` - all Blender-side numbers (cage, snap, crease, bias, fit stats)
-- `tower_only2.ply` - 128 MB, the tower-only target mesh (same content as ai-gpu/Mac `tower_only.ply`)
+- `tower_only2.ply` - 128 MB, the tower-only target mesh (same content as the GPU workstation/Mac `tower_only.ply`)
 - `prop2_cage.ply` - 401 KB; `prop2_subdivided.ply` - 6.3 MB; `prop2.glb` - 20 MB
 - `render_original2.png`, `render_fitted2.png`, `render_original2_zoom.png`, `render_fitted2_zoom.png`
   (Eevee; wide camera (8.2, -8.2, 5.2), zoom (4.6, -4.6, 2.9) 50 mm - identical to iteration 1, whose
   `render_fitted_zoom.png` completes the three-way comparison)
 - `scripts/iter2_features.py`, `scripts/iter2_cluster.py`, `scripts/iter2_cluster_b.py`,
   `scripts/iter2_mask.py`, `scripts/iter2_blender.py`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`): `prop2_cage.blend` (447 MB -
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`): `prop2_cage.blend` (447 MB -
   embeds the full crop and the tower-only mesh, which is why it stays on the Mac), `proto_iter2.log`,
   plus all files above
-- On ai-gpu (`/home/data/nvme1/splat2world-run/prop-prototype/iter2/`): smoothed normals, local-frame
+- On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/prop-prototype/iter2/`): smoothed normals, local-frame
   vertices, interior edges and angles, sharp points, masks, `tower_only.ply`, `feature_lines2.json`,
   `iter2_feature_stats.json`, `iter2_mask_stats.json`

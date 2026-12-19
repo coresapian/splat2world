@@ -233,6 +233,6 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
 - `render_fitted4a.png`, `render_fitted4a_zoom.png`, `render_fitted4b.png`,
   `render_fitted4b_zoom.png` (Eevee; cameras identical to iterations 1-3)
 - `scripts/iter4_blender.py`, `scripts/iter4_sharpness.py`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`): `prop4a_cage.blend`
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`): `prop4a_cage.blend`
   (449 MB) and `prop4b_cage.blend` (448 MB) - each embeds the full crop and the tower-only mesh,
   which is why they stay on the Mac - plus `proto_iter4.log` and copies of the outputs above

@@ -1,15 +1,15 @@
-# MapSplat test on ai-gpu vs DVLT/GRAFT + FasterGS (ETH3D bridge)
+# MapSplat test on the GPU workstation vs DVLT/GRAFT + FasterGS (ETH3D bridge)
 
-Date: 2026-12-18. Machine: ai-gpu, NVIDIA GeForce RTX 4060 Ti, 16,380 MiB.
+Date: 2026-12-18. Machine: the GPU workstation, NVIDIA GeForce RTX 4060 Ti, 16,380 MiB.
 Licence, one line: MapSplat code Apache 2.0, MapSplat weights CC BY-NC 4.0 inherited from MapAnything-V1.1.
 No files in the existing splat2world work folders were changed. The phase7 bridge data was used read-only.
 
 ## Setup (all measured / verified on the machine)
 
-- Repository: https://github.com/meharkhurana03/mapsplat cloned to /home/data/nvme1/mapsplat-test/repo
+- Repository: https://github.com/meharkhurana03/mapsplat cloned to <DATA_ROOT>/nvme1/mapsplat-test/repo
   HEAD = 090183bb382d616668e8d54bf9a63d6b398f04e1 (matches the expected commit).
-- Environment: no conda on ai-gpu, so micromamba 2.10.0 created a Python 3.12 environment
-  at /home/data/nvme1/mapsplat-test/env, then the README recipe was followed:
+- Environment: no conda on the GPU workstation, so micromamba 2.10.0 created a Python 3.12 environment
+  at <DATA_ROOT>/nvme1/mapsplat-test/env, then the README recipe was followed:
   pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 xformers==0.0.29.post3 (cu124 index),
   then pip install -e ".[mapsplat]".
   Verified imports: torch 2.6.0+cu124 (CUDA available: True), mapanything 1.1.4 (from the cloned repo),
@@ -17,10 +17,10 @@ No files in the existing splat2world work folders were changed. The phase7 bridg
   System tools used by gsplat on first use: gcc 13.3.0, nvcc 13.0 (V13.0.88). gsplat CUDA extension
   built successfully in 85.08 s (log: logs/step3_driver.log, second run).
 - Weights: mehark/mapsplat on Hugging Face, downloaded anonymously (public) by
-  MapSplat load_mapsplat("mehark/mapsplat") into /home/data/nvme1/mapsplat-test/hf-cache (4.6 GB).
+  MapSplat load_mapsplat("mehark/mapsplat") into <DATA_ROOT>/nvme1/mapsplat-test/hf-cache (4.6 GB).
   First model load took 225.3 s including that download; second load 11.5 s from cache.
 - Input probe: all 110 bridge images in
-  /home/data/nvme1/splat2world-run/work-phase7/scene/images were listed in sorted order
+  <DATA_ROOT>/nvme1/splat2world-run/work-phase7/scene/images were listed in sorted order
   (logs/bridge_images_sorted.txt). The first 4 were opened and fully decoded with PIL:
   DSC_1174.JPG, DSC_1175.JPG, DSC_1177.JPG, DSC_1178.JPG, each 6208 x 4137 RGB.
 - View selection (deterministic, sorted by filename):
@@ -45,7 +45,7 @@ directory to PATH in step3_run.sh and re-running. No model or data substitution 
 
 ## Run A: MapSplat, 4 input views, feed-forward (driver.py)
 
-Driver: /home/data/nvme1/mapsplat-test/driver.py (infer_gaussians + render + PLY export,
+Driver: <DATA_ROOT>/nvme1/mapsplat-test/driver.py (infer_gaussians + render + PLY export,
 following the README quick start). Log: logs/step3_driver.log (second run). Outputs:
 output_bridge4/gaussians.ply, output_bridge4/metrics.json.
 
@@ -125,11 +125,11 @@ refined GRAFT poses, plus one completely wrong camera orientation out of four.
 
 ## Files
 
-- Report: /home/data/nvme1/mapsplat-test/REPORT.md
-- Driver: /home/data/nvme1/mapsplat-test/driver.py
-- Pose comparison: /home/data/nvme1/mapsplat-test/pose_compare.py
+- Report: <DATA_ROOT>/nvme1/mapsplat-test/REPORT.md
+- Driver: <DATA_ROOT>/nvme1/mapsplat-test/driver.py
+- Pose comparison: <DATA_ROOT>/nvme1/mapsplat-test/pose_compare.py
 - Run scripts: step1_probe_clone.sh, step2_stage_env.sh, step3_run.sh (same folder)
-- Logs: /home/data/nvme1/mapsplat-test/logs/ (step1.log, step2.log, step3_driver.log,
+- Logs: <DATA_ROOT>/nvme1/mapsplat-test/logs/ (step1.log, step2.log, step3_driver.log,
   gpu_mem_poll.log, bridge_images_sorted.txt, colmap_scene_sparse0.json,
   colmap_undistorted_sparse.json, scene_extent.json)
 - Outputs: output_bridge4/ (gaussians.ply, metrics.json, pose_compare.json,

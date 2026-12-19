@@ -311,6 +311,6 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
   `prop5_subdivided.ply` - 112.7 MB
 - `render_fitted5.png`, `render_fitted5_zoom.png` (Eevee; cameras identical to iterations 1-4)
 - `scripts/iter5_blender.py`, `scripts/iter5_sharpness.py`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`): `prop5_cage.blend`
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`): `prop5_cage.blend`
   (476 MB - embeds the full crop and the tower-only mesh, which is why it stays on the Mac),
   plus `proto_iter5.log` and copies of the outputs above

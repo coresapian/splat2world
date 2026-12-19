@@ -1,14 +1,14 @@
 # LoopMap vs COLMAP A/B test — RUN STATUS (2026-12-13 evening run)
 
-Run ordered by the user ("run loopmap", ai-gpu queue chat, 2026-12-13 19:07 MST),
+Run ordered by the user ("run loopmap", the GPU workstation queue chat, 2026-12-13 19:07 MST),
 queue position 1, go file hidden_files/loopmap-ab-go.txt. One run as briefed.
 Claim loopmap-ab placed 19:15 MST, released 19:37 MST. All work in
-/home/data/nvme1/loopmap-ab/ on ai-gpu. COLMAP reference untouched.
+<DATA_ROOT>/nvme1/loopmap-ab/ on the GPU workstation. COLMAP reference untouched.
 
 ## Checkpoint — DONE, verified
 - facebook/loopmap access granted to the user's account 2026-12-13 14:52 MST (403 cleared).
-- model.safetensors downloaded on ai-gpu in 2 min 57 s with
-  HF_HOME=/home/data/nvme1/loopmap-ab/hf-home (local fast drive, never the
+- model.safetensors downloaded on the GPU workstation in 2 min 57 s with
+  HF_HOME=<DATA_ROOT>/nvme1/loopmap-ab/hf-home (local fast drive, never the
   default cache, which links into the hanging 24-terabyte share). The account
   token was copied out of the old cache into the local HF_HOME first
   (probe read succeeded in under 15 s).
@@ -19,8 +19,8 @@ Claim loopmap-ab placed 19:15 MST, released 19:37 MST. All work in
 
 ## Inputs staged to the fast drive first (standing rule)
 - The 153 frames were copied from coldstore
-  (/home/data/coldstore/ai-gpu-offload/splat2world-run/work-full/scene/images)
-  to /home/data/nvme1/loopmap-ab/frames153 and verified: 153 files, 63 MB,
+  (<DATA_ROOT>/coldstore/the GPU workstation-offload/splat2world-run/work-full/scene/images)
+  to <DATA_ROOT>/nvme1/loopmap-ab/frames153 and verified: 153 files, 63 MB,
   copy exit code 0. The run read only the staged copies.
 
 ## Stage 1 — LoopMap inference — DONE
@@ -72,7 +72,7 @@ the DVLT script records. Matched 153 of 153 frames by file stem.
 ## Stage 4 — FasterGS format gate — NOT COMPLETED (infrastructure block)
 The unmodified FasterGS loader (nerficg train.py + fastergs-env, the exact
 path the DVLT A/B used) never started. Cause, measured: its only
-installation lives under /home/data/nvme1/splat2world-run, a symlink into
+installation lives under <DATA_ROOT>/nvme1/splat2world-run, a symlink into
 coldstore (/dev/sdb, ext4), and that disk is currently serving random
 reads at 0.02–4 MB/s (iostat: 99.9 % utilised at 2 reads/s, mean read
 wait 463 ms). Three attempts, all starved in Python import page-in with
@@ -137,7 +137,7 @@ was not touched; FasterGS and its loader were never patched.
   parallel workers, 20:04-20:22 MST. 4 files with spaces in their names
   failed in the list pass and were copied individually afterwards;
   landed count verified 77,847 of 77,847. Zero other copy errors.
-- Landed at /home/data/nvme1/loopmap-ab/staged/ (nerficg + fastergs-env).
+- Landed at <DATA_ROOT>/nvme1/loopmap-ab/staged/ (nerficg + fastergs-env).
   Byte-for-byte copies; only the location changed. Staged torch imports
   in 2.8 s (2.15.0+cu132, CUDA available) vs 10+ minutes starved on
   coldstore. One relocation note: the env's editable MapAnything install

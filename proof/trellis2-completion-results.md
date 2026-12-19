@@ -1,7 +1,7 @@
 # TRELLIS.2 per-object completion: village run results
 
 Step two of InstanceRecon (branch `instance-recon`), run 2026-12-01 on
-ai-gpu (NVIDIA GeForce RTX 4060 Ti, 16 GB). Companion files:
+the GPU workstation (NVIDIA GeForce RTX 4060 Ti, 16 GB). Companion files:
 `village-trellis2-completion.json` (the stage's own record) and
 `village-trellis2-completion.log` (the batch run log).
 
@@ -73,7 +73,7 @@ voxel length):
   verification all work; the output quality on this scene is the
   negative result, recorded as such.
 
-## Environment facts (what it actually took on ai-gpu)
+## Environment facts (what it actually took on the GPU workstation)
 
 The vendor `setup.sh` installs unpinned dependencies; three fixes were
 needed beyond it, all inside the stage's own environment

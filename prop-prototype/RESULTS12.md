@@ -57,12 +57,12 @@ side, the margin round-trip through the expanded extent, and
 `subject_extent` returning the expanded box with the subject-mode
 voxel deriving from it. Mac full suite: **208 tests, OK (14 skipped)**
 (baseline 204 / 12 skipped; the +2 skips are the numpy-dependent new
-tests on the Mac's broken numpy). On ai-gpu the file runs **14/14 OK,
+tests on the Mac's broken numpy). On the GPU workstation the file runs **14/14 OK,
 none skipped**. Committed and pushed via the GUI tmux route,
 remote-verified: `96f049e17526966c32397fac0af5799f069f6f9c
 refs/heads/tsdf-voxel-scope`. Main untouched.
 
-## Fix B: the rebuild (ai-gpu, tmux `tsdf-scoped2`)
+## Fix B: the rebuild (the GPU workstation, tmux `tsdf-scoped2`)
 
 Same driver shape as RESULTS11 (`code/run_tsdf_scoped2.py`, the
 orchestrator's own `build_tsdf_command` -> stage -> export ->
@@ -215,7 +215,7 @@ verdict is unchanged.
 Repo: branch `tsdf-voxel-scope` at 96f049e (`tsdf_mesh.py`,
 `tests/test_tsdf_mesh.py`).
 
-On ai-gpu (`/home/data/nvme1/splat2world-run/`):
+On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/`):
 `output-full/geometry/high_quality_mesh_scoped2.ply` (raw fusion) and
 `high_quality_mesh_scoped2_clean.ply` (cleaned),
 `work-full/model/tsdf/mesh_scoped2.ply` + record,
@@ -225,7 +225,7 @@ On ai-gpu (`/home/data/nvme1/splat2world-run/`):
 `full3_tower_only.ply`, `full3_profile.json`, `full3_detect.json`,
 `full2r_detect.json`, `full2r_tower_only.ply`, logs).
 
-On the Mac (`~/splat2world-prop-prototype/`): `full3_tower_crop.ply`,
+On the Mac (`<LOCAL_FOLDER>/`): `full3_tower_crop.ply`,
 `full3_tower_only.ply`, `full3_renders.py`, the two renders.
 
 In this folder: `RESULTS12.md` (this file), `full3_metadata.json`,

@@ -7,11 +7,11 @@ Object: the circular concrete tower under construction at the centre of the DJI 
 Blender version note: the user said Blender 5.3; the Mac has **Blender 5.2.2 LTS** (`/opt/homebrew/bin/blender`,
 build 2026-09-15). Nothing was installed or upgraded. All Blender work ran headless in Mac tmux session `propproto`.
 
-Source mesh (untouched): ai-gpu `/home/data/nvme1/splat2world-run/output-smoke/geometry/high_quality_mesh.ply`,
+Source mesh (untouched): the GPU workstation `<DATA_ROOT>/nvme1/splat2world-run/output-smoke/geometry/high_quality_mesh.ply`,
 19,301,077 vertices (float x/y/z only), 38,982,897 faces, 705 MB on disk (738 MB as stated). The full run
 (`output-full`) was not touched.
 
-## Step 1: locating the tower (ai-gpu, numpy, scripts/analyze*.py)
+## Step 1: locating the tower (the GPU workstation, numpy, scripts/analyze*.py)
 
 The mesh is in the COLMAP frame, which is tilted: no single axis is "up", and my first two attempts
 (axis-aligned slices, then a camera-image-up average) gave inconsistent profiles. What settled it:
@@ -30,7 +30,7 @@ The mesh is in the COLMAP frame, which is tilted: no single axis is "up", and my
    - columns / base ring band: H -0.6..-0.25, radius 2.0..3.0
    - pit walls: H -1.2..-0.6, radius 3.5..6.5 (outside the crop)
 
-## Step 2: the crop (ai-gpu, scripts/crop.py)
+## Step 2: the crop (the GPU workstation, scripts/crop.py)
 
 Vertical cylinder in the ground frame: centre (u, v) = (0.04, 1.32), **radius 3.1** (slab radius 2.75 + 0.35 margin),
 **H from -1.7 to +1.35** (pit bottom/base below -1.2 is mostly open air between columns; core top is 1.1, plus margin).
@@ -38,13 +38,13 @@ Faces kept only when all 3 vertices are inside.
 
 - Crop vertices: **3,804,371**; crop faces: **7,638,004**
 - Crop world bounds: min (-3.103, -2.122, 1.222), max (3.091, 3.030, 4.815)
-- File: `tower_crop.ply`, 144,946,868 bytes (also on ai-gpu in `splat2world-run/prop-prototype/`)
+- File: `tower_crop.ply`, 144,946,868 bytes (also on the GPU workstation in `splat2world-run/prop-prototype/`)
 - Known contamination, stated plainly: the cylinder also contains the ground/pit surface inside radius 3.1
   (a real subprocess would start from the segmented object, not a cylinder; see the draft spec).
 
-Transfer: ai-gpu -> this VM (scp, 69 s) -> Mac `~/splat2world-prop-prototype/` (scp, 94 s). Direct route not needed.
+Transfer: the GPU workstation -> this VM (scp, 69 s) -> Mac `<LOCAL_FOLDER>/` (scp, 94 s). Direct route not needed.
 
-## Step 3: sharp-edge set (ai-gpu, scripts/sharp_edges.py)
+## Step 3: sharp-edge set (the GPU workstation, scripts/sharp_edges.py)
 
 Face-normal angles for all 11,454,374 interior edges of the crop:
 
@@ -174,6 +174,6 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
 - `sharp_points_local.npy` - 600,000 sharp-edge sample points (prop-local frame)
 - `scripts/` - analyze_crop.py, analyze2.py ... analyze10.py, verify_cam.py, crop.py, sharp_edges.py,
   blender_prop_prototype.py, blender_zoom_renders.py
-- On the Mac (`~/splat2world-prop-prototype/`): `prop_cage.blend` (233 MB, cage + live Catmull-Clark +
+- On the Mac (`<LOCAL_FOLDER>/`): `prop_cage.blend` (233 MB, cage + live Catmull-Clark +
   original crop), all of the above, and run logs `proto.log`, `proto2.log`, `zoom.log` (tmux session `propproto`)
-- On ai-gpu (`/home/data/nvme1/splat2world-run/prop-prototype/`): `tower_crop.ply`, `sharp_points_local.npy`
+- On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/prop-prototype/`): `tower_crop.ply`, `sharp_points_local.npy`

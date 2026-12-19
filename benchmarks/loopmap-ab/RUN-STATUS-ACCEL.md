@@ -1,11 +1,11 @@
 # LoopMap accelerated re-test — RUN STATUS (2026-12-16)
 
 Ordered by the user in the main chat 2026-12-16 08:33 MST ("Re-run my
-153-frame test with accelerated LoopMap"). One solo run on ai-gpu
+153-frame test with accelerated LoopMap"). One solo run on the GPU workstation
 (RTX 4060 Ti, 16 GB), tmux session `loopmap-accel`, claim placed
 08:36:39 MST at the measured standing budget 12,046 MiB, released
 after the run (see claim-record-accel.txt). All work in
-/home/data/nvme1/loopmap-ab/ on ai-gpu. The Dec 13 outputs in run/
+<DATA_ROOT>/nvme1/loopmap-ab/ on the GPU workstation. The Dec 13 outputs in run/
 were not overwritten; everything new is in run-accel/.
 
 Licence, one line: FAIR Noncommercial Research License.

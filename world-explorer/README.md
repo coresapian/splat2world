@@ -69,7 +69,7 @@ Note: the library author's demo-data zip at projects.markkellogg.org was downloa
 
 ## Untested
 
-- A real splat2world run output (none existed on ai-gpu at build time: no output-smoke/ or output-full/ yet). The folder layout above follows the task spec.
+- A real splat2world run output (none existed on the GPU workstation at build time: no output-smoke/ or output-full/ yet). The folder layout above follows the task spec.
 - Pointer-lock movement feel and walk-mode ground following on a real collision mesh (no GLB in the sample; mesh toggles disable themselves when no mesh loads).
 - Performance on the large outdoor village scene.
 

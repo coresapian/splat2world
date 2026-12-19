@@ -3,7 +3,7 @@
 Date: 2026-12-01 (America/Denver). Ordered by the user (button pick, 2026-12-01):
 "Land the fix and scope the voxel size to the subject, then rerun" - the two
 loose ends RESULTS10 left: (1) `tsdf_mesh.py` as shipped crashes on pycolmap's
-3x4 view matrix and only the ai-gpu working copy carried the fix; (2) the mesh
+3x4 view matrix and only the GPU workstation working copy carried the fix; (2) the mesh
 stage derived its TSDF voxel from the whole-splat extent (159.468 / 512 =
 0.311), leaving the tower ~18 voxels across with no edges to fit.
 
@@ -26,19 +26,19 @@ was loosened, no cage was built.
 `instance-recon`; the branch was cut from `instance-recon` (d28f0bf) because
 that branch carries `instance_recon.py`, whose `robust_extent` and view-matrix
 padding are the reference implementations this change is grounded in, plus
-its tests. Worktree: `/Users/core/clones/splat2world-tsdf-voxel-scope`.
+its tests. Worktree: `<HOME>/clones/splat2world-tsdf-voxel-scope`.
 
 **(a) View-matrix fix.** `_cameras` now routes the pycolmap matrix through a
 new `_as_view_matrix` helper: a 3x4 matrix is padded into an identity 4x4
 (the identical approach `instance_recon.py` already carries, and the same fix
-RESULTS10 patched into the ai-gpu copy), a 4x4 passes through, anything else
-raises. The TSDF extrinsic assignment slices `[:3, :4]`, as the ai-gpu patch
+RESULTS10 patched into the GPU workstation copy), a 4x4 passes through, anything else
+raises. The TSDF extrinsic assignment slices `[:3, :4]`, as the GPU workstation patch
 did. No shared helper existed to reuse: the two stage scripts are standalone
 by design and `instance_recon.py` inlines its own padding, so `tsdf_mesh.py`
 gained the equivalent helper in its own file.
 
 **(b) Subject-scoped voxel derivation.** Measured first, on this scene's
-splat and cameras (fastergs-env, ai-gpu):
+splat and cameras (fastergs-env, the GPU workstation):
 
 | derivation | extent | voxel (extent / 512) |
 |---|---|---|
@@ -77,19 +77,19 @@ low-opacity outliers not widening the box, and the four
 `resolve_voxel_length` rules (explicit wins in both modes, scene mode,
 subject mode, unknown mode raises). The numpy-dependent tests carry the
 repo's existing broken-numpy guard (the Mac's numpy is a namespace package
-without `array`; the guarded tests skip there and run for real on ai-gpu).
+without `array`; the guarded tests skip there and run for real on the GPU workstation).
 
 - Mac, full suite: **204 tests, OK (12 skipped)**. Baseline on the base
   branch before any change: 194 tests, OK (6 skipped). The +10 are the new
   file; the +6 skips are its numpy-dependent tests skipping on the Mac.
-- ai-gpu, new file with fastergs-env's working numpy: **10 tests, OK** -
+- the GPU workstation, new file with fastergs-env's working numpy: **10 tests, OK** -
   every test runs for real there, none skipped.
 
 Committed and pushed via the GUI tmux route, remote-verified:
 `a4ba6a1d9b0dc16b0f057af5ad258b8749e82e30 refs/heads/tsdf-voxel-scope`.
 Main untouched.
 
-## Part 2: the rebuild (ai-gpu, tmux `tsdf-scoped`)
+## Part 2: the rebuild (the GPU workstation, tmux `tsdf-scoped`)
 
 GPU was free when checked (no running job to wait for or disturb). Driver
 `code/run_tsdf_scoped.py`, the RESULTS10 driver shape (orchestrator
@@ -253,7 +253,7 @@ Repo: branch `tsdf-voxel-scope` at a4ba6a1 (`tsdf_mesh.py`,
 `tests/test_tsdf_mesh.py`, comment/doc updates in `orchestrator.py`,
 `USAGE.md`, `SETUP.md`, `METADATA.md`).
 
-On ai-gpu (`/home/data/nvme1/splat2world-run/`):
+On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/`):
 `output-full/geometry/high_quality_mesh_scoped.ply` (raw fusion) and
 `high_quality_mesh_scoped_clean.ply` (cleaned), `work-full/model/tsdf/
 mesh_scoped.ply` + `mesh_scoped.ply.json` (stage output + record),
@@ -263,7 +263,7 @@ copy that ran), `prop-prototype/` (`full2_crop.py`, `full2_detect.py`,
 `full2_diag.py`, `full2_tower_crop.ply`, `full2_tower_only.ply`,
 `full2_profile.json`, `full2_detect.json`, logs).
 
-On the Mac (`~/splat2world-prop-prototype/`): `full2_tower_crop.ply`,
+On the Mac (`<LOCAL_FOLDER>/`): `full2_tower_crop.ply`,
 `full2_tower_only.ply`, `full2_renders.py`, `full2_renders.log`, the two
 renders.
 

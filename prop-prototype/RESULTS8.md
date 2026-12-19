@@ -22,8 +22,8 @@ that this input should never reach the prop subprocess at all.
 
 ## Step 1: the source, inspected before use
 
-Folder: `/home/data/nvme1/splat2world-run/instance-recon/output-smoke/segmentation/`
-on ai-gpu. `object_000.ply` is the largest single file (391,609 bytes). Its PLY layout
+Folder: `<DATA_ROOT>/nvme1/splat2world-run/instance-recon/output-smoke/segmentation/`
+on the GPU workstation. `object_000.ply` is the largest single file (391,609 bytes). Its PLY layout
 differs from the smoke mesh, as the test order warned: **double-precision** vertices
 (`property double x/y/z`), **unsigned-int** face indices (`list uchar uint
 vertex_indices`), Open3D-written. 8,600 verts / 14,231 faces.
@@ -161,7 +161,7 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
 - `render_seg_original.png`, `render_seg_original_zoom.png` - Eevee renders of the
   segment, two cameras (no fitted counterpart exists)
 - `scripts/testb_analyze.py`, `scripts/test_renders.py`
-- On ai-gpu: the source folder (untouched) plus
-  `/home/data/nvme1/splat2world-run/prop-prototype/seg_target.ply`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`):
+- On the GPU workstation: the source folder (untouched) plus
+  `<DATA_ROOT>/nvme1/splat2world-run/prop-prototype/seg_target.ply`
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`):
   `proto_test_renders.log` and copies of the renders

@@ -21,8 +21,8 @@ stops before any cage work. **Verdict: FALLBACK** - the segment is returned unch
 
 ## Step 1: the source, inspected before use
 
-Folder: `/home/data/nvme1/splat2world-run/instance-recon/output-smoke/segmentation/`
-on ai-gpu. `object_005.ply` (165,567 bytes) has the same PLY layout as Test B's file:
+Folder: `<DATA_ROOT>/nvme1/splat2world-run/instance-recon/output-smoke/segmentation/`
+on the GPU workstation. `object_005.ply` (165,567 bytes) has the same PLY layout as Test B's file:
 **double-precision** vertices (`property double x/y/z`), **unsigned-int** face indices
 (`list uchar uint vertex_indices`), Open3D-written. 3,704 verts / 5,882 faces, matching
 the json's counts exactly. Provenance is the same as recorded in RESULTS8: this folder
@@ -178,7 +178,7 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
 - `render_seg5_original.png`, `render_seg5_original_zoom.png` - Eevee renders of the
   segment, two cameras (no fitted counterpart exists)
 - `scripts/testc_analyze.py`, `scripts/testc_renders.py`
-- On ai-gpu: the source folder (untouched) plus
-  `/home/data/nvme1/splat2world-run/prop-prototype/seg5_target.ply`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`):
+- On the GPU workstation: the source folder (untouched) plus
+  `<DATA_ROOT>/nvme1/splat2world-run/prop-prototype/seg5_target.ply`
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`):
   `proto_testc_renders.log` and copies of the renders

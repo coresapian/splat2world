@@ -156,7 +156,7 @@ either of them:
 The Phase 2b recommended option includes a standalone pass or fail
 experiment for exactly those two claims, with output files kept as
 evidence, before any H3DGS mode is built. Until that experiment
-passes and David rules on the open Phase 2b decisions (which option,
+passes and the maintainer rules on the open Phase 2b decisions (which option,
 whether a viewing only large scene output is acceptable or the
 hybrid mesh is non-negotiable at every scale, coarsest acceptable
 resolution, largest intended scene, and the VRAM warn and stop
@@ -168,7 +168,7 @@ experiment evidence.
 
 Planned shape of that future section, recorded 2026-11-29 from the
 Phase 2b reply, so the work is planned without changing the harness
-now (Phase 2b explicitly said: do not change the harness until David
+now (Phase 2b explicitly said: do not change the harness until the maintainer
 rules):
 
 1. A chunked run cannot pass the Phase 1 profile by construction,
@@ -456,7 +456,7 @@ amber, and red bands, and a "needs H3DGS" judgement that requires a
 pattern across 2 or more real captures) is not present in
 `phase2-vram`, is not evaluable from the `vram` key alone, and is
 not checked by this harness. It is a future extension that needs
-David's approval and new metadata fields first. No real measured
+the maintainer's approval and new metadata fields first. No real measured
 peak exists yet on either side: there has been no 4060 Ti run.
 
 ### 11. Phase 4 quality gate
@@ -587,7 +587,7 @@ the same slot, so in a merged pipeline cleanup must run BEFORE
 `mesh_to_glb` for the parity rule above to hold; if conversion ran
 first, the GLB would hold the pre cleanup mesh and parity would
 break with neither file wrong. That ordering is a merge decision
-under David's gate; this is the order the grader assumes, stated
+under the maintainer's gate; this is the order the grader assumes, stated
 here so the merge can be checked against it.
 
 ## Known limits of the demo footage
@@ -664,5 +664,5 @@ and the rest of the verdict still stands.
    Phase 4's `quality_checks` object (check 11), and Phase 3's
    segmentation contract (check 9) are all integrated at their
    exact shipped layouts. Still open: everything about the H3DGS
-   path (see its section), which waits on David's ruling and the
+   path (see its section), which waits on the maintainer's ruling and the
    mesh experiment.

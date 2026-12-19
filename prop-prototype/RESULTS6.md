@@ -360,6 +360,6 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
   `prop6_subdivided.ply` - 112.7 MB
 - `render_fitted6.png`, `render_fitted6_zoom.png` (Eevee; cameras identical to iters 1-5)
 - `scripts/iter6_blender.py`, `scripts/iter6_sharpness.py`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`): `prop6_cage.blend`
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`): `prop6_cage.blend`
   (embeds the full crop and the tower-only mesh, which is why it stays on the Mac), plus
   `proto_iter6.log` and copies of the outputs above

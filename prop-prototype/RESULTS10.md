@@ -19,7 +19,7 @@ built.
 
 **Wait first.** An InstanceRecon full run was using the GPU when this task started
 (started 22:55, writing to `instance-recon/output-full/`). The mesh stage was queued in
-tmux session `tsdf-full` on ai-gpu behind a wait loop with visible markers and did not
+tmux session `tsdf-full` on the GPU workstation behind a wait loop with visible markers and did not
 start until that process exited (23:41, its own exit marker FULL5_EXIT_0). It was not
 disturbed and nothing was written into its output folder.
 
@@ -29,25 +29,25 @@ stage functions exactly as `run_pipeline` does: stage, export copy, then
 `clean_mesh_file` on the exported mesh):
 
 ```
-/home/data/nvme1/splat2world-run/fastergs-env/bin/python
-/home/data/nvme1/splat2world-run/instance-recon/repo/tsdf_mesh.py
-  --splat /home/data/nvme1/splat2world-run/nerficg/output/FasterGS/fastergs_full_2026-11-30-16-37-04/final.ply
-  --scene /home/data/nvme1/splat2world-run/work-full/scene-undistorted
-  --output /home/data/nvme1/splat2world-run/work-full/model/tsdf/mesh.ply
+<DATA_ROOT>/nvme1/splat2world-run/fastergs-env/bin/python
+<DATA_ROOT>/nvme1/splat2world-run/instance-recon/repo/tsdf_mesh.py
+  --splat <DATA_ROOT>/nvme1/splat2world-run/nerficg/output/FasterGS/fastergs_full_2026-11-30-16-37-04/final.ply
+  --scene <DATA_ROOT>/nvme1/splat2world-run/work-full/scene-undistorted
+  --output <DATA_ROOT>/nvme1/splat2world-run/work-full/model/tsdf/mesh.ply
   --image-scale-factor 0.5 --opacity-threshold 0.5 --voxel-length 0.0
 ```
 
 (`tsdf_mesh.py` in that repo copy is byte-identical to repo main; image scale 0.5
 matches the training config's IMAGE_SCALE_FACTOR.)
 
-**Deviations, all recorded** (also in `logs/tsdf-full-leg-record.json` on ai-gpu):
+**Deviations, all recorded** (also in `logs/tsdf-full-leg-record.json` on the GPU workstation):
 
 1. `--splat` and `--scene` path substitutions: the full run was launched directly in
    NeRFICG by the TSDF gate chat, not through the orchestrator, so the splat lives in
    the NeRFICG output folder (not `<work_dir>/model/final.ply`) and the undistorted
    scene is named `scene-undistorted` (hyphen), not the orchestrator's
    `scene_undistorted`. Arguments pointed at the real files; nothing copied or moved.
-2. **`tsdf_mesh.py` had to be patched to run at all** (ai-gpu copy only; original kept
+2. **`tsdf_mesh.py` had to be patched to run at all** (the GPU workstation copy only; original kept
    as `tsdf_mesh.py.bak-3x4-bug`). pycolmap's `cam_from_world().matrix()` returns a
    3x4 matrix; the script passed it straight to gsplat, whose rasterization asserts a
    4x4 view matrix (`AssertionError: torch.Size([1, 3, 4])`, first run). Fix, two
@@ -55,7 +55,7 @@ matches the training config's IMAGE_SCALE_FACTOR.)
    `instance_recon.py` already carries in the same repo), and the TSDF extrinsic
    assignment slices `[:3, :4]`. Same class of bug the InstanceRecon work fixed in its
    own file; this one was still live in `tsdf_mesh.py`. The fix belongs in the repo
-   proper; it is currently only in the ai-gpu copy.
+   proper; it is currently only in the GPU workstation copy.
 3. Launch environment: the tmux session is not a login shell, so the stage was
    launched with `fastergs-env/bin` on PATH (ninja), `XDG_CACHE_HOME` set to the
    run's cache, and `CUDA_HOME=/usr/local/cuda`. Without CUDA_HOME the gsplat JIT
@@ -90,7 +90,7 @@ the mesh stage plus cleanup.
 the work-full sparse points (66,125 of 106,056 inliers); tower centre from the camera
 look-at intersection, median ray miss **0.357** (smoke frame: 0.358, a good
 cross-check that both reconstructions centre on the same object). Frame saved as
-`full_local_frame.json` on ai-gpu. The two frames are close in scale: slab top height
+`full_local_frame.json` on the GPU workstation. The two frames are close in scale: slab top height
 measures 0.128 in both, core top landmarks agree within ~0.05.
 
 **Crop and target (spec Step 2).** Same cylinder as the smoke crop (local r ≤ 3.4,
@@ -168,7 +168,7 @@ source with no edges to fit.
 
 ## Files
 
-On ai-gpu (`/home/data/nvme1/splat2world-run/`): `output-full/geometry/high_quality_mesh.ply`
+On the GPU workstation (`<DATA_ROOT>/nvme1/splat2world-run/`): `output-full/geometry/high_quality_mesh.ply`
 (the stage output), `work-full/model/tsdf/mesh.ply` + `mesh.ply.json` (raw fusion),
 `logs/tsdf-full-leg-record.json` (command, deviations, counts, durations),
 `logs/tsdf-full.log` (full log incl. the three failed attempts), `code/run_tsdf_full.py`
@@ -176,7 +176,7 @@ On ai-gpu (`/home/data/nvme1/splat2world-run/`): `output-full/geometry/high_qual
 `full_tower_crop.ply`, `full_tower_only.ply`, `full_crop.py`, `full_detect.py`,
 `full_profile.json`, `full_detect.json`).
 
-On the Mac (`~/splat2world-prop-prototype/`): `full_tower_crop.ply`,
+On the Mac (`<LOCAL_FOLDER>/`): `full_tower_crop.ply`,
 `full_tower_only.ply`, `full_renders.py`, `full_renders.log`, the two renders.
 
 In this folder: `RESULTS10.md` (this file), `full_metadata.json`,

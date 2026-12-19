@@ -56,7 +56,7 @@ assumption must be checked per scene, not assumed.
 ## Not done / still owed
 - No run on a real splat2world scene yet: needs saved depth maps first
   (see above) and a manifest for one captured scene.
-- No ai-gpu (RTX 4060 Ti 16 GB) measurement yet: Proxmox/ai-gpu were
+- No the GPU workstation (RTX 4060 Ti 16 GB) measurement yet: Proxmox/the GPU workstation were
   unreachable on 2026-12-02 (move). The CUDA-ready rerun script is
   `~/mvtracker-smoke/smoke_aigpu.py` on the Mac; it reports peak CUDA
   memory, which is the number that decides 16 GB fit.
@@ -67,14 +67,14 @@ tsdf_mesh.py now saves every per-view intermediate by default to
 --no-save-intermediates): masked depth fused, raw expected depth,
 opacity, valid mask (all .npy per view), plus index.json carrying
 each view's K and world-to-camera matrix and valid fraction.
-David's standing rule: save intermediary files and data as well,
+the maintainer's standing rule: save intermediary files and data as well,
 not just final outputs. Verified: py_compile passes, splat2world
 test suite 156 passed on the Mac. A real fusion run to produce the
-first saved maps still needs ai-gpu (gsplat/CUDA), which was
+first saved maps still needs the GPU workstation (gsplat/CUDA), which was
 unreachable at this time.
 
-## Multi-view capture (David 2026-12-02)
-David has multiple cameras, plus an edelkrone jibONE / HeadONE
+## Multi-view capture (the maintainer 2026-12-02)
+the maintainer has multiple cameras, plus an edelkrone jibONE / HeadONE
 motion-control rig. Two real routes, with different validity:
 - Simultaneous cameras: true multi-view for dynamic subjects.
   Needs frame synchronization (same start trigger / sync event in

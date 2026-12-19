@@ -282,5 +282,5 @@ In this folder (`~/workspace/splat2world-prop-prototype/` on the VM):
 - `iter3_toweronly_local.npy` - tower-only vertices in the prop-local frame (profile input, cached)
 - `scripts/iter3_profile.py`, `scripts/iter3_feature_lines.py`, `scripts/iter3_blender.py`,
   `scripts/iter3_sharpness.py`
-- On the Mac (`~/splat2world-prop-prototype/`, tmux session `propproto`): `prop3_cage.blend` (447 MB -
+- On the Mac (`<LOCAL_FOLDER>/`, tmux session `propproto`): `prop3_cage.blend` (447 MB -
   embeds the full crop and the tower-only mesh), `proto_iter3.log`, plus copies of the outputs above
