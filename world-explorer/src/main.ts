@@ -15,22 +15,25 @@ type SceneCfg = { splat: string | null; splatFallbacks: string[]; mesh: string |
 // loader. Returns null for a rejected value.
 function safeSceneUrl(value: string | null): string | null {
   if (value === null || value === '') return value;
-  // Browsers strip ASCII control characters (tab, line feed,
-  // carriage return, and other C0 bytes) while parsing a URL, so a
-  // value like "java<TAB>script:" or one led by a control byte
-  // would pass a plain scheme check and still be honoured as the
-  // smuggled scheme by a loader. Reject any control character in
-  // the scheme-bearing head of the value.
-  const head = value.split(/[/?#]/, 1)[0];
-  const colon = head.indexOf(':');
-  const schemePart = colon >= 0 ? head.slice(0, colon + 1) : head;
-  if (/[\u0000-\u0020\u007f]/.test(schemePart)) {
-    console.warn('Ignoring URL with control characters in its scheme:', value);
+  // Reject ASCII C0/DEL control characters anywhere in the value:
+  // browsers strip tabs and newlines before parsing schemes, which
+  // could smuggle a "java<TAB>script:" scheme past a plain check.
+  // Spaces are allowed: a relative path may legitimately contain
+  // them ("my scene/visuals/scene.spz"), and the URL parser below
+  // resolves the value against the page URL and exposes the real
+  // protocol, which is what the scheme decision is made on.
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
+    console.warn('Ignoring URL with control characters:', value);
     return null;
   }
-  const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(value.trim());
-  if (scheme && scheme[1].toLowerCase() !== 'http' && scheme[1].toLowerCase() !== 'https') {
-    console.warn('Ignoring URL with disallowed scheme:', value);
+  try {
+    const parsed = new URL(value, location.href);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      console.warn('Ignoring URL with disallowed scheme:', value);
+      return null;
+    }
+  } catch {
+    console.warn('Ignoring malformed scene URL:', value);
     return null;
   }
   return value;
@@ -145,7 +148,9 @@ try {
 
   let spawn: any = null;
   const seed = metadata?.seed_pos || metadata?.seed_position;
-  if (Array.isArray(seed)) spawn = { x: seed[0], y: seed[1], z: seed[2] };
+  if (Array.isArray(seed) && seed.length === 3 && seed.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+    spawn = { x: seed[0], y: seed[1], z: seed[2] };
+  }
   else if (typeof seed === 'string') {
     // The orchestrator writes seed_pos as a comma-joined string
     // ("0,1.6,0"), not an array; parse that form too or the seed
@@ -177,6 +182,7 @@ function toggleMode() { const m = movement.getMode() === 'fly' ? 'walk' : 'fly';
 ($('b-wire') as HTMLButtonElement).onclick = () => { wire = !wire; setWire(wire); };
 ($('b-splat') as HTMLButtonElement).onclick = () => { if (splatMesh) { splatMesh.visible = !splatMesh.visible; $('b-splat').classList.toggle('on', splatMesh.visible); } };
 addEventListener('keydown', (e) => {
+  if (e.repeat) return;
   if (e.code === 'KeyF') toggleMode();
   if (e.code === 'KeyM') ($('b-mesh') as HTMLButtonElement).click();
   if (e.code === 'KeyN') ($('b-wire') as HTMLButtonElement).click();
@@ -196,7 +202,8 @@ if (params.get('wire') === '1' && highQualityMesh) { wire = true; setWire(true);
 // No operating-system screen permission needed. Canvas only — the HUD panel is DOM and
 // is not in the clip. Sets window.__recordState for automation to poll.
 if (params.get('record') === '1') {
-  const seconds = Math.min(60, Math.max(3, Number(params.get('recordSeconds') || 18)));
+  const rawSeconds = Number(params.get('recordSeconds') ?? 18);
+  const seconds = Math.min(60, Math.max(3, Number.isFinite(rawSeconds) ? rawSeconds : 18));
   (window as any).__recordState = 'arming';
   setTimeout(() => {
     try {
@@ -209,9 +216,11 @@ if (params.get('record') === '1') {
         const type = rec.mimeType || mime || 'video/webm';
         const blob = new Blob(chunks, { type });
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
+        const objUrl = URL.createObjectURL(blob);
+        a.href = objUrl;
         a.download = 'world-explorer-clip.' + (type.includes('mp4') ? 'mp4' : 'webm');
-        document.body.appendChild(a); a.click();
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
         (window as any).__recordState = 'downloaded:' + blob.size;
       };
       rec.start(500);

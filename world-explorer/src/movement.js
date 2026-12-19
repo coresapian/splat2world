@@ -96,7 +96,7 @@ export function createMovementController(options = {}) {
     meshes.forEach((m) => box.expandByObject(m));
     const top = fromY !== undefined ? fromY : box.max.y + 1;
     raycaster.set(new THREE.Vector3(x, top, z), new THREE.Vector3(0, -1, 0));
-    raycaster.far = top - box.min.y + 2;
+    raycaster.far = Math.max(0.01, top - box.min.y + 2);
     const hits = raycaster.intersectObjects(meshes, false);
     if (!hits.length) return null;
     // Hits arrive nearest first; the ray points down, so nearest is
@@ -109,7 +109,8 @@ export function createMovementController(options = {}) {
       // Face normal to world space (hit.face is geometry-local in three r150+ intersect data).
       let normalY = 1;
       if (hit.face?.normal && hit.object) {
-        const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+        const normalMatrix = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+        const n = hit.face.normal.clone().applyNormalMatrix(normalMatrix);
         normalY = n.y;
       }
       return { point: hit.point, normalY, distance: hit.distance };
@@ -122,6 +123,7 @@ export function createMovementController(options = {}) {
   }
 
   function respawn() {
+    refreshMeshesFromGetters();
     const meshes = activeMeshes();
     camera.position.copy(spawnPos);
     if (!meshes.length) return camera.position;
@@ -217,13 +219,19 @@ export function createMovementController(options = {}) {
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault?.();
   };
   const onKeyUp = (e) => keys.delete(e.code);
+  const onClearKeys = () => keys.clear();
   const onWheel = (e) => {
     if (!controls?.isLocked) return;
     baseSpeed = THREE.MathUtils.clamp(baseSpeed * (e.deltaY < 0 ? 1.15 : 1 / 1.15), 0.5, 100);
   };
   const onClick = () => { if (controls && !controls.isLocked) controls.lock(); };
   const win = typeof window !== 'undefined' ? window : null;
-  if (win) { win.addEventListener('keydown', onKeyDown); win.addEventListener('keyup', onKeyUp); }
+  if (win) {
+    win.addEventListener('keydown', onKeyDown);
+    win.addEventListener('keyup', onKeyUp);
+    win.addEventListener('blur', onClearKeys);
+  }
+  controls?.addEventListener?.('unlock', onClearKeys);
   if (domElement?.addEventListener) { domElement.addEventListener('wheel', onWheel, { passive: true }); domElement.addEventListener('click', onClick); }
 
   respawn();
@@ -235,13 +243,13 @@ export function createMovementController(options = {}) {
     const step = Math.min(dt, 0.05); // clamp tab-switch spikes
     const fwdInput = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
     const rightInput = (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
-    const upInput = (keys.has('Space') || keys.has('KeyE') || keys.has('PageUp') ? 1 : 0) - (keys.has('KeyC') || keys.has('ControlLeft') || keys.has('KeyQ') || keys.has('PageDown') ? 1 : 0);
+    const upInput = (keys.has('Space') || keys.has('KeyE') || keys.has('PageUp') ? 1 : 0) - (keys.has('KeyC') || keys.has('ControlLeft') || keys.has('ControlRight') || keys.has('KeyQ') || keys.has('PageDown') ? 1 : 0);
     const fast = keys.has('ShiftLeft') || keys.has('ShiftRight');
     const speed = baseSpeed * (fast ? 4 : 1);
 
     const forward = new THREE.Vector3();
     camera.getWorldDirection(forward);
-    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 0);
     if (mode === 'walk') {
       forward.y = 0;
       if (forward.lengthSq() > 1e-6) {
@@ -253,7 +261,8 @@ export function createMovementController(options = {}) {
         // last real heading instead.
         forward.copy(lastForward);
       }
-      right.y = 0; right.normalize();
+      right.y = 0;
+      if (right.lengthSq() > 1e-6) right.normalize();
     }
 
     const desired = new THREE.Vector3()
@@ -293,7 +302,7 @@ export function createMovementController(options = {}) {
   return {
     update,
     controls,
-    setMode(m) { mode = m === 'walk' ? 'walk' : 'fly'; if (mode === 'walk') { velocity.y = 0; const h = groundHitAt(camera.position.x, camera.position.z); if (h) camera.position.y = h.point.y + eye; } },
+    setMode(m) { mode = m === 'walk' ? 'walk' : 'fly'; if (mode === 'walk') { refreshMeshesFromGetters(); velocity.y = 0; const h = groundHitAt(camera.position.x, camera.position.z); if (h) camera.position.y = h.point.y + eye; } },
     getMode: () => mode,
     setCollisionMesh, setGroundMesh,
     setSpawn(pos, newEye) { spawnPos = toVec3(pos) || spawnPos; if (newEye) eye = newEye; },
@@ -310,7 +319,12 @@ export function createMovementController(options = {}) {
     _groundHitAt: groundHitAt,
     dispose() {
       disposed = true;
-      if (win) { win.removeEventListener('keydown', onKeyDown); win.removeEventListener('keyup', onKeyUp); }
+      if (win) {
+        win.removeEventListener('keydown', onKeyDown);
+        win.removeEventListener('keyup', onKeyUp);
+        win.removeEventListener('blur', onClearKeys);
+      }
+      controls?.removeEventListener?.('unlock', onClearKeys);
       if (domElement?.removeEventListener) { domElement.removeEventListener('wheel', onWheel); domElement.removeEventListener('click', onClick); }
       controls?.dispose?.();
     },
