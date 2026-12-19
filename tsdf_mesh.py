@@ -60,16 +60,16 @@ import json
 import math
 from pathlib import Path
 
-import gausscam
 import gaussio
 
 # Extracted 2026-12-07 into the standalone splat-packages repo
-# (gaussio/gausscam 0.1.0); these aliases keep every old name
-# working for existing callers, including SPHERE on ai-gpu.
+# (gaussio 0.1.0); this alias keeps the old name working for
+# existing callers, including SPHERE on ai-gpu.
 _load_splat = gaussio.load_splat
-# _cameras stays local too: it must call the fixed local
-# _cam_from_world_matrix below; gausscam 0.1.0 reader calls
-# its own unfixed copy and would return 3x4 matrices.
+# _cameras stays local: it must call the fixed local
+# _cam_from_world_matrix below; the gausscam 0.1.0 reader calls
+# its own unfixed copy and would return 3x4 matrices, so this
+# module does not import gausscam at all.
 def _cameras(scene_dir: Path, scale_factor: float):
     """Undistorted COLMAP cameras + poses from the scene's sparse model.
 
@@ -164,7 +164,12 @@ def _robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
     centres = np.asarray(centres, dtype=np.float64)
     means = np.asarray(means, dtype=np.float64)
     all_points = np.concatenate([centres, means], axis=0)
-    raw = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    finite_points = all_points[np.isfinite(all_points).all(axis=1)]
+    if len(finite_points):
+        raw = float(
+            (finite_points.max(axis=0) - finite_points.min(axis=0)).max())
+    else:
+        raw = 0.0
     usable = means
     if opacities is not None:
         mask = np.asarray(opacities, dtype=np.float64) >= opacity_threshold
@@ -275,13 +280,23 @@ def main(argv: list[str] | None = None) -> int:
             # accumulated opacity in alphas.
             depth_raw = _colours[0, ..., 0].detach().cpu().numpy().astype(np.float32)
             opacity = alphas[0, ..., 0].detach().cpu().numpy().astype(np.float32)
-            valid = (opacity >= args.opacity_threshold) & (depth_raw > 0.0)
+            valid = (
+                (opacity >= args.opacity_threshold)
+                & (depth_raw > 0.0)
+                & np.isfinite(depth_raw)
+            )
             masked_pixels += int((~valid).sum())
             total_pixels += int(valid.size)
             depth = np.where(valid, depth_raw, 0.0).astype(np.float32)
 
             if save_intermediates:
-                stem = Path(view["name"]).stem
+                # Fold any directory part of the image name into the
+                # stem: views in subdirectories (cam0/0001.jpg and
+                # cam1/0001.jpg) must not overwrite each other.
+                stem = (
+                    Path(view["name"]).with_suffix("").as_posix()
+                    .replace("/", "_")
+                )
                 files = {
                     "depth": f"{stem}.depth.npy",
                     "depth_raw": f"{stem}.depth_raw.npy",

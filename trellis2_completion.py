@@ -401,13 +401,13 @@ def _align(generated_vertices, measured_vertices, max_points: int = 20000):
         aligned_sample = (
             result.transformation[:3, :3] @ source_sample.T).T \
             + result.transformation[:3, 3]
-        tree = o3d.geometry.KDTreeFlann(
-            o3d.geometry.PointCloud(
-                o3d.utility.Vector3dVector(aligned_sample)))
-        distances = np.empty(len(target))
-        for i, point in enumerate(target):
-            _k, _idx, dist2 = tree.search_knn_vector_3d(point, 1)
-            distances[i] = np.sqrt(dist2[0])
+        aligned_pcd = o3d.geometry.PointCloud(
+            o3d.utility.Vector3dVector(aligned_sample))
+        # One batched nearest-neighbour call for the whole target
+        # set; the per-point Python loop here made one FFI call per
+        # point per rotation (480k calls on a 20k-point target).
+        distances = np.asarray(
+            target_pcd.compute_point_cloud_distance(aligned_pcd))
         score = float(distances.mean())
         if best is None or score < best[0]:
             matrix = result.transformation
@@ -637,10 +637,15 @@ def main(argv: list[str] | None = None) -> int:
                 box = [int(v / scale) for v in view_box]
                 margin = int(0.15 * max(box[2] - box[0],
                                         box[3] - box[1]))
+                # view_box edges are inclusive pixel indices, while
+                # the PIL crop right and lower edges are exclusive:
+                # add one pixel, or a single-pixel object crops to
+                # zero width and every object loses its last row and
+                # column.
                 crop_box = (
                     max(0, box[0] - margin), max(0, box[1] - margin),
-                    min(image.width, box[2] + margin),
-                    min(image.height, box[3] + margin),
+                    min(image.width, box[2] + margin + 1),
+                    min(image.height, box[3] + margin + 1),
                 )
                 crops.append((view, crop_box, image.crop(crop_box)))
 
@@ -665,8 +670,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             completed.compute_vertex_normals()
             out_name = completed_file_name(entry["measured_file"])
-            o3d.io.write_triangle_mesh(
-                str(args.output_dir / out_name), completed)
+            if not o3d.io.write_triangle_mesh(
+                    str(args.output_dir / out_name), completed):
+                raise RuntimeError(
+                    f"failed to write completed mesh: "
+                    f"{args.output_dir / out_name}")
             item["completed_file"] = out_name
             item["completed_vertex_count"] = int(len(aligned))
             item["completed_face_count"] = int(len(gen_faces))
@@ -726,6 +734,15 @@ def main(argv: list[str] | None = None) -> int:
                   f"instance {instance}: FAILED {item['error']}",
                   flush=True)
         results.append(item)
+        # Return the generation's freed blocks between objects; the
+        # allocator otherwise holds them for the whole run.
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except ImportError:
+            pass
 
     record = {
         "method": (

@@ -210,7 +210,7 @@ def run_build_input(args: argparse.Namespace) -> int:
     from PIL import Image
     from scipy.spatial.transform import Rotation
 
-    d = np.load(str(args.npz), allow_pickle=True)
+    d = np.load(str(args.npz), allow_pickle=False)
     meta = json.loads(str(d["meta"]))
     files = meta["files"]
     extr = d["extrinsics_c2w"]

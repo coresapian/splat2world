@@ -136,7 +136,12 @@ def robust_extent(centres, means, opacities=None, opacity_threshold=0.5):
     centres = np.asarray(centres, dtype=np.float64)
     means = np.asarray(means, dtype=np.float64)
     all_points = np.concatenate([centres, means], axis=0)
-    raw = float((all_points.max(axis=0) - all_points.min(axis=0)).max())
+    finite_points = all_points[np.isfinite(all_points).all(axis=1)]
+    if len(finite_points):
+        raw = float(
+            (finite_points.max(axis=0) - finite_points.min(axis=0)).max())
+    else:
+        raw = 0.0
     usable = means
     if opacities is not None:
         mask = np.asarray(opacities, dtype=np.float64) >= opacity_threshold
@@ -411,6 +416,34 @@ def _load_splat(path: Path):
     }
 
 
+def _cam_from_world_matrix(image):
+    """World-to-camera matrix for one pycolmap image, across API shapes.
+
+    pycolmap changed cam_from_world between a method and a property
+    across 3.x releases, and Rigid3d.matrix has the same variance in
+    some builds. Accept either shape at both levels instead of
+    assuming one release's spelling. Same helper as tsdf_mesh.py.
+    """
+    import numpy as np
+    transform = image.cam_from_world
+    if callable(transform):
+        transform = transform()
+    matrix = transform.matrix
+    if callable(matrix):
+        matrix = matrix()
+    result = np.asarray(matrix, dtype=np.float64)
+    if result.shape == (4, 4):
+        return result
+    if result.shape == (3, 4):
+        padded = np.eye(4, dtype=np.float64)
+        padded[:3, :4] = result
+        return padded
+    raise ValueError(
+        f"cam_from_world matrix must be (3, 4) or (4, 4), "
+        f"got shape {result.shape}"
+    )
+
+
 def _cameras(scene_dir: Path, scale_factor: float):
     import numpy as np
     import pycolmap
@@ -436,8 +469,7 @@ def _cameras(scene_dir: Path, scale_factor: float):
              [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
-        world_to_cam = np.eye(4, dtype=np.float64)
-        world_to_cam[:3, :4] = image.cam_from_world().matrix()[:3, :4]
+        world_to_cam = _cam_from_world_matrix(image)
         views.append(
             {
                 "name": image.name,
@@ -568,6 +600,34 @@ def _back_project(depth, valid, id_map, view, stride: int):
 # ---------------------------------------------------------------------------
 
 
+def _extract_component(mesh, triangle_ids):
+    """Submesh holding exactly ``triangle_ids`` of ``mesh``.
+
+    TriangleMesh.select_by_index works on vertices: it keeps every
+    triangle whose vertices are all selected, so a neighbouring
+    cluster that shares a pinched vertex can leak triangles into
+    this component. Selecting by triangle keeps exactly the
+    cluster's own faces and only the vertices they use.
+    """
+    import numpy as np
+    import open3d as o3d
+
+    triangles = np.asarray(mesh.triangles)[np.asarray(triangle_ids)]
+    used = np.unique(triangles.reshape(-1))
+    component = o3d.geometry.TriangleMesh()
+    component.vertices = o3d.utility.Vector3dVector(
+        np.asarray(mesh.vertices)[used])
+    component.triangles = o3d.utility.Vector3iVector(
+        np.searchsorted(used, triangles))
+    if mesh.has_vertex_normals():
+        component.vertex_normals = o3d.utility.Vector3dVector(
+            np.asarray(mesh.vertex_normals)[used])
+    if mesh.has_vertex_colors():
+        component.vertex_colors = o3d.utility.Vector3dVector(
+            np.asarray(mesh.vertex_colors)[used])
+    return component
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="instance_recon")
     parser.add_argument("--splat", required=True, type=Path)
@@ -612,6 +672,68 @@ def main(argv: list[str] | None = None) -> int:
                         help="0 = all views; a positive value limits the "
                              "run to the first N views (smoke runs)")
     args = parser.parse_args(argv)
+
+    # Validate the numeric arguments before any heavy import or model
+    # load: a bad value must fail in milliseconds, not after Segment
+    # Anything is on the card.
+    if args.num_volumes < 2:
+        raise ValueError(
+            f"--num-volumes must be at least 2, got {args.num_volumes}")
+    if not 0.0 < args.image_scale_factor <= 1.0:
+        raise ValueError(
+            "--image-scale-factor must be in (0, 1], "
+            f"got {args.image_scale_factor}")
+    if not 0.0 <= args.opacity_threshold <= 1.0:
+        raise ValueError(
+            "--opacity-threshold must be between 0 and 1, "
+            f"got {args.opacity_threshold}")
+    if args.voxel_length < 0.0:
+        raise ValueError(
+            f"--voxel-length must be zero or positive, got {args.voxel_length}")
+    if args.proximity_distance < 0.0:
+        raise ValueError(
+            "--proximity-distance must be zero or positive, "
+            f"got {args.proximity_distance}")
+    if args.points_per_side < 1:
+        raise ValueError(
+            f"--points-per-side must be at least 1, got {args.points_per_side}")
+    if not 0.0 <= args.pred_iou_thresh <= 1.0:
+        raise ValueError(
+            f"--pred-iou-thresh must be between 0 and 1, got {args.pred_iou_thresh}")
+    if not 0.0 <= args.stability_score_thresh <= 1.0:
+        raise ValueError(
+            "--stability-score-thresh must be between 0 and 1, "
+            f"got {args.stability_score_thresh}")
+    if args.min_mask_region_area < 0:
+        raise ValueError(
+            "--min-mask-region-area must be zero or positive, "
+            f"got {args.min_mask_region_area}")
+    if args.lift_stride < 1:
+        raise ValueError(
+            f"--lift-stride must be at least 1, got {args.lift_stride}")
+    if args.association_cell_multiplier <= 0.0:
+        raise ValueError(
+            "--association-cell-multiplier must be positive, "
+            f"got {args.association_cell_multiplier}")
+    if args.association_min_shared_voxels < 1:
+        raise ValueError(
+            "--association-min-shared-voxels must be at least 1, "
+            f"got {args.association_min_shared_voxels}")
+    if not 0.0 <= args.association_min_overlap_fraction <= 1.0:
+        raise ValueError(
+            "--association-min-overlap-fraction must be between 0 and 1, "
+            f"got {args.association_min_overlap_fraction}")
+    if args.min_instance_points < 1:
+        raise ValueError(
+            "--min-instance-points must be at least 1, "
+            f"got {args.min_instance_points}")
+    if args.min_object_vertices < 1:
+        raise ValueError(
+            "--min-object-vertices must be at least 1, "
+            f"got {args.min_object_vertices}")
+    if args.max_views < 0:
+        raise ValueError(
+            f"--max-views must be zero or positive, got {args.max_views}")
 
     import numpy as np
     import open3d as o3d
@@ -733,6 +855,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[instance_recon] view {view_index + 1}/{len(views)} "
               f"({view['name']}): {mask_count} masks, "
               f"{len(grouped)} with valid depth", flush=True)
+
+    # Pass 1 is over: Segment Anything is not used again, so free its
+    # weights and the generator now instead of holding VRAM through
+    # the association and TSDF passes.
+    del generator, sam
+    torch.cuda.empty_cache()
 
     # Candidate pairs come from an inverted voxel index (only mask
     # records sharing at least one association voxel can overlap);
@@ -958,7 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 )
                 continue
-            component = mesh.select_by_index(vertex_ids.tolist())
+            component = _extract_component(mesh, triangle_ids)
             vertices_np = np.asarray(component.vertices)
             sample = vertices_np
             if len(sample) > 500:
