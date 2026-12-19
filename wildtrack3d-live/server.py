@@ -258,11 +258,16 @@ def result_rows(results, labels, start_frame=0):
             score = float(r['score'][i])
             row = {'frame': start_frame + t, 'object': i + 1, 'label': labels[i] if i < len(labels) else 'object',
                    'score': round(score, 4) if np.isfinite(score) else None}
-            if r['center'] is not None and np.isfinite(r['center'][i]).all():
+            if (r.get('center') is not None and i < len(r['center'])
+                    and np.isfinite(r['center'][i]).all()):
                 row['center'] = [round(float(v), 3) for v in r['center'][i]]
-                row['dims'] = [round(float(v), 3) for v in r['dims'][i]]
-                row['rot'] = euler_deg(r['R'][i])
-                row['heading'] = heading_deg(r['R'][i])
+                if (r.get('dims') is not None and i < len(r['dims'])
+                        and np.isfinite(r['dims'][i]).all()):
+                    row['dims'] = [round(float(v), 3) for v in r['dims'][i]]
+                if (r.get('R') is not None and i < len(r['R'])
+                        and np.isfinite(r['R'][i]).all()):
+                    row['rot'] = euler_deg(r['R'][i])
+                    row['heading'] = heading_deg(r['R'][i])
             if r.get('masks') is not None and i < len(r['masks']):
                 row['mask_px'] = int(np.asarray(r['masks'][i]).sum())
             rows.append(row)
@@ -320,7 +325,11 @@ def build_tracks_payload(results, labels, boxes, K, fps, source):
             'index': i,
             'prompt_box': {
                 'box_xyxy': [float(v) for v in boxes[i]],
-                'score': float(first['score'][i]) if first is not None and i < len(first['score']) else None,
+                'score': (
+                    float(first['score'][i])
+                    if first is not None and i < len(first['score']) and np.isfinite(float(first['score'][i]))
+                    else None
+                ),
                 'prompt': labels[i] if i < len(labels) else 'object',
                 'center_m': vec(first['center'][i]) if first is not None and first.get('center') is not None else None,
                 'dims_m': vec(first['dims'][i]) if first is not None and first.get('dims') is not None else None,
@@ -367,7 +376,20 @@ def jpeg_bytes(frame_rgb, quality=88):
 
 def decode_jpeg(data):
     from PIL import Image
-    return np.asarray(Image.open(io.BytesIO(data)).convert('RGB'))
+    with Image.open(io.BytesIO(data)) as im:
+        return np.asarray(im.convert('RGB'))
+
+
+def _valid_box(raw_box):
+    if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+        return None
+    try:
+        vals = [float(v) for v in raw_box]
+    except (TypeError, ValueError):
+        return None
+    if not all(np.isfinite(vals)):
+        return None
+    return vals
 
 
 # ----------------------------------------------------------------------------------------------- app
@@ -435,7 +457,11 @@ async def upload_clip(file: UploadFile):
     cid = uuid.uuid4().hex[:12]
     cdir = RUNS / f'clip-{cid}'
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
-    raw = cdir / f'input{Path(file.filename or "clip.mp4").suffix or ".mp4"}'
+    import shutil
+    suffix = Path(file.filename or 'clip.mp4').suffix
+    if not re.fullmatch(r'\.[A-Za-z0-9]{1,8}', suffix):
+        suffix = '.mp4'
+    raw = cdir / f'input{suffix}'
     # Stream the upload in chunks under a size cap: buffering the
     # whole file in memory first let one request exhaust the server.
     size = 0
@@ -451,19 +477,26 @@ async def upload_clip(file: UploadFile):
                 break
             handle.write(chunk)
     if too_large:
-        raw.unlink(missing_ok=True)
+        shutil.rmtree(cdir, ignore_errors=True)
         return JSONResponse(
             {'error': f'upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit'},
             status_code=413)
+    def _decode_and_save():
+        frames_local, out_fps_local = read_video(str(raw), UPLOAD_FPS, UPLOAD_MAX_FRAMES, return_fps=True)
+        if not frames_local:
+            return frames_local, out_fps_local
+        from PIL import Image
+        for i, f in enumerate(frames_local):
+            Image.fromarray(f).save(cdir / 'frames' / f'{i:04d}.jpg', quality=90)
+        return frames_local, out_fps_local
     try:
-        frames, out_fps = read_video(str(raw), UPLOAD_FPS, UPLOAD_MAX_FRAMES, return_fps=True)
+        frames, out_fps = await asyncio.to_thread(_decode_and_save)
     except Exception as exc:  # noqa: BLE001
+        shutil.rmtree(cdir, ignore_errors=True)
         return JSONResponse({'error': f'could not decode video: {exc}'}, status_code=400)
     if not frames:
+        shutil.rmtree(cdir, ignore_errors=True)
         return JSONResponse({'error': 'video contained no frames'}, status_code=400)
-    from PIL import Image
-    for i, f in enumerate(frames):
-        Image.fromarray(f).save(cdir / 'frames' / f'{i:04d}.jpg', quality=90)
     h, w = frames[0].shape[:2]
     CLIPS[cid] = {'dir': cdir, 'n': len(frames), 'fps': float(out_fps), 'w': w, 'h': h}
     say(f'clip {cid}: {len(frames)} frames at {out_fps:.1f} fps, {w}x{h}')
@@ -472,8 +505,11 @@ async def upload_clip(file: UploadFile):
 
 def _clip_frames(clip):
     from PIL import Image
-    return [np.asarray(Image.open(clip['dir'] / 'frames' / f'{i:04d}.jpg').convert('RGB'))
-            for i in range(clip['n'])]
+    out = []
+    for i in range(clip['n']):
+        with Image.open(clip['dir'] / 'frames' / f'{i:04d}.jpg') as im:
+            out.append(np.asarray(im.convert('RGB')))
+    return out
 
 
 @app.get('/api/clips/{cid}/first.jpg')
@@ -504,10 +540,15 @@ def clip_detect(cid: str, body: DetectBody):
         item = {'box': [round(float(v), 1) for v in boxes[i]],
                 'score': round(det_score, 3) if np.isfinite(det_score) else None}
         if det.get('center') is not None:
-            item['center'] = [round(float(v), 3) for v in np.asarray(det['center'])[i]]
-            item['dims'] = [round(float(v), 3) for v in np.asarray(det['dims'])[i]]
+            c_arr = np.asarray(det['center'])[i]
+            if np.isfinite(c_arr).all():
+                item['center'] = [round(float(v), 3) for v in c_arr]
+        if det.get('dims') is not None:
+            d_arr = np.asarray(det['dims'])[i]
+            if np.isfinite(d_arr).all():
+                item['dims'] = [round(float(v), 3) for v in d_arr]
         out.append(item)
-    out.sort(key=lambda d: -d['score'])
+    out.sort(key=lambda d: -(d['score'] if d['score'] is not None else -1.0))
     say(f'clip {cid} detect "{body.text}": {len(out)} box(es)')
     return {'detections': out}
 
@@ -521,11 +562,17 @@ def clip_track(cid: str, body: TrackBody):
         return JSONResponse({'error': 'unknown clip'}, status_code=404)
     if not body.boxes:
         return JSONResponse({'error': 'no prompt boxes'}, status_code=400)
+    clean_boxes = []
+    for raw_box in body.boxes:
+        box = _valid_box(raw_box)
+        if box is None:
+            return JSONResponse({'error': 'each prompt box must be 4 finite numbers'}, status_code=400)
+        clean_boxes.append(box)
     jid = uuid.uuid4().hex[:12]
     labels = [body.labels[i] if i < len(body.labels) and body.labels[i] else 'object'
-              for i in range(len(body.boxes))]
+              for i in range(len(clean_boxes))]
     JOBS[jid] = {'state': 'running', 'progress': 0.0, 'message': 'starting'}
-    threading.Thread(target=_run_track_job, args=(jid, cid, body.boxes, labels), daemon=True).start()
+    threading.Thread(target=_run_track_job, args=(jid, cid, clean_boxes, labels), daemon=True).start()
     return {'job_id': jid}
 
 
@@ -559,7 +606,7 @@ def _run_track_job(jid, cid, boxes, labels):
         payload = {'model': PROVENANCE, 'K': K.tolist(), 'fps': clip['fps'],
                    'convention': 'OpenCV camera, metres; dims = W,H,L; rot = yaw,pitch,roll degrees (approx)',
                    'predictions': rows}
-        (out_dir / 'predictions.json').write_text(json.dumps(payload, indent=1))
+        (out_dir / 'predictions.json').write_text(json.dumps(payload, indent=1, allow_nan=False))
         tracks_payload = build_tracks_payload(results, labels, boxes, K, clip['fps'],
                                               'wildtrack3d-live upload')
         (out_dir / 'tracks.json').write_text(json.dumps(tracks_payload, indent=2, allow_nan=False))
@@ -637,8 +684,21 @@ def _process_chunk(frames, box, K, labels):
         jpeg_bytes(colourise_depth(r['depth'])) if r.get('depth') is not None else None
         for r in results
     ]
-    rows = result_rows(results, labels)
-    records = [frame_record(r, 0, -1, '') for r in results]
+    per_frame_rows = []
+    records = []
+    label = labels[0] if labels else 'object'
+    for t, r in enumerate(results):
+        if len(r.get('score', ())) > 0:
+            per_frame_rows.append(result_rows([r], labels, start_frame=t)[0])
+            records.append(frame_record(r, 0, -1, ''))
+        else:
+            per_frame_rows.append({'frame': t, 'object': 1, 'label': label, 'score': None})
+            records.append({
+                'frame_index': -1, 'image': '', 'score': None,
+                'center_m': None, 'dims_m': None, 'rotation': None,
+                'yaw_pitch_roll_deg': None, 'mask_px': None,
+            })
+    rows = per_frame_rows
     next_box = box
     if not results:
         return rows, jpegs, depth_jpegs, records, next_box, took
@@ -673,9 +733,9 @@ async def live_ws(ws: WebSocket):
     sess = {'box': None, 'K': None, 'labels': ['object'], 'buffer': [], 'next_frame': 0,
             'rows': [], 'started': False, 'chunks': 0, 'track_records': [],
             'client_stats': {}}
-    chunk_log = open(sdir / 'session.jsonl', 'a', encoding='utf-8')
+    chunk_log = None
     say(f'live session {sid} connected')
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     async def flush_chunk(final=False):
         frames = [f for _, f in sess['buffer']]
@@ -695,7 +755,7 @@ async def live_ws(ws: WebSocket):
             'first_seq': seqs[0] if seqs else None, 'last_seq': seqs[-1] if seqs else None,
         }, allow_nan=False) + '\n')
         chunk_log.flush()
-        for k, (seq, row, jpg) in enumerate(zip(seqs, [r for r in rows if r['object'] == 1], jpegs)):
+        for k, (seq, row, jpg) in enumerate(zip(seqs, rows, jpegs)):
             row = dict(row)
             row['frame'] = seq
             sess['rows'].append(row)
@@ -718,6 +778,7 @@ async def live_ws(ws: WebSocket):
         # inside the try: if the ready send fails, the finally block
         # still closes the chunk log, evicts the session, and returns
         # the counter instead of leaking all three.
+        chunk_log = open(sdir / 'session.jsonl', 'a', encoding='utf-8')
         LIVE[sid] = sess
         STATE['live_sessions'] += 1
         await ws.send_json({'type': 'ready', 'session': sid, 'chunk_frames': CHUNK_FRAMES,
@@ -746,10 +807,14 @@ async def live_ws(ws: WebSocket):
                     out.sort(key=lambda d: -(d['score'] if d['score'] is not None else -1.0))
                     await ws.send_json({'type': 'detect_result', 'detections': out})
                 elif kind == 'start':
-                    sess['box'] = [float(v) for v in data['box']]
-                    sess['initial_box'] = list(sess['box'])
+                    box = _valid_box(data.get('box'))
+                    if box is None:
+                        await ws.send_json({'type': 'error', 'message': 'invalid prompt box'})
+                        continue
+                    sess['box'] = box
+                    sess['initial_box'] = list(box)
                     if data.get('label'):
-                        sess['labels'] = [data['label']]
+                        sess['labels'] = [str(data['label'])]
                     sess['started'] = True
                     say(f'live {sid} started, box {sess["box"]}')
                     await ws.send_json({'type': 'started'})
@@ -764,8 +829,9 @@ async def live_ws(ws: WebSocket):
                 if not sess['started'] or sess['box'] is None:
                     continue
                 frame = decode_jpeg(msg['bytes'])
-                if sess['K'] is None:
-                    h, w = frame.shape[:2]
+                h, w = frame.shape[:2]
+                if sess['K'] is None or sess.get('frame_hw') != (h, w):
+                    sess['frame_hw'] = (h, w)
                     sess['K'] = default_intrinsics(h, w)
                 sess['buffer'].append((sess['next_frame'], frame))
                 sess['next_frame'] += 1
@@ -776,17 +842,18 @@ async def live_ws(ws: WebSocket):
     except Exception as exc:  # noqa: BLE001
         say(f'live {sid} error: {exc}')
     finally:
-        try:
-            chunk_log.write(json.dumps({'session_end': True, 'frames_received': sess['next_frame'],
-                                        'chunks': sess['chunks'], **sess['client_stats']},
-                                       allow_nan=False) + '\n')
-            chunk_log.close()
-        except Exception:
-            pass
+        if chunk_log is not None:
+            try:
+                chunk_log.write(json.dumps({'session_end': True, 'frames_received': sess['next_frame'],
+                                            'chunks': sess['chunks'], **sess['client_stats']},
+                                           allow_nan=False) + '\n')
+                chunk_log.close()
+            except Exception:
+                pass
         if LIVE.pop(sid, None) is not None:
             STATE['live_sessions'] = max(0, STATE['live_sessions'] - 1)
         STATE['chunk_state'] = 'idle'
-        _finish_live_session(sid, sess, sdir)
+        await loop.run_in_executor(None, _finish_live_session, sid, sess, sdir)
         say(f'live session {sid} ended: {sess["next_frame"]} frames, {sess["chunks"]} chunks')
         try:
             await ws.send_json({'type': 'stopped', 'session': sid, 'frames': sess['next_frame']})
@@ -800,7 +867,7 @@ def _finish_live_session(sid, sess, sdir):
         payload = {'model': PROVENANCE, 'fps': LIVE_FPS,
                    'convention': 'OpenCV camera, metres; dims = W,H,L; rot = yaw,pitch,roll degrees (approx)',
                    'predictions': sess['rows']}
-        (sdir / 'data.json').write_text(json.dumps(payload, indent=1))
+        (sdir / 'data.json').write_text(json.dumps(payload, indent=1, allow_nan=False))
         if sess.get('track_records'):
             first = sess['track_records'][0]
             tracks_payload = {

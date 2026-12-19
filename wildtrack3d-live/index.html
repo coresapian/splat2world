@@ -394,23 +394,36 @@ $('up-track').onclick = async () => {
   if (!res.ok) { $('up-progress').textContent = 'Track failed: ' + (data.error || res.status); return; }
   const jid = data.job_id;
   const timer = setInterval(async () => {
-    const job = await (await fetch(`/api/jobs/${jid}`)).json();
-    $('up-progress').textContent = job.state === 'running'
-      ? `Tracking… ${Math.round((job.progress || 0) * 100)}% (${job.message || ''})` : job.message;
-    if (job.state === 'done') {
+    try {
+      const r = await fetch(`/api/jobs/${jid}`);
+      if (!r.ok) {
+        clearInterval(timer);
+        $('up-progress').textContent = `Tracking status error (HTTP ${r.status})`;
+        $('up-track').disabled = false;
+        return;
+      }
+      const job = await r.json();
+      $('up-progress').textContent = job.state === 'running'
+        ? `Tracking… ${Math.round((job.progress || 0) * 100)}% (${job.message || ''})` : job.message;
+      if (job.state === 'done') {
+        clearInterval(timer);
+        state.upRows = job.rows;
+        addRows(job.rows, false);
+        const v = $('up-video');
+        v.src = `/api/clips/${state.clip.clip_id}/tracked.mp4`;
+        v.style.display = '';
+        $('up-dl-video').href = v.src; $('up-dl-json').href = `/api/clips/${state.clip.clip_id}/predictions.json`;
+        $('up-dl-tracks').href = `/api/clips/${state.clip.clip_id}/tracks.json`;
+        $('up-dl-depth').href = `/api/clips/${state.clip.clip_id}/depth.mp4`;
+        $('up-downloads').style.display = '';
+        $('up-track').disabled = false;
+      } else if (job.state === 'error') {
+        clearInterval(timer); $('up-track').disabled = false;
+      }
+    } catch (err) {
       clearInterval(timer);
-      state.upRows = job.rows;
-      addRows(job.rows, false);
-      const v = $('up-video');
-      v.src = `/api/clips/${state.clip.clip_id}/tracked.mp4`;
-      v.style.display = '';
-      $('up-dl-video').href = v.src; $('up-dl-json').href = `/api/clips/${state.clip.clip_id}/predictions.json`;
-      $('up-dl-tracks').href = `/api/clips/${state.clip.clip_id}/tracks.json`;
-      $('up-dl-depth').href = `/api/clips/${state.clip.clip_id}/depth.mp4`;
-      $('up-downloads').style.display = '';
+      $('up-progress').textContent = 'Tracking poll failed: ' + err.message;
       $('up-track').disabled = false;
-    } else if (job.state === 'error') {
-      clearInterval(timer); $('up-track').disabled = false;
     }
   }, 800);
 };
@@ -484,6 +497,9 @@ $('lv-camera-select').addEventListener('change', () => {
   if (state.stream) $('lv-camera').click();  // restart the stream on the newly picked camera
 });
 function connectWs() {
+  if (state.ws && state.ws.readyState <= 1) {
+    try { state.ws.close(); } catch (e) { /* ignore */ }
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   state.ws = new WebSocket(`${proto}//${location.host}/ws/live`);
   state.ws.binaryType = 'arraybuffer';
@@ -565,8 +581,8 @@ $('lv-stop').onclick = () => {
   if (state.ws && state.ws.readyState === 1) state.ws.send(JSON.stringify(
     {type: 'stop', frames_sent: state.framesSent || 0, frames_dropped: state.framesDropped || 0}));
   if (state.stream) { state.stream.getTracks().forEach(t => t.stop()); state.stream = null; }
-  $('lv-stop').disabled = true; $('lv-start').disabled = !state.lvBox;
-  $('lv-state').textContent = 'Stopping… the last chunk is finished on the server, then downloads appear.';
+  $('lv-stop').disabled = true; $('lv-start').disabled = true;
+  $('lv-state').textContent = 'Stopping… the last chunk is finished on the server, then downloads appear. Click Start camera for a new session.';
 };
 drawBev();
 </script>

@@ -29,6 +29,7 @@ if [ ! -f "$TLS_DIR/cert.pem" ]; then
     -subj "/CN=ai-gpu-2.tail661a9e.ts.net" \
     -addext "subjectAltName=DNS:ai-gpu-2.tail661a9e.ts.net,DNS:localhost,IP:100.94.7.28,IP:192.168.0.155,IP:127.0.0.1" \
     2>/dev/null
+  chmod 600 "$TLS_DIR/key.pem"
 fi
 
 cd "$APP"

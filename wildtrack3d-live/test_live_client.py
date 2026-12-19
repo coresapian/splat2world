@@ -76,7 +76,7 @@ async def main():
             recv_task.cancel()
         took = time.time() - t0
     ok = len(annotated) == len(frames) and len(results) == len(frames)
-    scores = [r['row']['score'] for r in results]
+    scores = [r['row']['score'] for r in results if r['row'].get('score') is not None]
     summary = {
         'frames_sent': len(frames), 'annotated_back': len(annotated), 'rows_back': len(results),
         'score_min': min(scores) if scores else None, 'score_mean': (sum(scores) / len(scores)) if scores else None,
