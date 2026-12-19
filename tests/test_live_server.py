@@ -9,9 +9,11 @@ are unavailable (the pure unit-test environment), these tests skip.
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -27,8 +29,10 @@ SERVER_PATH = (
 
 
 def _load_server():
-    os.environ.setdefault(
-        "WT3D_RUNS", tempfile.mkdtemp(prefix="wt3d-live-test-runs-"))
+    if "WT3D_RUNS" not in os.environ:
+        runs_dir = tempfile.mkdtemp(prefix="wt3d-live-test-runs-")
+        atexit.register(shutil.rmtree, runs_dir, ignore_errors=True)
+        os.environ["WT3D_RUNS"] = runs_dir
     spec = importlib.util.spec_from_file_location("wt3d_live_server",
                                                   SERVER_PATH)
     module = importlib.util.module_from_spec(spec)
@@ -38,7 +42,14 @@ def _load_server():
 
 try:
     server = _load_server()
-except Exception:  # FastAPI / python-multipart unavailable here
+except ImportError:  # FastAPI / python-multipart unavailable here
+    server = None
+except RuntimeError as error:
+    # FastAPI raises RuntimeError (not ImportError) at route registration
+    # when python-multipart is missing; any other RuntimeError from the
+    # server module is a real bug and must fail loudly, not skip.
+    if "python-multipart" not in str(error):
+        raise
     server = None
 
 pytestmark = pytest.mark.skipif(
@@ -80,7 +91,7 @@ def test_valid_box_accepts_only_four_finite_numbers():
     assert server._valid_box(None) is None
 
 
-def test_clip_detect_survives_none_scores(monkeypatch):
+def test_clip_detect_survives_none_scores(monkeypatch, tmp_path):
     class FakeModel:
         def detect(self, frame, K, texts=None, score_threshold=0.3):
             return {
@@ -102,7 +113,7 @@ def test_clip_detect_survives_none_scores(monkeypatch):
     monkeypatch.setattr(server, "MODEL", FakeModel())
     monkeypatch.setattr(server, "MODEL_LOCK", __import__("threading").Lock())
     monkeypatch.setitem(server.CLIPS, "clipx",
-                        {"dir": Path(tempfile.mkdtemp()), "n": 1,
+                        {"dir": tmp_path, "n": 1,
                          "fps": 2.0, "w": 8, "h": 6})
     monkeypatch.setattr(
         server, "_clip_frames",
@@ -112,5 +123,6 @@ def test_clip_detect_survives_none_scores(monkeypatch):
     json.dumps(detections, allow_nan=False)
     assert detections[0]["score"] == 0.75   # finite score sorts first
     assert detections[1]["score"] is None   # NaN score last, no TypeError
-    assert "dims" not in detections[0] or detections[0].get("dims")
+    assert detections[0]["dims"] == [1.0, 1.0, 1.0]  # finite row keeps dims
+    assert "dims" not in detections[1]      # NaN dims stripped from NaN row
     assert "center" in detections[1]        # finite centre kept on NaN row
