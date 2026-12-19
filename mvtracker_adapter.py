@@ -59,12 +59,78 @@ from pathlib import Path
 
 import numpy as np
 
-import gausscam
+
+def _cam_from_world_matrix(image):
+    """World-to-camera matrix for one pycolmap image, across API shapes.
+
+    pycolmap changed cam_from_world between a method and a property
+    across 3.x releases, and Rigid3d.matrix has the same variance in
+    some builds. Accept either shape at both levels instead of
+    assuming one release's spelling. Same helper as tsdf_mesh.py.
+    """
+    transform = image.cam_from_world
+    if callable(transform):
+        transform = transform()
+    matrix = transform.matrix
+    if callable(matrix):
+        matrix = matrix()
+    result = np.asarray(matrix, dtype=np.float64)
+    if result.shape == (4, 4):
+        return result
+    if result.shape == (3, 4):
+        padded = np.eye(4, dtype=np.float64)
+        padded[:3, :4] = result
+        return padded
+    raise ValueError(
+        f"cam_from_world matrix must be (3, 4) or (4, 4), "
+        f"got shape {result.shape}"
+    )
 
 
-# Extracted 2026-12-07 into splat-packages (gausscam 0.1.0);
-# alias keeps the old name and contract working unchanged.
-load_colmap_cameras = gausscam.read_colmap_cameras_extr
+def load_colmap_cameras(scene_dir):
+    """COLMAP cameras + poses from a sparse model directory.
+
+    Returns a list of dicts with the image name, the intrinsic
+    matrix K, and the world-to-camera transform as a 3x4 "extr"
+    array, in image name order. Local implementation: the previous
+    gausscam alias made this whole module unimportable wherever
+    the optional gausscam package was absent, including for its
+    pure functions.
+    """
+    import pycolmap
+
+    sparse = Path(scene_dir)
+    if not (sparse / "cameras.bin").exists():
+        for candidate in (sparse / "sparse" / "0", sparse / "0",
+                          sparse / "sparse"):
+            if candidate.is_dir():
+                sparse = candidate
+                break
+    reconstruction = pycolmap.Reconstruction(str(sparse))
+    cameras = []
+    for image in reconstruction.images.values():
+        camera = image.camera
+        if camera.model.name != "PINHOLE":
+            raise ValueError(
+                f"camera {camera.camera_id} is {camera.model.name}, "
+                "expected PINHOLE (run COLMAP image_undistorter first)"
+            )
+        fx, fy, cx, cy = camera.params
+        K = np.array(
+            [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        cameras.append(
+            {
+                "name": image.name,
+                "K": K,
+                "extr": _cam_from_world_matrix(image)[:3, :4].copy(),
+            }
+        )
+    cameras.sort(key=lambda cam: cam["name"])
+    if not cameras:
+        raise ValueError(f"no images in COLMAP reconstruction at {sparse}")
+    return cameras
 
 
 def camera_centers(extrs: np.ndarray) -> np.ndarray:
@@ -96,6 +162,35 @@ def apply_scale(depths, extrs, query_points, scale: float):
         query_points = query_points.copy()
         query_points[:, 1:] *= np.float32(scale)
     return depths, extrs, query_points
+
+
+def grid_query_points(intrs, extrs, image_shape, frame=0, count=384):
+    """Placeholder query points on a pixel grid at unit depth.
+
+    Used only for the --allow-zero-depth dry structural check, where
+    every depth is zero by construction and sample_query_points has
+    nothing to unproject: points sit one unit in front of each
+    camera on an even pixel grid, so the bundle shape and the
+    validation still exercise the real code paths.
+    """
+    H, W = image_shape
+    per_view = max(1, count // max(1, intrs.shape[0]))
+    side = int(np.ceil(np.sqrt(per_view)))
+    xs = np.linspace(0, W - 1, side + 2)[1:-1]
+    ys = np.linspace(0, H - 1, side + 2)[1:-1]
+    points = []
+    for v in range(intrs.shape[0]):
+        Kinv = np.linalg.inv(intrs[v, frame].astype(np.float64))
+        extr4 = np.eye(4, dtype=np.float64)
+        extr4[:3, :] = extrs[v, frame]
+        cam_to_world = np.linalg.inv(extr4)
+        for y in ys:
+            for x in xs:
+                cam = Kinv @ np.array([x, y, 1.0])
+                world = (cam_to_world @ np.concatenate([cam, [1.0]]))[:3]
+                points.append(
+                    [float(frame), world[0], world[1], world[2]])
+    return np.asarray(points[:count], dtype=np.float32)
 
 
 def sample_query_points(depths, intrs, extrs, frame=0, count=384, seed=72):
@@ -168,12 +263,25 @@ def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero
         if img is None or img.shape[:2] != (H, W):
             raise ValueError(f"bad or mismatched image {r['image']}")
         rgbs[v, t] = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)
-        cam = cameras_by_name[Path(r["image"]).name]
+        # Match the camera by the manifest's full relative image
+        # path: a basename match collides when two cameras share
+        # file names (cam0/0001.jpg and cam1/0001.jpg).
+        cam = cameras_by_name.get(r["image"])
+        if cam is None:
+            raise ValueError(
+                f"no COLMAP camera for manifest image {r['image']!r}")
         intrs[v, t] = cam["K"]
         extrs[v, t] = cam["extr"]
         if r["depth"]:
-            d = np.load(depth_dir / r["depth"]) if r["depth"].endswith(".npy") else cv2.imread(
-                str(depth_dir / r["depth"]), cv2.IMREAD_UNCHANGED).astype(np.float32)
+            if r["depth"].endswith(".npy"):
+                d = np.load(depth_dir / r["depth"])
+            else:
+                raw = cv2.imread(
+                    str(depth_dir / r["depth"]), cv2.IMREAD_UNCHANGED)
+                if raw is None:
+                    raise ValueError(
+                        f"cannot read depth file {r['depth']}")
+                d = raw.astype(np.float32)
             if d.shape != (H, W):
                 raise ValueError(f"depth shape {d.shape} != image {(H, W)} for {r['depth']}")
             depths[v, t, 0] = d
@@ -230,7 +338,16 @@ def main():
     scale = 1.0
     if not args.no_normalize:
         scale = normalization_scale(extrs, args.target_radius)
-    qp = sample_query_points(depths, intrs, extrs, count=args.num_queries)
+    if np.any(depths > 0):
+        qp = sample_query_points(depths, intrs, extrs, count=args.num_queries)
+    elif args.allow_zero_depth:
+        # Dry structural check: no depth anywhere, so there is
+        # nothing to sample from. Grid placeholders keep the bundle
+        # shape honest instead of crashing the flag's only use case.
+        qp = grid_query_points(
+            intrs, extrs, rgbs.shape[-2:], count=args.num_queries)
+    else:
+        qp = sample_query_points(depths, intrs, extrs, count=args.num_queries)
     depths, extrs, qp = apply_scale(depths, extrs, qp, scale)
 
     report = validate_bundle(rgbs, depths, intrs, extrs, qp)

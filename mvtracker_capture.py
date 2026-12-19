@@ -62,6 +62,7 @@ time: which frame of which camera belongs to which output instant.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -106,10 +107,14 @@ def detect_flash_frame(brightness: np.ndarray) -> tuple[int, float]:
 def _write_outputs(out_dir: Path, rows, report):
     out_dir.mkdir(parents=True, exist_ok=True)
     manifest = out_dir / "manifest.csv"
-    with open(manifest, "w") as f:
-        f.write("frame,view,image,depth\n")
+    # Written with the csv module: image paths are full filesystem
+    # paths, and a comma in any directory name would silently shift
+    # the columns of a hand-joined line.
+    with open(manifest, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["frame", "view", "image", "depth"])
         for frame, view, image in rows:
-            f.write(f"{frame},{view},{image},\n")
+            writer.writerow([frame, view, image, ""])
     report_path = out_dir / "alignment_report.json"
     report_path.write_text(json.dumps(report, indent=2) + "\n")
     print(f"[capture] manifest: {manifest} ({len(rows)} rows)")
@@ -149,6 +154,11 @@ def simultaneous(feed_dirs: list[Path], out_dir: Path,
             sync_source = "sync flash"
     if len(offsets) != len(feeds):
         raise ValueError("offsets must match the number of feeds")
+    if any(o < 0 for o in offsets):
+        raise ValueError(
+            f"offsets must be zero or positive, got {offsets}: a "
+            "negative offset would index frames from the end of a "
+            "feed and silently misalign the views")
 
     usable = min(counts[v] - offsets[v] for v in range(len(feeds)))
     if usable <= 0:

@@ -113,6 +113,7 @@ def build_metadata(
     timings: dict[str, float],
     ply_bytes: int,
     spz_bytes: int | None,
+    rad_bytes: int | None = None,
 ) -> dict:
     return {
         "scene_name": scene_name,
@@ -134,6 +135,11 @@ def build_metadata(
                 if spz_bytes is not None
                 else {}
             ),
+            **(
+                {"web/scene.rad": {"bytes": rad_bytes, "role": "streamed RAD copy"}}
+                if rad_bytes is not None
+                else {}
+            ),
             "interpolation.mp4": {"role": "rendered interpolation video"},
             "spiral.mp4": {"role": "rendered spiral video"},
         },
@@ -147,6 +153,7 @@ def run(
     fourk4world_dir: Path,
     python: Path,
     splat_transform: Path | None = None,
+    rad_builder: Path | None = None,
     fov_mode: str = "none",
     iterations: int = 0,
     scene_name: str | None = None,
@@ -159,6 +166,8 @@ def run(
     _require_file(python, "4K4World environment Python")
     if splat_transform is not None:
         _require_file(splat_transform, "splat-transform")
+    if rad_builder is not None:
+        _require_file(rad_builder, "RAD builder")
 
     scene_name = scene_name or input_dir.name
     raw_output = output_dir / "_4k4world_raw"
@@ -179,13 +188,23 @@ def run(
 
     raw_ply = _require_file(raw_output / "gaussians.ply", "4K4World gaussians.ply")
     gaussians = count_gaussians(raw_ply)
-    if gaussians > RAD_GAUSSIAN_THRESHOLD and splat_transform is None:
-        raise RuntimeError(
-            f"scene has {gaussians} Gaussians (> {RAD_GAUSSIAN_THRESHOLD}): "
-            "the viewer delivery rule requires a streamed RAD copy in "
-            "addition to SPZ; supply --splat-transform and build it "
-            "rather than shipping SPZ alone"
-        )
+    if gaussians > RAD_GAUSSIAN_THRESHOLD:
+        # Over the threshold the delivery rule needs BOTH web copies.
+        # Supplying only --splat-transform used to satisfy this check
+        # while the RAD copy was never built, shipping SPZ alone.
+        missing = []
+        if splat_transform is None:
+            missing.append("--splat-transform (for web/scene.spz)")
+        if rad_builder is None:
+            missing.append("--rad-builder (for web/scene.rad)")
+        if missing:
+            raise RuntimeError(
+                f"scene has {gaussians} Gaussians "
+                f"(> {RAD_GAUSSIAN_THRESHOLD}): the viewer delivery "
+                "rule requires a streamed RAD copy in addition to "
+                "SPZ; supply " + " and ".join(missing) +
+                " rather than shipping SPZ alone"
+            )
 
     visuals = output_dir / "visuals"
     web = output_dir / "web"
@@ -197,12 +216,17 @@ def run(
                      output_dir / video)
 
     spz_bytes: int | None = None
+    rad_bytes: int | None = None
     if splat_transform is not None:
         web.mkdir(parents=True, exist_ok=True)
         spz = web / "scene.spz"
         _run([str(splat_transform), "-w", str(scene_ply), str(spz)],
              "splat-transform SPZ")
         spz_bytes = _require_file(spz, "scene.spz").stat().st_size
+        if gaussians > RAD_GAUSSIAN_THRESHOLD:
+            rad = web / "scene.rad"
+            _run([str(rad_builder), str(spz), str(rad)], "RAD build")
+            rad_bytes = _require_file(rad, "scene.rad").stat().st_size
 
     metadata = build_metadata(
         scene_name=scene_name,
@@ -214,6 +238,7 @@ def run(
         timings=timings,
         ply_bytes=scene_ply.stat().st_size,
         spz_bytes=spz_bytes,
+        rad_bytes=rad_bytes,
     )
     (output_dir / "metadata.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
@@ -234,6 +259,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Python of the 4K4World conda environment")
     parser.add_argument("--splat-transform", type=Path, default=None,
                         help="splat-transform executable for web/scene.spz")
+    parser.add_argument("--rad-builder", type=Path, default=None,
+                        help="RAD builder executable (takes the SPZ path "
+                             "then the RAD path); required for scenes "
+                             "over 2,000,000 Gaussians")
     parser.add_argument("--fov-mode", default="none",
                         choices=["none", "expand", "folded", "three-base"],
                         help="default 'none': 'three-base' ran out of "
@@ -249,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         fourk4world_dir=args.fourk4world_dir,
         python=args.python,
         splat_transform=args.splat_transform,
+        rad_builder=args.rad_builder,
         fov_mode=args.fov_mode,
         iterations=args.iterations,
         scene_name=args.scene_name,

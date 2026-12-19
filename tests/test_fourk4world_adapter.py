@@ -127,3 +127,50 @@ def test_end_to_end_fake_checkout(tmp_path: Path) -> None:
     assert metadata["front_end"]["rad_required"] is False
     on_disk = json.loads((output / "metadata.json").read_text())
     assert on_disk == metadata
+
+
+def _fake_transform(tmp_path: Path) -> Path:
+    fake = tmp_path / "splat-transform"
+    fake.write_text("#!/bin/sh\ncp \"$2\" \"$3\"\n", encoding="utf-8")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return fake
+
+
+def _fake_rad_builder(tmp_path: Path) -> Path:
+    fake = tmp_path / "rad-builder"
+    fake.write_text("#!/bin/sh\ncp \"$1\" \"$2\"\n", encoding="utf-8")
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    return fake
+
+
+def test_over_threshold_with_only_splat_transform_raises(tmp_path: Path) -> None:
+    # Finding 12: supplying --splat-transform alone used to satisfy
+    # the over-threshold check while no RAD copy was ever built.
+    checkout = _fake_checkout(tmp_path)
+    _install_fake_infer(checkout, vertices=2_000_001)
+    with pytest.raises(RuntimeError, match="RAD"):
+        adapter.run(
+            input_dir=_images(tmp_path / "in"),
+            output_dir=tmp_path / "out",
+            fourk4world_dir=checkout,
+            python=Path(sys.executable),
+            splat_transform=_fake_transform(tmp_path),
+        )
+
+
+def test_over_threshold_with_rad_builder_builds_rad(tmp_path: Path) -> None:
+    checkout = _fake_checkout(tmp_path)
+    _install_fake_infer(checkout, vertices=2_000_001)
+    output = tmp_path / "out"
+    metadata = adapter.run(
+        input_dir=_images(tmp_path / "in"),
+        output_dir=output,
+        fourk4world_dir=checkout,
+        python=Path(sys.executable),
+        splat_transform=_fake_transform(tmp_path),
+        rad_builder=_fake_rad_builder(tmp_path),
+    )
+    assert (output / "web" / "scene.spz").is_file()
+    assert (output / "web" / "scene.rad").is_file()
+    assert metadata["front_end"]["rad_required"] is True
+    assert metadata["outputs"]["web/scene.rad"]["bytes"] > 0
