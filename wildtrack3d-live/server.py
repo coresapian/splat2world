@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -45,6 +46,18 @@ CHUNK_FRAMES = int(os.environ.get('WT3D_CHUNK_FRAMES', '8'))
 UPLOAD_FPS = 2.0
 UPLOAD_MAX_FRAMES = 120
 LIVE_FPS = 2.0
+MAX_UPLOAD_BYTES = int(os.environ.get('WT3D_MAX_UPLOAD_MB', '512')) * 1024 * 1024
+
+# Session ids are server-generated hex, but the download routes take
+# the id from the URL: anything outside this shape is rejected
+# before it can reach a filesystem path or a download filename.
+_SESSION_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def _live_session_dir(sid: str):
+    if not sid or not _SESSION_ID.match(sid):
+        return None
+    return RUNS / f'live-{sid}'
 
 # ----------------------------------------------------------------------------------------------- logging
 LOG_LINES: deque = deque(maxlen=200)
@@ -242,8 +255,9 @@ def result_rows(results, labels, start_frame=0):
     for t, r in enumerate(results):
         n = len(r['score'])
         for i in range(n):
+            score = float(r['score'][i])
             row = {'frame': start_frame + t, 'object': i + 1, 'label': labels[i] if i < len(labels) else 'object',
-                   'score': round(float(r['score'][i]), 4)}
+                   'score': round(score, 4) if np.isfinite(score) else None}
             if r['center'] is not None and np.isfinite(r['center'][i]).all():
                 row['center'] = [round(float(v), 3) for v in r['center'][i]]
                 row['dims'] = [round(float(v), 3) for v in r['dims'][i]]
@@ -422,11 +436,31 @@ async def upload_clip(file: UploadFile):
     cdir = RUNS / f'clip-{cid}'
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
     raw = cdir / f'input{Path(file.filename or "clip.mp4").suffix or ".mp4"}'
-    raw.write_bytes(await file.read())
+    # Stream the upload in chunks under a size cap: buffering the
+    # whole file in memory first let one request exhaust the server.
+    size = 0
+    too_large = False
+    with raw.open('wb') as handle:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                too_large = True
+                break
+            handle.write(chunk)
+    if too_large:
+        raw.unlink(missing_ok=True)
+        return JSONResponse(
+            {'error': f'upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit'},
+            status_code=413)
     try:
         frames, out_fps = read_video(str(raw), UPLOAD_FPS, UPLOAD_MAX_FRAMES, return_fps=True)
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({'error': f'could not decode video: {exc}'}, status_code=400)
+    if not frames:
+        return JSONResponse({'error': 'video contained no frames'}, status_code=400)
     from PIL import Image
     for i, f in enumerate(frames):
         Image.fromarray(f).save(cdir / 'frames' / f'{i:04d}.jpg', quality=90)
@@ -466,7 +500,9 @@ def clip_detect(cid: str, body: DetectBody):
     boxes = np.asarray(det['boxes2d'])
     scores = np.asarray(det['scores'])
     for i in range(len(boxes)):
-        item = {'box': [round(float(v), 1) for v in boxes[i]], 'score': round(float(scores[i]), 3)}
+        det_score = float(scores[i])
+        item = {'box': [round(float(v), 1) for v in boxes[i]],
+                'score': round(det_score, 3) if np.isfinite(det_score) else None}
         if det.get('center') is not None:
             item['center'] = [round(float(v), 3) for v in np.asarray(det['center'])[i]]
             item['dims'] = [round(float(v), 3) for v in np.asarray(det['dims'])[i]]
@@ -604,12 +640,23 @@ def _process_chunk(frames, box, K, labels):
     rows = result_rows(results, labels)
     records = [frame_record(r, 0, -1, '') for r in results]
     next_box = box
+    if not results:
+        return rows, jpegs, depth_jpegs, records, next_box, took
     last = results[-1]
-    if last['masks'] is not None and len(last['masks']) > 0 and float(last['score'][0]) >= 0.3:
+    if (last['masks'] is not None and len(last['masks']) > 0
+            and len(last['score']) > 0
+            and float(last['score'][0]) >= 0.3):
         nb = mask_box(np.asarray(last['masks'][0]))
         if nb is not None:
             next_box = nb
     return rows, jpegs, depth_jpegs, records, next_box, took
+
+
+def _detect_frame(frame, K, text):
+    """One detect call under the model lock; runs in a worker thread
+    so the event loop stays free during GPU inference."""
+    with MODEL_LOCK:
+        return MODEL.detect(frame, K, texts=[text], score_threshold=0.3)
 
 
 @app.websocket('/ws/live')
@@ -627,11 +674,7 @@ async def live_ws(ws: WebSocket):
             'rows': [], 'started': False, 'chunks': 0, 'track_records': [],
             'client_stats': {}}
     chunk_log = open(sdir / 'session.jsonl', 'a', encoding='utf-8')
-    LIVE[sid] = sess
-    STATE['live_sessions'] += 1
     say(f'live session {sid} connected')
-    await ws.send_json({'type': 'ready', 'session': sid, 'chunk_frames': CHUNK_FRAMES,
-                        'note': 'near-live chunked tracking: expect a few seconds of delay'})
     loop = asyncio.get_event_loop()
 
     async def flush_chunk(final=False):
@@ -671,6 +714,14 @@ async def live_ws(ws: WebSocket):
         say(f'live {sid} chunk {sess["chunks"]}: {len(frames)} frames in {took:.1f} s')
 
     try:
+        # Registration, the counter, and the ready send all live
+        # inside the try: if the ready send fails, the finally block
+        # still closes the chunk log, evicts the session, and returns
+        # the counter instead of leaking all three.
+        LIVE[sid] = sess
+        STATE['live_sessions'] += 1
+        await ws.send_json({'type': 'ready', 'session': sid, 'chunk_frames': CHUNK_FRAMES,
+                            'note': 'near-live chunked tracking: expect a few seconds of delay'})
         while True:
             msg = await ws.receive()
             if msg['type'] == 'websocket.disconnect':
@@ -682,14 +733,17 @@ async def live_ws(ws: WebSocket):
                     frame = decode_jpeg(base64.b64decode(data['image_b64']))
                     h, w = frame.shape[:2]
                     sess['K'] = default_intrinsics(h, w)
-                    with MODEL_LOCK:
-                        det = MODEL.detect(frame, sess['K'], texts=[data.get('text', 'object')],
-                                           score_threshold=0.3)
+                    det = await loop.run_in_executor(
+                        None, _detect_frame, frame, sess['K'],
+                        data.get('text', 'object'))
                     boxes = np.asarray(det['boxes2d'])
                     scores = np.asarray(det['scores'])
-                    out = [{'box': [round(float(v), 1) for v in boxes[i]],
-                            'score': round(float(scores[i]), 3)} for i in range(len(boxes))]
-                    out.sort(key=lambda d: -d['score'])
+                    out = []
+                    for i in range(len(boxes)):
+                        det_score = float(scores[i])
+                        out.append({'box': [round(float(v), 1) for v in boxes[i]],
+                                    'score': round(det_score, 3) if np.isfinite(det_score) else None})
+                    out.sort(key=lambda d: -(d['score'] if d['score'] is not None else -1.0))
                     await ws.send_json({'type': 'detect_result', 'detections': out})
                 elif kind == 'start':
                     sess['box'] = [float(v) for v in data['box']]
@@ -729,7 +783,8 @@ async def live_ws(ws: WebSocket):
             chunk_log.close()
         except Exception:
             pass
-        STATE['live_sessions'] = max(0, STATE['live_sessions'] - 1)
+        if LIVE.pop(sid, None) is not None:
+            STATE['live_sessions'] = max(0, STATE['live_sessions'] - 1)
         STATE['chunk_state'] = 'idle'
         _finish_live_session(sid, sess, sdir)
         say(f'live session {sid} ended: {sess["next_frame"]} frames, {sess["chunks"]} chunks')
@@ -787,24 +842,27 @@ def _finish_live_session(sid, sess, sdir):
 
 @app.get('/api/live/{sid}/tracks.json')
 def live_tracks(sid: str):
-    path = RUNS / f'live-{sid}' / 'tracks.json'
-    if not path.exists():
+    sdir = _live_session_dir(sid)
+    path = sdir / 'tracks.json' if sdir else None
+    if not path or not path.exists():
         return JSONResponse({'error': 'no such finished session'}, status_code=404)
     return FileResponse(path, media_type='application/json', filename=f'{sid}-tracks.json')
 
 
 @app.get('/api/live/{sid}/data.json')
 def live_data(sid: str):
-    path = RUNS / f'live-{sid}' / 'data.json'
-    if not path.exists():
+    sdir = _live_session_dir(sid)
+    path = sdir / 'data.json' if sdir else None
+    if not path or not path.exists():
         return JSONResponse({'error': 'no such finished session'}, status_code=404)
     return FileResponse(path, media_type='application/json', filename=f'{sid}-data.json')
 
 
 @app.get('/api/live/{sid}/tracked.mp4')
 def live_video(sid: str):
-    path = RUNS / f'live-{sid}' / 'tracked.mp4'
-    if not path.exists():
+    sdir = _live_session_dir(sid)
+    path = sdir / 'tracked.mp4' if sdir else None
+    if not path or not path.exists():
         return JSONResponse({'error': 'no such finished session'}, status_code=404)
     return FileResponse(path, media_type='video/mp4')
 
