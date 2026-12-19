@@ -110,10 +110,16 @@ def read_png_gray(path: Path) -> np.ndarray:
     idat = bytearray()
     palette = None
     while pos < len(data):
+        if pos + 12 > len(data):
+            raise ValueError(f"truncated PNG chunk header: {path}")
         (length,) = struct.unpack(">I", data[pos : pos + 4])
+        if pos + 12 + length > len(data):
+            raise ValueError(f"truncated PNG chunk body: {path}")
         kind = data[pos + 4 : pos + 8]
         body = data[pos + 8 : pos + 8 + length]
         if kind == b"IHDR":
+            if len(body) != 13:
+                raise ValueError(f"malformed PNG IHDR chunk: {path}")
             width, height, bit_depth, colour_type, _comp, _filt, interlace = struct.unpack(
                 ">IIBBBBB", body
             )
@@ -122,15 +128,21 @@ def read_png_gray(path: Path) -> np.ndarray:
             if bit_depth != 8:
                 raise ValueError(f"only 8-bit PNG supported, got bit depth {bit_depth}: {path}")
         elif kind == b"PLTE":
+            if len(body) % 3 != 0:
+                raise ValueError(f"malformed PNG PLTE chunk: {path}")
             palette = np.frombuffer(body, dtype=np.uint8).reshape(-1, 3)
         elif kind == b"IDAT":
             idat.extend(body)
         elif kind == b"IEND":
             break
         pos += 12 + length
+    if width is None or height is None or colour_type not in (0, 2, 3, 4, 6):
+        raise ValueError(f"missing or unsupported PNG IHDR in {path}")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[colour_type]
     raw = zlib.decompress(bytes(idat))
     stride = width * channels
+    if len(raw) < height * (1 + stride):
+        raise ValueError(f"truncated PNG scanlines in {path}")
     out = np.zeros((height, stride), dtype=np.uint8)
     prev = np.zeros(stride, dtype=np.uint8)
     offset = 0
@@ -138,19 +150,22 @@ def read_png_gray(path: Path) -> np.ndarray:
         filt = raw[offset]
         line = np.frombuffer(raw[offset + 1 : offset + 1 + stride], dtype=np.uint8).astype(np.int32)
         offset += 1 + stride
+        # RFC 2083: every reconstructed byte is reduced modulo 256
+        # before it serves as the left neighbour for the next pixel;
+        # accumulating unreduced values corrupts filters 3 and 4.
         if filt == 0:
-            recon = line
+            recon = line & 0xFF
         elif filt == 1:
             recon = line.copy()
             for i in range(channels, stride):
-                recon[i] += recon[i - channels]
+                recon[i] = (recon[i] + recon[i - channels]) & 0xFF
         elif filt == 2:
-            recon = line + prev.astype(np.int32)
+            recon = (line + prev.astype(np.int32)) & 0xFF
         elif filt == 3:
             recon = line.copy()
             for i in range(stride):
-                left = recon[i - channels] if i >= channels else 0
-                recon[i] += (int(left) + int(prev[i])) // 2
+                left = int(recon[i - channels]) if i >= channels else 0
+                recon[i] = (int(recon[i]) + ((left + int(prev[i])) >> 1)) & 0xFF
         elif filt == 4:
             recon = line.copy()
             for i in range(stride):
@@ -160,12 +175,12 @@ def read_png_gray(path: Path) -> np.ndarray:
                 p = a + b - c
                 pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                 pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                recon[i] += pr
+                recon[i] = (int(recon[i]) + pr) & 0xFF
         else:
             raise ValueError(f"unknown PNG filter {filt} in {path}")
-        recon = (recon % 256).astype(np.uint8)
-        out[row] = recon
-        prev = recon
+        recon_u8 = recon.astype(np.uint8)
+        out[row] = recon_u8
+        prev = recon_u8
     image = out.reshape(height, width, channels)
     if colour_type == 3:  # palette indices -> first palette channel is exact for grey palettes
         if palette is None:
@@ -361,8 +376,12 @@ def estimate_depth_scale(
             cam = rot @ xyz + image["tvec"]
             if cam[2] <= 0:
                 continue
+            if not (0.0 <= x < width and 0.0 <= y < height):
+                continue
             du = int(round(x * (dw - 1) / max(width - 1, 1)))
             dv = int(round(y * (dh - 1) / max(height - 1, 1)))
+            if not (0 <= du < dw and 0 <= dv < dh):
+                continue
             model_depth = float(depth[dv, du])
             if model_depth <= 0 or not np.isfinite(model_depth):
                 continue
@@ -492,12 +511,19 @@ _PLY_DTYPES = {
 def read_gaussian_ply(path: Path) -> tuple[list[tuple[str, str]], np.ndarray]:
     """Return (vertex properties, structured vertex array) of a PLY file."""
     with open(path, "rb") as handle:
-        header = bytearray()
-        while not header.endswith(b"end_header\n"):
-            byte = handle.read(1)
-            if not byte:
-                raise ValueError(f"PLY header never ends: {path}")
-            header.extend(byte)
+        header_lines_raw = []
+        saw_end = False
+        while True:
+            raw_line = handle.readline()
+            if not raw_line:
+                break
+            header_lines_raw.append(raw_line)
+            if raw_line.strip() == b"end_header":
+                saw_end = True
+                break
+        if not saw_end:
+            raise ValueError(f"PLY header never ends: {path}")
+        header = b"".join(header_lines_raw)
         body_start = handle.tell()
     lines = header.decode("ascii").splitlines()
     if "format binary_little_endian 1.0" not in lines:
@@ -909,7 +935,10 @@ def cmd_track(args: argparse.Namespace) -> int:
     )
     if not image_paths:
         raise RuntimeError(f"no images found in {args.images}")
-    frames = [np.asarray(Image.open(p).convert("RGB")) for p in image_paths]
+    frames = []
+    for p in image_paths:
+        with Image.open(p) as im:
+            frames.append(np.asarray(im.convert("RGB")))
     height, width = frames[0].shape[:2]
     for frame, path in zip(frames, image_paths):
         if frame.shape[:2] != (height, width):
@@ -1010,6 +1039,12 @@ def cmd_track(args: argparse.Namespace) -> int:
             for det_pos in fresh:
                 if len(objects) >= args.max_objects:
                     break
+                cand_box = np.asarray(detections[det_pos]["box_xyxy"], dtype=float)
+                if any(
+                    bbox is not None and _iou(cand_box, bbox) > 0.7
+                    for bbox in active_bbox.values()
+                ):
+                    continue
                 add_object(detections[det_pos], pos)
                 new_count += 1
             detection_events.append(
