@@ -15,6 +15,19 @@ type SceneCfg = { splat: string | null; splatFallbacks: string[]; mesh: string |
 // loader. Returns null for a rejected value.
 function safeSceneUrl(value: string | null): string | null {
   if (value === null || value === '') return value;
+  // Browsers strip ASCII control characters (tab, line feed,
+  // carriage return, and other C0 bytes) while parsing a URL, so a
+  // value like "java<TAB>script:" or one led by a control byte
+  // would pass a plain scheme check and still be honoured as the
+  // smuggled scheme by a loader. Reject any control character in
+  // the scheme-bearing head of the value.
+  const head = value.split(/[/?#]/, 1)[0];
+  const colon = head.indexOf(':');
+  const schemePart = colon >= 0 ? head.slice(0, colon + 1) : head;
+  if (/[\u0000-\u0020\u007f]/.test(schemePart)) {
+    console.warn('Ignoring URL with control characters in its scheme:', value);
+    return null;
+  }
   const scheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(value.trim());
   if (scheme && scheme[1].toLowerCase() !== 'http' && scheme[1].toLowerCase() !== 'https') {
     console.warn('Ignoring URL with disallowed scheme:', value);
@@ -97,16 +110,26 @@ async function loadGlb(url: string | null, isCollision: boolean): Promise<THREE.
 async function loadSplat(urls: string[]): Promise<SplatMesh> {
   let lastErr: any = null;
   for (const url of urls) {
+    let mesh: SplatMesh | null = null;
     try {
       setProgress(5, 'Loading splat: ' + url);
-      const mesh = new SplatMesh({ url, ...(params.get('paged') === '1' ? { paged: true } : {}), onProgress: (e: ProgressEvent) => { if (e.lengthComputable) setProgress(Math.round(100 * e.loaded / e.total), `Loading splat… ${Math.round(100 * e.loaded / e.total)}%`); } });
+      mesh = new SplatMesh({ url, ...(params.get('paged') === '1' ? { paged: true } : {}), onProgress: (e: ProgressEvent) => { if (e.lengthComputable) setProgress(Math.round(100 * e.loaded / e.total), `Loading splat… ${Math.round(100 * e.loaded / e.total)}%`); } });
       // .splat files (antimatter15 format) keep the INRIA Y-down axis; Spark converts .ply
       // automatically but not .splat, so flip those 180 degrees around X to stand upright.
       if (/\.splat($|\?)/i.test(url)) mesh.rotation.x = Math.PI;
       scene.add(mesh);
       await mesh.initialized;
       return mesh;
-    } catch (e) { lastErr = e; }
+    } catch (e) {
+      lastErr = e;
+      // A failed attempt stays in the scene graph (and keeps its
+      // buffers) unless removed here; retries piled the dead
+      // meshes up in the scene.
+      if (mesh) {
+        scene.remove(mesh);
+        (mesh as any).dispose?.();
+      }
+    }
   }
   throw lastErr || new Error('no splat URL worked');
 }
@@ -123,7 +146,16 @@ try {
   let spawn: any = null;
   const seed = metadata?.seed_pos || metadata?.seed_position;
   if (Array.isArray(seed)) spawn = { x: seed[0], y: seed[1], z: seed[2] };
-  else {
+  else if (typeof seed === 'string') {
+    // The orchestrator writes seed_pos as a comma-joined string
+    // ("0,1.6,0"), not an array; parse that form too or the seed
+    // is silently ignored and the bounding-box spawn takes over.
+    const parts = seed.split(',').map((p) => Number(p.trim()));
+    if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
+      spawn = { x: parts[0], y: parts[1], z: parts[2] };
+    }
+  }
+  if (!spawn) {
     try {
       const box = splatMesh.getBoundingBox(true);
       if (box && !box.isEmpty()) { const c = box.getCenter(new THREE.Vector3()); const size = box.getSize(new THREE.Vector3()); spawn = { x: c.x, y: box.max.y + Math.max(2, size.y * 0.25), z: c.z + Math.max(3, size.z * 0.25) }; camera.lookAt(c); }
@@ -136,8 +168,6 @@ try {
   $('loadmsg').textContent = 'Failed to load splat: ' + e.message; $('clickToPlay').textContent = 'Check the ?scene= URL and browser console.'; console.error(e);
   movement = createMovement({ scene, camera, renderer, domElement: renderer.domElement, getCollisionMesh: () => collisionMesh, getHighQualityMesh: () => highQualityMesh, spawn: null, eyeHeight: 1.6 } as any);
 }
-
-renderer.domElement.addEventListener('click', () => movement?.controls.lock());
 
 function setWire(on: boolean) { highQualityMesh?.traverse((o: any) => { if (o.isMesh) o.material.wireframe = on; }); $('b-wire').classList.toggle('on', on); }
 let wire = false;

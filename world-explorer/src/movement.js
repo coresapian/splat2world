@@ -56,6 +56,7 @@ export function createMovementController(options = {}) {
 
   const controls = domElement ? new PointerLockControls(camera, domElement) : null;
   const velocity = new THREE.Vector3();
+  const lastForward = new THREE.Vector3(0, 0, -1);
   const keys = new Set();
   const raycaster = new THREE.Raycaster();
   // NOT firstHitOnly: the ground probe must see past the first
@@ -101,9 +102,9 @@ export function createMovementController(options = {}) {
     // Hits arrive nearest first; the ray points down, so nearest is
     // highest. Return the highest hit whose face normal is walkable
     // ground, skipping steep faces above it. When no hit qualifies,
-    // return the first hit as before: callers that check normalY
-    // reject it themselves, and callers that do not (respawn,
-    // setMode) still get the topmost surface.
+    // return null: falling back to the topmost hit here let respawn
+    // and setMode (which do not check the normal) snap the player
+    // onto steep walls that merely overhang walkable ground.
     const describe = (hit) => {
       // Face normal to world space (hit.face is geometry-local in three r150+ intersect data).
       let normalY = 1;
@@ -117,7 +118,7 @@ export function createMovementController(options = {}) {
       const described = describe(hit);
       if (described.normalY >= minGroundNormalY) return described;
     }
-    return describe(hits[0]);
+    return null;
   }
 
   function respawn() {
@@ -150,6 +151,7 @@ export function createMovementController(options = {}) {
   const _segPoint = new THREE.Vector3();
   const _triPoint = new THREE.Vector3();
   const _delta = new THREE.Vector3();
+  const _offset = new THREE.Vector3();
   function resolveCapsule() {
     const meshes = activeMeshes();
     if (!meshes.length) return;
@@ -173,13 +175,23 @@ export function createMovementController(options = {}) {
           const dist = tri.closestPointToSegment(localSeg, _triPoint, _segPoint);
           if (dist < radius) {
             const d = radius - dist;
-            if (d > depth) {
-              depth = d;
+            if (dist > 1e-9) {
               _delta.copy(_segPoint).sub(_triPoint).normalize();
-              // _delta is local; store penetration for this triangle.
-              localSeg.start.addScaledVector(_delta, d);
-              localSeg.end.addScaledVector(_delta, d);
+            } else {
+              // The segment point lies on the triangle itself, so
+              // the point difference has no direction: push along
+              // the face normal, oriented toward the capsule.
+              tri.getNormal(_delta);
+              _offset.copy(localSeg.start).sub(tri.a);
+              if (_delta.dot(_offset) < 0) _delta.negate();
             }
+            // Push out for EVERY penetrating triangle, immediately:
+            // keeping only the single deepest push left the capsule
+            // still inside the second wall of a corner, and the
+            // next frame pushed it back into the first.
+            depth = Math.max(depth, d);
+            localSeg.start.addScaledVector(_delta, d);
+            localSeg.end.addScaledVector(_delta, d);
           }
         },
       });
@@ -230,7 +242,19 @@ export function createMovementController(options = {}) {
     const forward = new THREE.Vector3();
     camera.getWorldDirection(forward);
     const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
-    if (mode === 'walk') { forward.y = 0; forward.normalize(); right.y = 0; right.normalize(); }
+    if (mode === 'walk') {
+      forward.y = 0;
+      if (forward.lengthSq() > 1e-6) {
+        forward.normalize();
+        lastForward.copy(forward);
+      } else {
+        // Looking straight up or down: the projected forward is
+        // zero and normalizing it froze all movement. Keep the
+        // last real heading instead.
+        forward.copy(lastForward);
+      }
+      right.y = 0; right.normalize();
+    }
 
     const desired = new THREE.Vector3()
       .addScaledVector(forward, fwdInput)
@@ -269,7 +293,7 @@ export function createMovementController(options = {}) {
   return {
     update,
     controls,
-    setMode(m) { mode = m === 'walk' ? 'walk' : 'fly'; if (mode === 'walk') { const h = groundHitAt(camera.position.x, camera.position.z); if (h) camera.position.y = h.point.y + eye; } },
+    setMode(m) { mode = m === 'walk' ? 'walk' : 'fly'; if (mode === 'walk') { velocity.y = 0; const h = groundHitAt(camera.position.x, camera.position.z); if (h) camera.position.y = h.point.y + eye; } },
     getMode: () => mode,
     setCollisionMesh, setGroundMesh,
     setSpawn(pos, newEye) { spawnPos = toVec3(pos) || spawnPos; if (newEye) eye = newEye; },
