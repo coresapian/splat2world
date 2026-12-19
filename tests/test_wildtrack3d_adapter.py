@@ -767,3 +767,100 @@ def test_export_boxes_skips_unregistered_median_frame(tmp_path):
                          "--model", str(model), "--out", str(out)]) == 0
     payload = _json.loads(out.read_text())
     assert payload["objects"][0]["reference_image"] == "frame_000001.jpg"
+
+
+# ---------------------------------------------------------------------------
+# Regression: PNG filter reconstruction (audit round 2, finding 1).
+# Filters 3 (Average) and 4 (Paeth) must reduce every reconstructed
+# byte modulo 256 before it becomes the left neighbour of the next
+# pixel; accumulating unreduced values silently corrupted most pixels.
+# ---------------------------------------------------------------------------
+
+import zlib as _zlib
+
+
+def _png_chunk(kind: bytes, body: bytes) -> bytes:
+    chunk = struct.pack(">I", len(body)) + kind + body
+    return chunk + struct.pack(">I", _zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+
+
+def _encode_png(img: np.ndarray, filt: int) -> bytes:
+    """Reference RFC 2083 encoder: one filter type for every row."""
+    if img.ndim == 2:
+        img = img[:, :, None]
+    height, width, channels = img.shape
+    raw = bytearray()
+    prev = np.zeros((width, channels), dtype=np.uint8)
+    for y in range(height):
+        raw.append(filt)
+        enc = np.zeros((width, channels), dtype=np.uint8)
+        for x in range(width):
+            for ch in range(channels):
+                value = int(img[y, x, ch])
+                left = int(img[y, x - 1, ch]) if x >= 1 else 0
+                up = int(prev[x, ch])
+                up_left = int(prev[x - 1, ch]) if x >= 1 else 0
+                if filt == 0:
+                    predictor = 0
+                elif filt == 1:
+                    predictor = left
+                elif filt == 2:
+                    predictor = up
+                elif filt == 3:
+                    predictor = (left + up) // 2
+                else:
+                    predictor = _paeth(left, up, up_left)
+                enc[x, ch] = (value - predictor) % 256
+        raw.extend(enc.tobytes())
+        prev = img[y]
+    colour_type = {1: 0, 3: 2}[channels]
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, colour_type, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", _zlib.compress(bytes(raw)))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+@pytest.mark.parametrize("filt", [0, 1, 2, 3, 4])
+def test_read_png_gray_filter_types_round_trip(tmp_path: Path, filt: int) -> None:
+    rng = np.random.default_rng(42)
+    img = rng.integers(0, 256, size=(64, 64), dtype=np.uint8)
+    path = tmp_path / f"f{filt}.png"
+    path.write_bytes(_encode_png(img, filt))
+    np.testing.assert_array_equal(adapter.read_png_gray(path), img)
+
+
+@pytest.mark.parametrize("filt", [3, 4])
+def test_read_png_gray_rgb_filter_types_round_trip(tmp_path: Path, filt: int) -> None:
+    rng = np.random.default_rng(7)
+    img = rng.integers(0, 256, size=(32, 48, 3), dtype=np.uint8)
+    path = tmp_path / f"rgb{filt}.png"
+    path.write_bytes(_encode_png(img, filt))
+    np.testing.assert_array_equal(adapter.read_png_gray(path), img[:, :, 0])
+
+
+def test_read_png_gray_truncated_chunk_raises_value_error(tmp_path: Path) -> None:
+    img = np.zeros((8, 8), dtype=np.uint8)
+    path = tmp_path / "trunc.png"
+    path.write_bytes(_encode_png(img, 0)[:40])
+    with pytest.raises(ValueError):
+        adapter.read_png_gray(path)
+
+
+def test_read_png_gray_missing_ihdr_raises_value_error(tmp_path: Path) -> None:
+    path = tmp_path / "noihdr.png"
+    path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IDAT", _zlib.compress(b"\x00" * 9))
+        + _png_chunk(b"IEND", b"")
+    )
+    with pytest.raises(ValueError):
+        adapter.read_png_gray(path)

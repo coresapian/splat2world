@@ -111,3 +111,82 @@ def test_capture_negative_offset_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="zero or positive"):
         capture.simultaneous([feed], tmp_path / "out", offsets=[-1],
                              use_flash=False)
+
+
+# ---------------------------------------------------------------------------
+# Regression: manifest and query-point edge cases (audit round 2, finding 9)
+# ---------------------------------------------------------------------------
+
+
+def test_grid_query_points_count_not_divisible_by_views() -> None:
+    intrs = np.zeros((3, 1, 3, 3), dtype=np.float32)
+    extrs = np.zeros((3, 1, 3, 4), dtype=np.float32)
+    for v in range(3):
+        intrs[v, 0] = np.eye(3)
+        extrs[v, 0, :3, :3] = np.eye(3)
+    qp = adapter.grid_query_points(intrs, extrs, (6, 8), count=5)
+    assert qp.shape == (5, 4)
+
+
+def test_grid_query_points_zero_count_is_empty_grid() -> None:
+    intrs = np.zeros((2, 1, 3, 3), dtype=np.float32)
+    extrs = np.zeros((2, 1, 3, 4), dtype=np.float32)
+    qp = adapter.grid_query_points(intrs, extrs, (6, 8), count=0)
+    assert qp.shape == (0, 4)
+
+
+def test_assemble_absolute_image_paths_match_relative_cameras(tmp_path: Path) -> None:
+    """mvtracker_capture writes absolute image paths; assemble must
+    still match them to COLMAP cameras keyed by relative path."""
+    pytest.importorskip("cv2")
+    images = tmp_path / "images"
+    depths = tmp_path / "depths"
+    depths.mkdir()
+    for cam in ("cam0", "cam1"):
+        _write_image(images / cam / "0001.jpg")
+        np.save(depths / f"{cam}.npy", np.ones((6, 8), dtype=np.float32))
+    rows = [
+        {"frame": 0, "view": 0, "image": str(images / "cam0" / "0001.jpg"),
+         "depth": "cam0.npy"},
+        {"frame": 0, "view": 1, "image": str(images / "cam1" / "0001.jpg"),
+         "depth": "cam1.npy"},
+    ]
+    cameras = {
+        "cam0/0001.jpg": _camera("cam0/0001.jpg", offset=0.0),
+        "cam1/0001.jpg": _camera("cam1/0001.jpg", offset=5.0),
+    }
+    _rgbs, _d, _i, extrs = adapter.assemble(rows, images, depths, cameras)
+    assert extrs[0, 0, 0, 3] == 0.0
+    assert extrs[1, 0, 0, 3] == 5.0
+
+
+def test_assemble_rejects_duplicate_rows(tmp_path: Path) -> None:
+    pytest.importorskip("cv2")
+    images = tmp_path / "images"
+    depths = tmp_path / "depths"
+    depths.mkdir()
+    _write_image(images / "0001.jpg")
+    np.save(depths / "d.npy", np.ones((6, 8), dtype=np.float32))
+    row = {"frame": 0, "view": 0, "image": "0001.jpg", "depth": "d.npy"}
+    cameras = {"0001.jpg": _camera("0001.jpg")}
+    with pytest.raises(ValueError, match="duplicate manifest entry"):
+        adapter.assemble([row, dict(row)], images, depths, cameras)
+
+
+def test_assemble_rejects_empty_manifest(tmp_path: Path) -> None:
+    pytest.importorskip("cv2")
+    with pytest.raises(ValueError, match="no rows"):
+        adapter.assemble([], tmp_path, tmp_path, {})
+
+
+def test_validate_bundle_bad_shapes_raise_value_error() -> None:
+    """Shape checks are raises, not asserts, so python -O cannot
+    strip them."""
+    with pytest.raises(ValueError, match="depths shape"):
+        adapter.validate_bundle(
+            np.zeros((1, 1, 3, 4, 4), dtype=np.uint8),
+            np.zeros((9, 9), dtype=np.float32),
+            np.zeros((1, 1, 3, 3), dtype=np.float32),
+            np.zeros((1, 1, 3, 4), dtype=np.float32),
+            np.zeros((2, 4), dtype=np.float32),
+        )

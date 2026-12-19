@@ -882,5 +882,70 @@ class ReviewRemediationP2Tests(unittest.TestCase):
             self.assertEqual(parsed["face"], 7)
 
 
+class AuditRound2Tests(unittest.TestCase):
+    """Confinement and finite-number checks (audit round 2, finding 3)."""
+
+    def test_segmentation_outputs_absolute_out_of_root_fails(self):
+        """An absolute segmentation output outside the run folder that
+        happens to exist on this machine must not produce a pass: the
+        recorded file is not in this run."""
+        seg = dict(good_metadata()["segmentation"])
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "elsewhere.ply"
+            outside.write_bytes(b"ply\nend_header\n")
+            seg["outputs"] = [str(outside)]
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(segmentation=seg)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), FAIL)
+
+    def test_segmentation_outputs_relative_escape_fails(self):
+        """A ../ relative output resolves outside the run folder and
+        counts as missing even when the file exists there."""
+        seg = dict(good_metadata()["segmentation"])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "escaped.ply").write_bytes(b"ply\nend_header\n")
+            seg["outputs"] = ["../escaped.ply"]
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(segmentation=seg)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(check_status(report, "segmentation"), FAIL)
+
+    def test_vram_peak_nan_does_not_pass(self):
+        """NaN is not a number: a NaN peak must not satisfy vram_peak
+        (NaN comparisons are all False, so it slipped through)."""
+        vram = {
+            "stage": "fastergs_train",
+            "available": True,
+            "peak_mib": float("nan"),
+            "samples": 3600,
+            "nvidia_smi_bin": "nvidia-smi",
+            "poll_interval_seconds": 1.0,
+            "unavailable_reason": None,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(
+                Path(tmp), metadata=good_metadata(vram=vram)
+            )
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertNotEqual(check_status(report, "vram_peak"), PASS)
+
+    def test_validate_run_auto_work_dir_can_be_disabled(self):
+        """auto_work_dir=False keeps the sibling <name>-work folder out
+        of the run even when it exists (the API confinement gate)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, _work_dir = build_run(
+                Path(tmp),
+                metadata=good_metadata(quality_checks=None),
+                with_work=True,
+            )
+            auto = validate_run(output_dir)
+            self.assertEqual(check_status(auto, "frames_extracted"), PASS)
+            gated = validate_run(output_dir, auto_work_dir=False)
+            self.assertEqual(check_status(gated, "frames_extracted"), WARN)
+
+
 if __name__ == "__main__":
     unittest.main()
