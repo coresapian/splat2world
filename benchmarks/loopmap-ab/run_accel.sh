@@ -7,9 +7,10 @@ mkdir -p run-accel
 LOG=run-accel/infer.log
 echo "=== START $(date -Is) ===" | tee "$LOG"
 
-# 1-second GPU polling, same style as the Dec 13 run
+# 1-second GPU polling, killed explicitly when inference finishes (avoids
+# the race where pgrep exits immediately before Python starts)
 (
-  while pgrep -f run_loopmap_accel.py >/dev/null; do
+  while true; do
     ts=$(date +%s.%N)
     nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null | sed "s/^/$ts,/" >> run-accel/peak_apps.csv
     nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader 2>/dev/null | sed "s/^/$ts,/" >> run-accel/peak_gpu.csv
@@ -17,10 +18,12 @@ echo "=== START $(date -Is) ===" | tee "$LOG"
   done
 ) &
 POLLER=$!
+trap 'kill $POLLER 2>/dev/null' EXIT INT TERM
 
 HF_HOME=/home/data/nvme1/loopmap-ab/hf-home "$PY" run_loopmap_accel.py >> "$LOG" 2>&1
 RC=$?
 kill $POLLER 2>/dev/null; wait $POLLER 2>/dev/null
+trap - EXIT INT TERM
 echo "INFER_RC=$RC" | tee -a "$LOG"
 if [ $RC -ne 0 ]; then echo "DRIVER_STOP_AFTER_INFER_FAILURE" | tee -a "$LOG"; exit $RC; fi
 
