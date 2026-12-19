@@ -153,6 +153,10 @@ def glb_header_json(path: Path):
         if bin_offset + 8 <= file_size:
             handle.seek(bin_offset)
             bin_header = handle.read(8)
+            bin_length, bin_type = struct.unpack("<I4s", bin_header)
+            if bin_type == b"BIN\x00" and bin_offset + 8 + bin_length > file_size:
+                raise ValueError(
+                    f"GLB BIN chunk overruns the file: {path}")
     try:
         document = json.loads(json_bytes)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -172,8 +176,17 @@ def glb_first_primitive_counts(document, path: Path) -> tuple[int, int]:
     try:
         primitive = document["meshes"][0]["primitives"][0]
         accessors = document["accessors"]
-        vertex_count = accessors[primitive["attributes"]["POSITION"]]["count"]
-        index_count = accessors[primitive["indices"]]["count"]
+        pos_idx = primitive["attributes"]["POSITION"]
+        idx_idx = primitive["indices"]
+        if (
+            isinstance(pos_idx, bool) or not isinstance(pos_idx, int) or pos_idx < 0
+            or isinstance(idx_idx, bool) or not isinstance(idx_idx, int) or idx_idx < 0
+        ):
+            raise ValueError(
+                f"GLB accessor indices must be non-negative integers: {path}"
+            )
+        vertex_count = accessors[pos_idx]["count"]
+        index_count = accessors[idx_idx]["count"]
     except (KeyError, IndexError, TypeError) as error:
         raise ValueError(
             f"GLB has no readable first mesh primitive with POSITION and "
@@ -229,12 +242,20 @@ def images_txt_header_count(images_txt: Path) -> int:
     header. Raises ValueError when no such line exists and OSError
     when the file cannot be read.
     """
-    for line in images_txt.read_text(
-            encoding="utf-8", errors="replace").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("# Number of images:"):
-            rest = stripped[len("# Number of images:"):].strip()
-            return int(rest.split(",", 1)[0].strip().split()[0])
+    with open(images_txt, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if stripped.startswith("# Number of images:"):
+                rest = stripped[len("# Number of images:"):].strip()
+                tokens = rest.split(",", 1)[0].strip().split()
+                if not tokens:
+                    raise ValueError(
+                        f"COLMAP images.txt has an empty '# Number of images:' "
+                        f"header line: {images_txt}"
+                    )
+                return int(tokens[0])
+            if stripped and not stripped.startswith("#"):
+                break
     raise ValueError(
         f"COLMAP images.txt has no '# Number of images:' header line: "
         f"{images_txt}"

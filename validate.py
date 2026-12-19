@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import struct
 import sys
 from dataclasses import dataclass, field
@@ -122,7 +123,11 @@ class Report:
 
 
 def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
 
 
 parse_ply_header = shared_parsers.parse_ply_header_lenient
@@ -266,8 +271,7 @@ def find_number(data: object, names: tuple[str, ...]) -> float | None:
     """First numeric value whose key is in names, searching nested dicts."""
     if isinstance(data, dict):
         for key, value in data.items():
-            if key in names and isinstance(value, (int, float)) \
-                    and not isinstance(value, bool):
+            if key in names and _is_number(value):
                 return float(value)
         for value in data.values():
             found = find_number(value, names)
@@ -297,7 +301,7 @@ def summary_number(metadata: object, name: str) -> float | None:
     if not isinstance(summary, dict):
         return None
     value = summary.get(name)
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
+    if _is_number(value):
         return float(value)
     return None
 
@@ -358,12 +362,17 @@ def _default_work_dir(output_dir: Path) -> Path:
     return output_dir.parent / f"{name}-work"
 
 
-def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
+def validate_run(
+    output_dir: Path,
+    work_dir: Path | None = None,
+    *,
+    auto_work_dir: bool = True,
+) -> Report:
     output_dir = Path(output_dir)
     report = Report(output_dir=str(output_dir))
     checks = report.checks
 
-    if work_dir is None:
+    if work_dir is None and auto_work_dir:
         candidate = _default_work_dir(output_dir)
         if candidate.is_dir():
             work_dir = candidate
@@ -711,22 +720,41 @@ def validate_run(output_dir: Path, work_dir: Path | None = None) -> Report:
             summary_file = segmentation_dir / "lerf_ovs_summary.csv"
             missing_listed = []
             listed = seg_meta.get("outputs")
+            resolved_output = output_dir.resolve()
             if isinstance(listed, list):
                 for entry in listed:
-                    candidate = Path(str(entry))
+                    raw_entry = str(entry)
+                    if not raw_entry or "\x00" in raw_entry:
+                        missing_listed.append(raw_entry)
+                        continue
+                    candidate = Path(raw_entry)
                     if not candidate.is_absolute():
-                        candidate = output_dir / candidate
-                    elif not candidate.is_file():
-                        # An absolute path recorded on the machine that
-                        # ran the pipeline: on any other machine (or a
-                        # moved output folder) resolve it against this
-                        # output folder's segmentation directory, where
-                        # the file actually lives.
-                        portable = output_dir / "segmentation" / candidate.name
-                        if portable.is_file():
-                            candidate = portable
+                        resolved_cand = (output_dir / candidate).resolve()
+                        if not resolved_cand.is_relative_to(resolved_output):
+                            missing_listed.append(raw_entry)
+                            continue
+                        candidate = resolved_cand
+                    else:
+                        resolved_cand = candidate.resolve()
+                        if resolved_cand.is_relative_to(resolved_output):
+                            candidate = resolved_cand
+                        elif candidate.name and candidate.name not in (".", ".."):
+                            # An absolute path recorded on the machine
+                            # that ran the pipeline: on any other machine
+                            # (or a moved output folder) resolve it
+                            # against this output folder's segmentation
+                            # directory, where the file actually lives.
+                            candidate = (
+                                output_dir / "segmentation" / candidate.name
+                            ).resolve()
+                            if not candidate.is_relative_to(resolved_output):
+                                missing_listed.append(raw_entry)
+                                continue
+                        else:
+                            missing_listed.append(raw_entry)
+                            continue
                     if not candidate.is_file():
-                        missing_listed.append(str(entry))
+                        missing_listed.append(raw_entry)
             # Cross-check against Phase 4's summary counts (commit
             # 8d568a1): segmentation_expected_objects and
             # segmentation_present_objects under quality_checks.summary.

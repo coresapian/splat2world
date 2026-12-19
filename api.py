@@ -107,7 +107,13 @@ def validate_run(output_dir: str, work_dir: str | None = None) -> dict:
         raise HTTPException(status_code=403, detail=f"cannot access directory: {error}") from None
     if not is_dir:
         raise HTTPException(status_code=404, detail=f"no such directory: {output_dir}")
-    report = validate.validate_run(target, resolved_work)
+    auto_work = True
+    if resolved_work is None:
+        roots = _allowed_roots()
+        if roots:
+            candidate = validate._default_work_dir(target).resolve()
+            auto_work = any(candidate.is_relative_to(root) for root in roots)
+    report = validate.validate_run(target, resolved_work, auto_work_dir=auto_work)
     return {
         "output_dir": report.output_dir,
         "verdict": report.verdict,
