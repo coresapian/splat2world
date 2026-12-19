@@ -3,6 +3,9 @@
 One implementation of each file format the pipeline reads in more
 than one place, used by both orchestrator.py and validate.py:
 
+- PLY file headers (ascii and binary), reading line-by-line up to the
+  exact 'end_header' line so comments mentioning 'end_header' never
+  truncate header parsing and binary bodies are never decoded,
 - the GLB container header and JSON chunk (the binary chunk is
   never decoded; only its 8-byte header is returned for callers
   that validate it),
@@ -26,6 +29,83 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
+
+_MAX_GLB_JSON_BYTES = 100 * 1024 * 1024  # 100 MiB safety cap for JSON chunk
+
+
+def ply_header_info(path: Path, max_bytes: int = 65536) -> dict:
+    """Parse a PLY file header without decoding the body.
+
+    Returns {"format": str, "vertex": int, "face": int}, where a
+    missing face element counts as 0. Stops at the exact 'end_header'
+    line so comments containing 'end_header' cannot cut off parsing
+    and binary body bytes are never decoded. Raises ValueError naming
+    the defect and OSError when the file cannot be read.
+    """
+    path = Path(path)
+    lines: list[str] = []
+    bytes_read = 0
+    saw_end_header = False
+    with open(path, "rb") as handle:
+        while bytes_read < max_bytes:
+            raw_line = handle.readline(max_bytes - bytes_read)
+            if not raw_line:
+                break
+            bytes_read += len(raw_line)
+            try:
+                line = raw_line.decode("ascii").strip()
+            except UnicodeDecodeError:
+                raise ValueError(f"PLY header is not ASCII text: {path}") from None
+            lines.append(line)
+            if line == "end_header":
+                saw_end_header = True
+                break
+    if not lines or lines[0] != "ply":
+        raise ValueError(f"not a PLY file (missing 'ply' magic line): {path}")
+    if not saw_end_header:
+        raise ValueError(
+            f"PLY file has no end_header line within {max_bytes} bytes: {path}"
+        )
+    ply_format = None
+    counts: dict[str, int] = {}
+    for line in lines[1:-1]:
+        if line.startswith("format "):
+            parts = line.split()
+            if len(parts) < 2:
+                raise ValueError(f"malformed PLY format line {line!r} in {path}")
+            ply_format = parts[1]
+        elif line.startswith("element "):
+            parts = line.split()
+            if len(parts) != 3:
+                raise ValueError(f"malformed PLY element line {line!r} in {path}")
+            try:
+                count = int(parts[2])
+            except ValueError:
+                raise ValueError(
+                    f"malformed PLY element count {line!r} in {path}"
+                ) from None
+            if count < 0:
+                raise ValueError(
+                    f"negative PLY element count {line!r} in {path}"
+                )
+            counts[parts[1]] = count
+    if ply_format is None:
+        raise ValueError(f"PLY file has no format line: {path}")
+    if "vertex" not in counts:
+        raise ValueError(f"PLY file has no vertex element: {path}")
+    return {
+        "format": ply_format,
+        "vertex": counts["vertex"],
+        "face": counts.get("face", 0),
+    }
+
+
+def parse_ply_header_lenient(path: Path) -> dict | None:
+    """Return {'format': str, 'vertex': int, 'face': int}, or None."""
+    try:
+        return ply_header_info(path)
+    except (OSError, ValueError):
+        return None
 
 
 def glb_header_json(path: Path):
@@ -62,6 +142,9 @@ def glb_header_json(path: Path):
         chunk_length, chunk_type = struct.unpack_from("<I4s", header, 12)
         if chunk_type != b"JSON":
             raise ValueError(f"GLB first chunk is not JSON: {path}")
+        if chunk_length > _MAX_GLB_JSON_BYTES:
+            raise ValueError(
+                f"GLB JSON chunk length {chunk_length} exceeds limit: {path}")
         if 20 + chunk_length > file_size:
             raise ValueError(f"GLB JSON chunk overruns the file: {path}")
         json_bytes = handle.read(chunk_length)
@@ -96,6 +179,22 @@ def glb_first_primitive_counts(document, path: Path) -> tuple[int, int]:
             f"GLB has no readable first mesh primitive with POSITION and "
             f"index accessors: {path}: {error}"
         ) from None
+    if (
+        isinstance(vertex_count, bool)
+        or not isinstance(vertex_count, int)
+        or vertex_count < 0
+    ):
+        raise ValueError(
+            f"GLB POSITION accessor count is invalid ({vertex_count!r}): {path}"
+        )
+    if (
+        isinstance(index_count, bool)
+        or not isinstance(index_count, int)
+        or index_count < 0
+    ):
+        raise ValueError(
+            f"GLB index accessor count is invalid ({index_count!r}): {path}"
+        )
     if primitive.get("mode", 4) != 4:
         raise ValueError(
             f"GLB first primitive is not triangles (mode "

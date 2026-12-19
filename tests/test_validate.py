@@ -823,6 +823,64 @@ class ReviewRemediationP2Tests(unittest.TestCase):
             report = validate_run(output_dir, work_dir=work_dir)
             self.assertEqual(check_status(report, "segmentation"), PASS)
 
+    def test_dvlt_refined_run_does_not_require_colmap_mapper(self):
+        # Finding 5: the default pose_source is dvlt-refined, which
+        # never runs colmap_mapper; check 4 must grade the DVLT stage
+        # set for such a run instead of failing it unconditionally.
+        metadata = good_metadata()
+        metadata["pose_source"] = "dvlt-refined"
+        metadata["stage_durations_seconds"] = {
+            "frame_extract": 10.0,
+            "dvlt_infer": 60.0,
+            "dvlt_build_input": 5.0,
+            "dvlt_refine": 240.0,
+            "colmap_image_undistorter": 45.0,
+            "fastergs_train": 3600.0,
+            "tsdf_mesh": 300.0,
+            "collision": 60.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp), metadata=metadata)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(
+                check_status(report, "training_completion"), PASS)
+
+    def test_dvlt_refined_run_missing_dvlt_stage_fails(self):
+        metadata = good_metadata()
+        metadata["pose_source"] = "dvlt-refined"
+        metadata["stage_durations_seconds"] = {
+            "dvlt_infer": 60.0,
+            "colmap_image_undistorter": 45.0,
+            "fastergs_train": 3600.0,
+            "tsdf_mesh": 300.0,
+            "collision": 60.0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir, work_dir = build_run(Path(tmp), metadata=metadata)
+            report = validate_run(output_dir, work_dir=work_dir)
+            self.assertEqual(
+                check_status(report, "training_completion"), FAIL)
+
+    def test_parse_ply_header_with_end_header_in_comment(self):
+        # A comment line mentioning end_header must not truncate
+        # header parsing (shared_parsers.ply_header_info).
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.ply"
+            header = (
+                "ply\n"
+                "format binary_little_endian 1.0\n"
+                "comment the end_header line ends the header\n"
+                "element vertex 42\n"
+                "property float x\n"
+                "element face 7\n"
+                "property list uchar int vertex_indices\n"
+                "end_header\n"
+            ).encode("ascii")
+            path.write_bytes(header + b"\x00" * 64)
+            parsed = parse_ply_header(path)
+            self.assertEqual(parsed["vertex"], 42)
+            self.assertEqual(parsed["face"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()
