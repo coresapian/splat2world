@@ -202,7 +202,7 @@ if (params.get('wire') === '1' && highQualityMesh) { wire = true; setWire(true);
 // No operating-system screen permission needed. Canvas only — the HUD panel is DOM and
 // is not in the clip. Sets window.__recordState for automation to poll.
 if (params.get('record') === '1') {
-  const rawSeconds = Number(params.get('recordSeconds') ?? 18);
+  const rawSeconds = Number(params.get('recordSeconds') || 18);
   const seconds = Math.min(60, Math.max(3, Number.isFinite(rawSeconds) ? rawSeconds : 18));
   (window as any).__recordState = 'arming';
   setTimeout(() => {
