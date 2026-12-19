@@ -8,15 +8,15 @@ Automated, fully local, open-source pipeline that converts iPhone 15 Pro Max vid
 
 Primary path: COLMAP → FasterGS training (NeRFICG framework) → TSDF depth fusion mesh → VCAR → splat-transform → hybrid export.
 
-Feed-forward front end (2026-12-12): `fourk4world_adapter.py` runs 4K4World (3-9 still images, 5 preferred, no per-scene training) and exports into the same output layout (`visuals/scene.ply` master, `web/scene.spz` web copy, rendered videos, `metadata.json` with a `front_end` key). Measured on the RTX 4060 Ti 16 GB target with five 5712x3213 phone images: 1,347,328 Gaussians, 6.13 s of feed-forward reconstruction; the 4K4World default three-base field-of-view mode ran out of graphics memory on this card, so the adapter defaults to the single-base mode and never retries in another mode. See USAGE.md.
+Feed-forward front end: `fourk4world_adapter.py` runs 4K4World (3-9 still images, 5 preferred, no per-scene training) and exports into the same output layout (`visuals/scene.ply` master, `web/scene.spz` web copy, rendered videos, `metadata.json` with a `front_end` key). Measured on the RTX 4060 Ti 16 GB target with five 5712x3213 phone images: 1,347,328 Gaussians, 6.13 s of feed-forward reconstruction; the 4K4World default three-base field-of-view mode ran out of graphics memory on this card, so the adapter defaults to the single-base mode and never retries in another mode. See USAGE.md.
 
 Target hardware: NVIDIA RTX 4060 Ti 16 GB.
 
-## Method scope (decided 2026-12-17)
+## Method scope
 
 This pipeline owns scene-scale reconstruction: walkthrough video to
 Gaussian splat plus TSDF mesh, COLMAP -> FasterGS. Two neighbouring
-jobs belong to other codebases, settled by the 2026-12-16 Digital Twin
+jobs belong to other codebases, settled by the Digital Twin
 Catalog benchmark (Mallard ring 1, one reporter, identical inputs):
 
 - **Object meshes** (single object, posed multi-view capture): SAM 3D-V
@@ -29,14 +29,11 @@ Catalog benchmark (Mallard ring 1, one reporter, identical inputs):
 Neither result changes this pipeline: neither method produces
 scene-scale splats.
 
-Full design: [ENGINEERING_PLAN.md](ENGINEERING_PLAN.md) (v2.1, 2026-11-29)
+Full design: [the engineering plan](ENGINEERING_PLAN.md)
 
 ## Status
 
-Phase 1 built on 2026-11-29: `orchestrator.py` runs the minimal pipeline
-end to end (COLMAP → FasterGS train → TSDF mesh → splat-transform
-collision mesh), with unit tests in `tests/`. It has not yet been run
-against a real capture on the 4060 Ti machine.
+`orchestrator.py` runs the minimal pipeline end to end (COLMAP → FasterGS train → TSDF mesh → splat-transform collision mesh), with unit tests in `tests/`.
 
 - Setup on the target machine: [SETUP.md](SETUP.md)
 - Running it and reading the outputs: [USAGE.md](USAGE.md)
@@ -61,3 +58,13 @@ output/
 │   └── object_*.ply
 └── metadata.json
 ```
+
+## Documentation
+
+- [Agent guide](AGENTS.md)
+- [Repository changelog](CHANGELOG.md)
+- [Documentation rules](docs/DOCUMENTATION_RULES.md)
+- [Setup guide](SETUP.md)
+- [Usage guide](USAGE.md)
+- [Validation guide](VALIDATION.md)
+- [Engineering plan](ENGINEERING_PLAN.md)
