@@ -687,3 +687,83 @@ def test_export_boxes_command(tmp_path):
         diff = np.abs(corners[a] - corners[b])
         assert (diff > 1e-9).sum() == 1
     assert "element vertex 8" in ply.read_text()
+
+
+def test_prune_skips_unregistered_frames(tmp_path):
+    # Finding 4: tracks.json holds every extracted frame, but
+    # warp-masks only writes masks for frames COLMAP registered.
+    # Prune must skip the unregistered frame, not raise on its
+    # missing mask, and must not KeyError on the median record.
+    import json as _json
+    model = tmp_path / "model"
+    model.mkdir()
+    write_cameras_bin(model / "cameras.bin", {1: ("PINHOLE", 20, 20, [10.0, 10.0, 10.0, 10.0])})
+    write_images_bin(model / "images.bin", [
+        {"id": 1, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000001.jpg", "points": []},
+        {"id": 2, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000002.jpg", "points": []},
+    ])
+    masks_dir = tmp_path / "masks_warped"
+    (masks_dir / "object_0").mkdir(parents=True)
+    for name in ("frame_000001.jpg", "frame_000002.jpg"):
+        adapter.write_png_gray(
+            masks_dir / "object_0" / f"{name}.png", np.zeros((20, 20), dtype=np.uint8))
+    frames = [
+        {"frame_index": i, "image": f"frame_{i + 1:06d}.jpg", "score": 1.0,
+         "center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6], "mask_px": 0}
+        for i in range(3)  # frame_000003.jpg is NOT in the model
+    ]
+    tracks = {"n_frames": 3, "objects": [
+        {"index": 0, "prompt_box": {"prompt": "person"}, "start_frame": 0, "frames": frames}]}
+    tracks_path = tmp_path / "tracks.json"
+    tracks_path.write_text(_json.dumps(tracks))
+    properties = [("x", "float"), ("y", "float"), ("z", "float")]
+    dtype = np.dtype([(name, "<f4") for name, _ in properties])
+    vertices = np.zeros(2, dtype=dtype)
+    vertices["z"] = [2.0, 3.0]
+    splat = tmp_path / "scene.ply"
+    adapter.write_gaussian_ply(splat, properties, vertices)
+    report_path = tmp_path / "report.json"
+    assert adapter.main([
+        "prune", "--splat", str(splat), "--model", str(model),
+        "--masks-dir", str(masks_dir), "--tracks", str(tracks_path),
+        "--pruned-out", str(tmp_path / "pruned.ply"),
+        "--isolation-dir", str(tmp_path / "isolation"),
+        "--report", str(report_path),
+        "--min-views", "1", "--min-fraction", "0.6",
+    ]) == 0
+    report = _json.loads(report_path.read_text())
+    assert report["frames_skipped_unregistered"] == 1
+    assert report["gaussians_total"] == 2
+
+
+def test_export_boxes_skips_unregistered_median_frame(tmp_path):
+    # Finding 4: when the median finite record's frame was not
+    # registered by COLMAP, export-boxes must use a registered
+    # frame's pose instead of raising KeyError.
+    import json as _json
+    model = tmp_path / "model"
+    model.mkdir()
+    write_cameras_bin(model / "cameras.bin", {1: ("PINHOLE", 1920, 1080, [1000.0, 1000.0, 960.0, 540.0])})
+    write_images_bin(model / "images.bin", [
+        {"id": 1, "qvec": (1.0, 0.0, 0.0, 0.0), "tvec": (0.0, 0.0, 0.0), "camera_id": 1,
+         "name": "frame_000001.jpg", "points": []},
+    ])
+    frames = [
+        {"frame_index": 0, "image": "frame_000009.jpg", "score": 1.0,
+         "center_m": [5.0, 5.0, 9.0], "dims_m": [1.0, 1.0, 1.0], "mask_px": 10},
+        {"frame_index": 1, "image": "frame_000001.jpg", "score": 1.0,
+         "center_m": [0.0, 0.0, 2.0], "dims_m": [0.5, 1.5, 0.6], "mask_px": 10},
+        {"frame_index": 2, "image": "frame_000008.jpg", "score": 1.0,
+         "center_m": [5.0, 5.0, 9.0], "dims_m": [1.0, 1.0, 1.0], "mask_px": 10},
+    ]
+    tracks = {"n_frames": 3, "objects": [
+        {"index": 0, "prompt_box": {"prompt": "person"}, "start_frame": 0, "frames": frames}]}
+    tracks_path = tmp_path / "tracks.json"
+    tracks_path.write_text(_json.dumps(tracks))
+    out = tmp_path / "boxes.json"
+    assert adapter.main(["export-boxes", "--tracks", str(tracks_path),
+                         "--model", str(model), "--out", str(out)]) == 0
+    payload = _json.loads(out.read_text())
+    assert payload["objects"][0]["reference_image"] == "frame_000001.jpg"

@@ -656,9 +656,10 @@ def _load_wildtrack_env(src: Path) -> None:
     if not env_file.is_file():
         raise RuntimeError(f"WildTrack3D environment file not found: {env_file}")
     proc = subprocess.run(
-        ["bash", "-c", f'set -a; source "{env_file}" >/dev/null 2>&1; env -0'],
+        ["bash", "-c", 'set -a; source "$WT3D_ENV_FILE" >/dev/null 2>&1; env -0'],
         capture_output=True,
         check=True,
+        env={**os.environ, "WT3D_ENV_FILE": str(env_file)},
     )
     applied = 0
     for entry in proc.stdout.split(b"\0"):
@@ -1288,9 +1289,11 @@ def cmd_prune(args: argparse.Namespace) -> int:
         frames_by_image[name] = position
 
     masks_root = Path(args.masks_dir)
+    registered_names = {im["name"] for im in images}
     masks_by_object: dict[int, dict[str, np.ndarray]] = {}
     bands: dict[int, dict[str, tuple[float, float] | None]] = {}
     band_methods = {"box_corners": 0, "max_dim": 0, "none": 0}
+    skipped_unregistered = 0
     for object_record in tracks["objects"]:
         object_index = int(object_record["index"])
         object_dir = masks_root / f"object_{object_index}"
@@ -1298,6 +1301,15 @@ def cmd_prune(args: argparse.Namespace) -> int:
         band_by_image: dict[str, tuple[float, float] | None] = {}
         for frame_record in object_record["frames"]:
             name = frame_record["image"]
+            if name not in registered_names:
+                # The tracker wrote a record for every extracted
+                # frame, but warp-masks only warps the frames COLMAP
+                # registered into the undistorted model. An
+                # unregistered frame has no warped mask by design and
+                # no view in the classification; skip it instead of
+                # failing the whole prune.
+                skipped_unregistered += 1
+                continue
             mask_path = object_dir / f"{name}.png"
             if not mask_path.is_file():
                 raise RuntimeError(f"missing warped mask {mask_path}")
@@ -1354,6 +1366,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         "band_margin_m": args.band_margin,
         "depth_scale": depth_scale,
         "band_methods": band_methods,
+        "frames_skipped_unregistered": skipped_unregistered,
         "borderline": borderline,
         "views_in_frame_median": float(np.median(result["views_in_frame"])),
         "objects": [],
@@ -1383,20 +1396,26 @@ def cmd_prune(args: argparse.Namespace) -> int:
         if len(kept_positions) and finite_records:
             centroid = kept_positions.mean(axis=0)
             extents = kept_positions.max(axis=0) - kept_positions.min(axis=0)
-            median_record = finite_records[len(finite_records) // 2]
-            median_dims = np.median(
-                np.asarray([r["dims_m"] for r in finite_records], dtype=float), axis=0
-            )
-            expected_centroid = expected_centroid_colmap(
-                median_record["center_m"], image_by_name[median_record["image"]], scale
-            )
             entry["centroid_colmap"] = centroid.tolist()
             entry["extents_colmap"] = extents.tolist()
-            entry["expected_centroid_colmap"] = expected_centroid
-            entry["centroid_distance_colmap"] = float(
-                np.linalg.norm(centroid - np.asarray(expected_centroid, dtype=float))
-            )
-            entry["expected_extents_colmap"] = (median_dims * scale).tolist()
+            # The expected centroid needs the reference frame's pose;
+            # only a frame COLMAP registered has one.
+            registered_finite = [
+                r for r in finite_records if r["image"] in image_by_name
+            ]
+            if registered_finite:
+                median_record = registered_finite[len(registered_finite) // 2]
+                median_dims = np.median(
+                    np.asarray([r["dims_m"] for r in registered_finite], dtype=float), axis=0
+                )
+                expected_centroid = expected_centroid_colmap(
+                    median_record["center_m"], image_by_name[median_record["image"]], scale
+                )
+                entry["expected_centroid_colmap"] = expected_centroid
+                entry["centroid_distance_colmap"] = float(
+                    np.linalg.norm(centroid - np.asarray(expected_centroid, dtype=float))
+                )
+                entry["expected_extents_colmap"] = (median_dims * scale).tolist()
         report["objects"].append(entry)
     Path(args.report).parent.mkdir(parents=True, exist_ok=True)
     Path(args.report).write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
@@ -1637,7 +1656,9 @@ def cmd_export_boxes(args: argparse.Namespace) -> int:
     for obj in tracks.get("objects", []):
         finite = [
             r for r in obj.get("frames", [])
-            if _finite_vec(r.get("center_m"), 3) is not None and _finite_vec(r.get("dims_m"), 3) is not None
+            if _finite_vec(r.get("center_m"), 3) is not None
+            and _finite_vec(r.get("dims_m"), 3) is not None
+            and r.get("image") in image_by_name
         ]
         if not finite:
             continue
