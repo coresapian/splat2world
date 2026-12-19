@@ -60,12 +60,15 @@ import json
 import math
 from pathlib import Path
 
-import gaussio
+# gaussio was extracted 2026-12-07 into the standalone splat-packages
+# repo (gaussio 0.1.0). It is imported lazily inside _load_splat so the
+# pure helpers and unit tests in this module do not require the GPU
+# runtime package to be installed.
+def _load_splat(path: Path):
+    """Load a Gaussian splat PLY via gaussio."""
+    import gaussio
 
-# Extracted 2026-12-07 into the standalone splat-packages repo
-# (gaussio 0.1.0); this alias keeps the old name working for
-# existing callers, including SPHERE on ai-gpu.
-_load_splat = gaussio.load_splat
+    return gaussio.load_splat(path)
 # _cameras stays local: it must call the fixed local
 # _cam_from_world_matrix below; the gausscam 0.1.0 reader calls
 # its own unfixed copy and would return 3x4 matrices, so this
@@ -203,6 +206,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-save-intermediates", action="store_true",
                         help="do not save per-view depth/opacity/mask maps")
     args = parser.parse_args(argv)
+
+    if not 0.0 < args.image_scale_factor <= 1.0:
+        raise ValueError(
+            "--image-scale-factor must be in (0, 1], "
+            f"got {args.image_scale_factor}"
+        )
+    if not 0.0 <= args.opacity_threshold <= 1.0:
+        raise ValueError(
+            "--opacity-threshold must be between 0 and 1, "
+            f"got {args.opacity_threshold}"
+        )
+    if args.voxel_length < 0.0:
+        raise ValueError(
+            f"--voxel-length must be zero or positive, got {args.voxel_length}"
+        )
 
     import numpy as np
     import open3d as o3d
