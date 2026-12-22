@@ -392,6 +392,9 @@ def _refined_scene(frame_index, corners_rgb, tmp_path):
 def test_real_scene_frame250_rectangle_refined_scale(tmp_path):
     out = _refined_scene(FRAME_INDEX, CORNERS_RGB, tmp_path)
     rect, solve = out["rect"], out["solve"]
+    # The laptop deck is a solid face: the iteration-6 hollow /
+    # wrong-plane diagnostic must stay clear on it.
+    assert rect["suspect_outline"] is False, rect["suspect_reason"]
     assert solve["verdict"] == "accepted", solve["reasons"]
     # The iteration-3 baseline on this frame was +4.38 percent; the
     # brief for iteration 4 sets the target at within 2 percent.
@@ -418,6 +421,7 @@ def test_real_scene_frame250_rectangle_refined_scale(tmp_path):
 def test_real_scene_frame120_rectangle_refined_scale(tmp_path):
     out = _refined_scene(FRAME_INDEX_120, CORNERS_RGB_120, tmp_path)
     rect, solve = out["rect"], out["solve"]
+    assert rect["suspect_outline"] is False, rect["suspect_reason"]
     assert solve["verdict"] == "accepted", solve["reasons"]
     assert solve["scale_m_per_unit"] == pytest.approx(
         out["normaliser"], rel=0.025)

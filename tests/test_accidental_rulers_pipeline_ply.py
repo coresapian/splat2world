@@ -64,6 +64,10 @@ FRONT_IMAGE = "frame_0001.jpg"
 # the bottom grille band, the height on the right frame post.
 WIDTH_CORNERS_PX = [(35, 900), (445, 900), (445, 1120), (35, 1120)]
 HEIGHT_CORNERS_PX = [(412, 30), (468, 30), (468, 1120), (412, 1120)]
+# The whole front face in one outline -- the hollow-object case the
+# iteration-6 diagnostic exists for.  Its plane fit comes from the
+# interior surfaces behind the glass, not the cabinet's face.
+WHOLE_FRONT_CORNERS_PX = [(35, 30), (468, 30), (468, 1120), (35, 1120)]
 
 
 def _run_session(store_dir, plan):
@@ -312,7 +316,11 @@ def test_pipeline_ply_cooler_scale(tmp_path):
             "point_map_path": str(map_path),
             "corners": [list(c) for c in HEIGHT_CORNERS_PX],
         })
-        measured = {"width": width, "height": height}
+        whole = await _call(session, "ruler_measure_polygon", {
+            "point_map_path": str(map_path),
+            "corners": [list(c) for c in WHOLE_FRONT_CORNERS_PX],
+        })
+        measured = {"width": width, "height": height, "whole": whole}
         search = await _call(session, "ruler_web_search", {
             "query": "Premium Levella PRF65DX single door merchandiser "
                      "refrigerator manual production dimension",
@@ -350,11 +358,32 @@ def test_pipeline_ply_cooler_scale(tmp_path):
         return {"measured": measured, "page": page,
                 "manual_url": manual_url}
 
+
+def _assert_outline_diagnostic(measured):
+    """Iteration 6: the hollow / wrong-plane diagnostic, on this scene.
+
+    The whole-front outline must be flagged suspect (its fit mixes
+    the interior surfaces behind the glass), and so must the grille
+    band (vent slats with the interior behind them -- its width span
+    is still the one the proof uses, carried by the band's frame;
+    the warning is about the fit, and it is honest for both).  The
+    solid frame post must stay clear.
+    """
+    whole = measured["whole"]
+    assert whole["suspect_outline"] is True, whole
+    assert whole["plane_residual_rel"] > ar.SUSPECT_RESIDUAL_REL
+    assert whole["fit_on_plane_fraction"] < 0.25
+    assert measured["width"]["suspect_outline"] is True
+    assert measured["height"]["suspect_outline"] is False
+    assert measured["height"]["plane_residual_rel"] < (
+        ar.SUSPECT_RESIDUAL_REL / 2)
+
     try:
         out = _run_session(tmp_path / "store", plan)
     except Exception as exc:
         pytest.skip(f"live MCP workflow unavailable: {exc}")
     measured = out["measured"]
+    _assert_outline_diagnostic(measured)
     width_spans = measured["width"]["spans"]
     height_spans = measured["height"]["spans"]
     span_w = float(np.mean([width_spans[0], width_spans[2]]))
