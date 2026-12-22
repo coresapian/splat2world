@@ -243,7 +243,6 @@ def ruler_measure_span(
     return {"point_map": point_map_path, "p1": p1, "p2": p2, "span": span}
 
 
-
 @server.tool()
 def ruler_measure_rectangle(
     point_map_path: str, corners: list[list[float]]
