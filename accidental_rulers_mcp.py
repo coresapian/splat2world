@@ -269,6 +269,7 @@ def ruler_measure_rectangle(
     )
     return {"point_map": point_map_path, "corners": corners, **result}
 
+
 @server.tool()
 def ruler_propose_queries(labels: list[str]) -> dict:
     """Propose ruler lookup queries from scene object labels.
