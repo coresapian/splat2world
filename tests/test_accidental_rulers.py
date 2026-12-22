@@ -423,3 +423,94 @@ def test_live_lookup_named_product_iphone_height():
     dist = _live_lookup("iPhone 15 Pro Max", "height")
     assert dist.median_m == pytest.approx(0.1599, rel=0.02)
     assert dist.sources
+
+
+# ---------------------------------------------------------------------------
+# Rectangle footprint measurement (iteration 4)
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_rectangle_map(contaminate, seed=0):
+    """A tilted 0.30 x 0.20 m rectangle on a plane, raycast per pixel.
+
+    Background is a parallel plane 0.30 m behind the object.  With
+    ``contaminate`` the pixels within 1.2 px of the rectangle's
+    silhouette have their points blended halfway toward the
+    background point on the same ray -- the mixed-pixel behaviour
+    that biases corner-to-corner chords on real depth maps.
+    Returns (point_map, corners, width, depth) with the corners in
+    perimeter order (width edge first, then the depth edge).
+    """
+    rng = np.random.default_rng(seed)
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    th_y, th_x = np.radians(20), np.radians(28)
+    rot_y = np.array([[np.cos(th_y), 0, np.sin(th_y)], [0, 1, 0],
+                      [-np.sin(th_y), 0, np.cos(th_y)]])
+    rot_x = np.array([[1, 0, 0], [0, np.cos(th_x), -np.sin(th_x)],
+                      [0, np.sin(th_x), np.cos(th_x)]])
+    rot = rot_y @ rot_x
+    axis_u = rot @ np.array([1.0, 0, 0])
+    axis_v = rot @ np.array([0, 1.0, 0])
+    normal = rot @ np.array([0, 0, 1.0])
+    centre = np.array([0.0, 0.02, 0.85])
+    width, depth = 0.30, 0.20
+    ys, xs = np.mgrid[0:img_h, 0:img_w]
+    dirs = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.ones_like(xs, dtype=float)], axis=-1)
+
+    def intersect(plane_centre):
+        t = float(plane_centre @ normal) / (dirs @ normal)
+        return dirs * t[..., None]
+
+    obj = intersect(centre)
+    back = intersect(centre + np.array([0, 0, 0.30]))
+    rel = obj - centre
+    pu, pv = rel @ axis_u, rel @ axis_v
+    inside = (np.abs(pu) <= width / 2) & (np.abs(pv) <= depth / 2)
+    point_map = np.where(inside[..., None], obj, back)
+    if contaminate:
+        scale = fx / obj[..., 2]
+        margin = np.minimum((width / 2 - np.abs(pu)) * scale,
+                            (depth / 2 - np.abs(pv)) * scale)
+        blend = np.where(np.abs(margin) < 1.2, 0.5, 0.0)[..., None]
+        point_map = point_map * (1 - blend) + back * blend
+    point_map = point_map + rng.normal(0, 0.0008, point_map.shape)
+    corners = []
+    for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        corner3 = centre + axis_u * sx * width / 2 + axis_v * sy * depth / 2
+        proj = (corner3[0] / corner3[2] * fx + cx,
+                corner3[1] / corner3[2] * fy + cy)
+        best = None
+        for dx in range(-3, 4):
+            for dy in range(-3, 4):
+                px, py = int(round(proj[0])) + dx, int(round(proj[1])) + dy
+                if 0 <= px < img_w and 0 <= py < img_h and inside[py, px]:
+                    d2 = (px - proj[0]) ** 2 + (py - proj[1]) ** 2
+                    if best is None or d2 < best[0]:
+                        best = (d2, (px, py))
+        corners.append(best[1])
+    return point_map, corners, width, depth
+
+
+def test_rectangle_spans_clean_map():
+    point_map, corners, width, depth = _synthetic_rectangle_map(False)
+    result = ar.rectangle_spans_from_point_map(point_map, corners)
+    assert result["span_a"] == pytest.approx(width, rel=0.015)
+    assert result["span_b"] == pytest.approx(depth, rel=0.015)
+    assert result["on_plane_points"] > 1000
+
+
+def test_rectangle_spans_recover_from_boundary_contamination():
+    point_map, corners, width, depth = _synthetic_rectangle_map(True)
+    result = ar.rectangle_spans_from_point_map(point_map, corners)
+    raw_a = ar.span_from_point_map(point_map, corners[0], corners[1])
+    raw_b = ar.span_from_point_map(point_map, corners[1], corners[2])
+    # The footprint spans stay within 4 percent of the truth while
+    # the corner chords -- the only measurement available before
+    # iteration 4 -- are off by more than twice as much.
+    assert result["span_a"] == pytest.approx(width, rel=0.04)
+    assert result["span_b"] == pytest.approx(depth, rel=0.04)
+    assert abs(raw_a / width - 1) > 2 * abs(result["span_a"] / width - 1)
+    assert abs(raw_b / depth - 1) > 2 * abs(result["span_b"] / depth - 1)

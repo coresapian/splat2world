@@ -79,6 +79,7 @@ def test_mcp_server_lists_tools(tmp_path):
         "ruler_size_distribution",
         "ruler_solve_scale",
         "ruler_measure_span",
+        "ruler_measure_rectangle",
         "ruler_propose_queries",
     ):
         assert expected in names
@@ -461,3 +462,28 @@ def test_live_mcp_switch_plate_standard_size(tmp_path):
     # as separate mixture components, never as the primary.
     assert width["median_m"] == pytest.approx(0.06985, rel=0.03)
     assert height["median_m"] == pytest.approx(0.1143, rel=0.03)
+
+
+def test_mcp_measure_rectangle_roundtrip(tmp_path):
+    # Flat rectangular ruler: points inside the quad lie on the
+    # plane z = 1, everything outside on a parallel plane at
+    # z = 1.3, so the footprint spans are known exactly.
+    point_map = np.zeros((240, 320, 3))
+    ys, xs = np.mgrid[0:240, 0:320]
+    point_map[:, :, 0] = (xs - 160) / 300.0
+    point_map[:, :, 1] = (ys - 120) / 300.0
+    point_map[:, :, 2] = 1.3
+    point_map[50:191, 60:261, 2] = 1.0
+    map_path = tmp_path / "rect.npy"
+    np.save(map_path, point_map)
+    corners = [[60, 50], [260, 50], [260, 190], [60, 190]]
+
+    async def plan(session):
+        return await _call(session, "ruler_measure_rectangle", {
+            "point_map_path": str(map_path), "corners": corners,
+        })
+
+    out = _run_session(tmp_path, plan)
+    assert out["span_a"] == pytest.approx(200 / 300.0, rel=0.03)
+    assert out["span_b"] == pytest.approx(140 / 300.0, rel=0.03)
+    assert out["on_plane_points"] > 1000
