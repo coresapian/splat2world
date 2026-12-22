@@ -31,6 +31,11 @@ Tools
   solver with posterior-variance acceptance gate and outlier rejection.
 - ``ruler_measure_span(point_map_path, p1, p2)`` -- relative 3D span
   between two image endpoints on a saved NumPy point map (.npy).
+- ``ruler_propose_queries(labels)`` -- the manual-prompt candidate
+  path: turn object labels seen in a scene into lookup queries.
+  Automatic detection in images is NOT implemented (the repo's
+  detector, WildDet3D, is not importable from this environment);
+  labels are supplied by the human or the agent viewing the scene.
 
 The evidence store and lookup cache live in the directory named by
 the ACCIDENTAL_RULERS_DIR environment variable, or in
@@ -230,6 +235,26 @@ def ruler_measure_span(
         point_map, (float(p1[0]), float(p1[1])), (float(p2[0]), float(p2[1]))
     )
     return {"point_map": point_map_path, "p1": p1, "p2": p2, "span": span}
+
+
+@server.tool()
+def ruler_propose_queries(labels: list[str]) -> dict:
+    """Propose ruler lookup queries from scene object labels.
+
+    The manual-prompt candidate path: you (or the user) supply the
+    object labels visible in a scene, and this returns, per label, the
+    dimensions worth measuring and a ready-made query for
+    ruler_web_search.  Automatic detection in images is not
+    implemented -- the repo's detector (WildDet3D) is not importable
+    from this server's environment; the response's
+    ``automatic_detection`` field reports that status honestly.
+    Proposals assert no sizes; every size still goes through search,
+    fetch, confirmation and ruler_record_evidence.
+    """
+    return {
+        "proposals": ar.propose_ruler_queries(labels),
+        "automatic_detection": ar.automatic_detection_status(),
+    }
 
 
 def main() -> None:
