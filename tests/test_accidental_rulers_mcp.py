@@ -80,6 +80,8 @@ def test_mcp_server_lists_tools(tmp_path):
         "ruler_solve_scale",
         "ruler_measure_span",
         "ruler_measure_rectangle",
+        "ruler_measure_polygon",
+        "ruler_measure_polygon_ply",
         "ruler_propose_queries",
     ):
         assert expected in names
@@ -486,4 +488,62 @@ def test_mcp_measure_rectangle_roundtrip(tmp_path):
     out = _run_session(tmp_path, plan)
     assert out["span_a"] == pytest.approx(200 / 300.0, rel=0.03)
     assert out["span_b"] == pytest.approx(140 / 300.0, rel=0.03)
+    assert out["on_plane_points"] > 1000
+
+
+def test_mcp_measure_polygon_roundtrip(tmp_path):
+    # L-shaped flat ruler on the plane z = 1, background on a parallel
+    # plane at z = 1.3: the footprint spans are known exactly, and the
+    # notch must stay empty (concave outline).
+    point_map = np.zeros((240, 320, 3))
+    ys, xs = np.mgrid[0:240, 0:320]
+    point_map[:, :, 0] = (xs - 160) / 300.0
+    point_map[:, :, 1] = (ys - 120) / 300.0
+    point_map[:, :, 2] = 1.3
+    point_map[50:121, 60:261, 2] = 1.0
+    point_map[120:191, 60:161, 2] = 1.0
+    map_path = tmp_path / "lshape.npy"
+    np.save(map_path, point_map)
+    corners = [[60, 50], [260, 50], [260, 120], [160, 120], [160, 190],
+               [60, 190]]
+
+    async def plan(session):
+        return await _call(session, "ruler_measure_polygon", {
+            "point_map_path": str(map_path), "corners": corners,
+        })
+
+    out = _run_session(tmp_path, plan)
+    assert out["spans"][0] == pytest.approx(200 / 300.0, rel=0.03)
+    assert out["spans"][5] == pytest.approx(140 / 300.0, rel=0.03)
+    assert out["on_plane_points"] > 1000
+
+
+def test_mcp_measure_polygon_ply_roundtrip(tmp_path):
+    # A rectangle of points on the plane z = 1 in an ascii PLY, with
+    # a background grid on a parallel plane at z = 1.3: the cloud
+    # footprint spans are known exactly.
+    gx, gy = np.mgrid[-0.30:0.301:0.01, -0.20:0.201:0.01]
+    front = np.stack([gx.ravel(), gy.ravel(),
+                      np.ones(gx.size)], axis=1)
+    bx, by = np.mgrid[-0.45:0.451:0.03, -0.35:0.351:0.03]
+    back = np.stack([bx.ravel(), by.ravel(),
+                     np.full(bx.size, 1.3)], axis=1)
+    verts = np.concatenate([front, back])
+    ply_path = tmp_path / "scene.ply"
+    lines = ["ply", "format ascii 1.0", f"element vertex {len(verts)}",
+             "property float x", "property float y", "property float z",
+             "end_header"]
+    lines += [" ".join(repr(float(v)) for v in row) for row in verts]
+    ply_path.write_text("\n".join(lines) + "\n")
+    corners = [[-0.30, -0.20, 1.0], [0.30, -0.20, 1.0],
+               [0.30, 0.20, 1.0], [-0.30, 0.20, 1.0]]
+
+    async def plan(session):
+        return await _call(session, "ruler_measure_polygon_ply", {
+            "ply_path": str(ply_path), "corners": corners,
+        })
+
+    out = _run_session(tmp_path, plan)
+    assert out["spans"][0] == pytest.approx(0.60, rel=0.03)
+    assert out["spans"][1] == pytest.approx(0.40, rel=0.03)
     assert out["on_plane_points"] > 1000

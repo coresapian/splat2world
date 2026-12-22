@@ -270,14 +270,17 @@ the manual-prompt path above remains the candidate step.
 
 - One global scale per scene. The module cannot fix geometry that is
   wrong by different amounts in different places.
-- Rectangle footprint spans assume a planar ruler whose four
-  corners can be supplied, and a point map whose interior
-  samples of the ruler's surface are clean. A neighbouring
-  surface coplanar with the ruler inside the expanded outline
-  would inflate the footprint; the outline is the only guard,
-  so corners should hug the object. Single-span chords remain
-  the fallback for non-rectangular rulers, with the accuracy
-  the iteration-3 example shows.
+- Footprint spans (rectangle and polygon) assume a planar ruler
+  whose outline corners can be supplied, and a point map or cloud
+  whose samples of the ruler's surface are clean -- and, for a
+  hollow object such as a glass-front cabinet, an outline that
+  bounds a solid part of the surface, since an outline around the
+  whole front fits its plane from whatever surfaces fill it. A
+  neighbouring surface coplanar with the ruler inside the
+  expanded outline would inflate the footprint; the outline is
+  the only guard, so corners should hug the object. Single-span
+  chords remain the fallback for non-planar rulers, with the
+  accuracy the iteration-3 example shows.
 - Ruler measurement input is supplied, or computed from two endpoints
   on a point/depth map. **Automatic detection and segmentation of
   rulers in images is not implemented** — the candidate step above is
@@ -499,3 +502,74 @@ so its model -- and therefore its size -- cannot be identified
 from the frames with the confidence a ruler requires. No other
 capture exists in the local capture store, so no second-capture
 proof is claimed.
+
+## Polygon footprint spans and a pipeline-PLY proof (iteration 5)
+
+Iteration 5 generalises the footprint measurement in two directions
+and then proves the module end to end on a scene produced by this
+repository's own reconstruction pipeline.
+
+**Planar polygons on point maps** (`polygon_spans_from_point_map`,
+MCP tool `ruler_measure_polygon`): the outline is any polygon in
+perimeter order, not just a rectangle -- books, paper sheets, signs,
+tiles with cut corners, L-shaped panels. The plane fit samples the
+outline interior eroded by a tenth of the smaller bounding-box side;
+the inside test is an even-odd ray-casting point-in-polygon test,
+which stays correct for concave outlines (the rectangle path's
+half-plane test is only valid for convex quads; an L-shape's notch
+is the case it gets wrong). A span is reported per outline edge:
+the trimmed extent of the on-plane points along that edge's
+in-plane axis, i.e. the object's extent in the edge's direction.
+One subtlety found by test: the in-plane inside test is skipped
+for the point-map route, because its outline is built from sampled
+corner points that silhouette blending can pull inward (on the
+synthetic octagon it clipped the height extent by 14 percent); the
+pixel-space region selection, which works in the exact coordinates
+the corners were supplied in, is the reliable filter there. On
+synthetic maps (tilted plane, parallel background, silhouette
+blending) the octagon's width and height extents recover within
+4 percent while the corner chord across the same axis errs by
+22 percent, and an L-shape's two arm extents recover within
+4 percent.
+
+**Point clouds** (`polygon_spans_from_points`, MCP tool
+`ruler_measure_polygon_ply`, plus `load_ply_points` for ascii and
+binary PLY vertex positions): the same footprint measurement
+directly on an unstructured cloud, with the outline supplied as
+3D points near the ruler's corners and the plane fitted from cloud
+points near the outline (corners and edge segments). On a synthetic
+cloud with 8 mm corner-pick error, background points and
+boundary-blended points, the octagon extents recover within
+3 percent and beat the corner-extent estimate from the picked
+corners alone.
+
+**Pipeline-PLY proof** (`tests/test_accidental_rulers_pipeline_ply.py`):
+the scene is a single-door glass-front merchandiser cooler
+reconstructed by the pipeline itself (DVLT-refined poses, FasterGS
+training, TSDF mesh fusion) from an 80-frame orbit that was
+generated from one product photograph. The test renders a depth
+map of the run's TSDF mesh from the run's COLMAP front camera,
+back-projects it to a point map, and measures the cabinet front
+with the polygon tool. Because the cabinet is hollow behind glass,
+each span is measured on a solid front-plane part that fills its
+own outline: the width (0.3464 units) on the bottom grille band,
+the height (0.8946 units) on the right frame post; a whole-front
+outline instead fits its "plane" from the interior surfaces and is
+not used. The live lookup (the manufacturer's manual dimension
+table, fetched through the MCP tools; one mirror refuses the
+fetcher with HTTP 403 and the other serves it) lists four models;
+the measured spans identify the smallest, 575 x 1645 mm, because
+its width- and height-implied scales disagree least (1.660 versus
+1.839, 0.102 in log space; the runner-up model disagrees by
+0.140). The solver **rejects** the scale: posterior uncertainty
+0.051 in log space against the 0.050 acceptance gate, with
+leave-one-out scales of 1.660 and 1.839. The rejection is the
+honest result -- the generated orbit distorted the cabinet's
+proportions by roughly a tenth vertically -- and no scaled PLY is
+written, per the module's rule that a rejected scale is withheld.
+No independent metric reference exists for this scene. What the
+proof establishes is narrower and still the point: the module now
+runs end to end on a real pipeline output -- PLY in, spans
+measured, size looked up live, model identified, gated verdict
+out -- and its gate catches a distorted reconstruction instead of
+certifying it.

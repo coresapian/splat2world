@@ -270,6 +270,68 @@ def ruler_measure_rectangle(
 
 
 @server.tool()
+def ruler_measure_polygon(
+    point_map_path: str,
+    corners: list[list[float]],
+    edges: list[list[int]] | None = None,
+) -> dict:
+    """Measure per-edge spans of a planar polygonal ruler on a point map.
+
+    ``corners`` are the ruler's [x, y] pixel corners in perimeter
+    order (at least three); ``edges`` optionally names the outline
+    edges to report as [i, j] corner-index pairs (default: every
+    adjacent pair).  This is the polygon generalisation of
+    ruler_measure_rectangle, for flat rulers that are not rectangles
+    -- books, paper sheets, signs, tiles with cut corners, L-shaped
+    panels.  It fits the ruler's surface plane from the eroded
+    interior of the outline and measures, per edge, the footprint
+    extent of the on-plane points along that edge's axis; the inside
+    test is a ray-casting point-in-polygon test, so concave outlines
+    (an L-shape's notch) are handled correctly.  Each span is the
+    object's extent in its edge's direction -- the quantity a
+    looked-up width, height or depth is compared with in
+    ruler_solve_scale.  Returns the spans, the raw corner-chord
+    lengths for comparison, the plane fit quality and point counts.
+    """
+    point_map = np.load(point_map_path)
+    result = ar.polygon_spans_from_point_map(
+        point_map,
+        [(float(c[0]), float(c[1])) for c in corners],
+        edges=[(int(e[0]), int(e[1])) for e in edges] if edges else None,
+    )
+    return {"point_map": point_map_path, "corners": corners, **result}
+
+
+@server.tool()
+def ruler_measure_polygon_ply(
+    ply_path: str,
+    corners: list[list[float]],
+    edges: list[list[int]] | None = None,
+) -> dict:
+    """Measure per-edge spans of a planar polygonal ruler in a PLY scene.
+
+    The point-cloud variant of ruler_measure_polygon, for measuring a
+    ruler directly in a reconstructed PLY (for example a scene
+    produced by this repository's reconstruction pipeline).
+    ``corners`` are [x, y, z] points near the ruler's outline corners
+    in perimeter order (at least three); ``edges`` optionally names
+    the outline edges to report as [i, j] corner-index pairs
+    (default: every adjacent pair).  The ruler's plane is fitted from
+    the PLY's points near the outline, and each span is the footprint
+    extent of the on-plane points inside the outline along that
+    edge's axis.  Returns the spans, the raw corner-chord lengths for
+    comparison, the plane fit quality and point counts.
+    """
+    points = ar.load_ply_points(ply_path)
+    result = ar.polygon_spans_from_points(
+        points,
+        [(float(c[0]), float(c[1]), float(c[2])) for c in corners],
+        edges=[(int(e[0]), int(e[1])) for e in edges] if edges else None,
+    )
+    return {"ply": ply_path, "corners": corners, **result}
+
+
+@server.tool()
 def ruler_propose_queries(labels: list[str]) -> dict:
     """Propose ruler lookup queries from scene object labels.
 
