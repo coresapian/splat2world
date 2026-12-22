@@ -500,6 +500,11 @@ def test_rectangle_spans_clean_map():
     assert result["span_a"] == pytest.approx(width, rel=0.015)
     assert result["span_b"] == pytest.approx(depth, rel=0.015)
     assert result["on_plane_points"] > 1000
+    # A solid face: the hollow / wrong-plane diagnostic stays clear.
+    assert result["suspect_outline"] is False
+    assert result["suspect_reason"] is None
+    assert result["plane_residual_rel"] < ar.SUSPECT_RESIDUAL_REL
+    assert result["fit_on_plane_fraction"] > 0.9
 
 
 def test_rectangle_spans_recover_from_boundary_contamination():
@@ -623,6 +628,83 @@ def test_polygon_spans_octagon_clean_map():
     assert result["spans"][0] == pytest.approx(0.40, rel=0.015)
     assert result["spans"][2] == pytest.approx(0.26, rel=0.015)
     assert result["on_plane_points"] > 1000
+    assert result["suspect_outline"] is False
+    assert result["plane_residual_rel"] < ar.SUSPECT_RESIDUAL_REL
+
+
+def _synthetic_hollow_map(seed=3):
+    """A hollow-front object: frame band on the front plane, interior
+    recessed on a parallel plane 0.18 behind it, inside one outline.
+
+    Same raycast construction as _synthetic_polygon_map.  The outline
+    is the 0.40 x 0.26 rectangle; points within 0.045 (plane units)
+    of its boundary sit on the front plane, the rest of the interior
+    on the recessed plane.  Returns (point_map, corners).
+    """
+    rng = np.random.default_rng(seed)
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    th_y, th_x = np.radians(20), np.radians(28)
+    rot_y = np.array([[np.cos(th_y), 0, np.sin(th_y)], [0, 1, 0],
+                      [-np.sin(th_y), 0, np.cos(th_y)]])
+    rot_x = np.array([[1, 0, 0], [0, np.cos(th_x), -np.sin(th_x)],
+                      [0, np.sin(th_x), np.cos(th_x)]])
+    rot = rot_y @ rot_x
+    axis_u = rot @ np.array([1.0, 0, 0])
+    axis_v = rot @ np.array([0, 1.0, 0])
+    normal = rot @ np.array([0, 0, 1.0])
+    centre = np.array([0.0, 0.02, 0.85])
+    ys, xs = np.mgrid[0:img_h, 0:img_w]
+    dirs = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.ones_like(xs, dtype=float)], axis=-1)
+
+    def intersect(plane_centre):
+        t = float(plane_centre @ normal) / (dirs @ normal)
+        return dirs * t[..., None]
+
+    front = intersect(centre)
+    recessed = intersect(centre + np.array([0, 0, 0.18]))
+    back = intersect(centre + np.array([0, 0, 0.30]))
+    rel = front - centre
+    pu, pv = rel @ axis_u, rel @ axis_v
+    verts = np.array([(-0.20, -0.13), (0.20, -0.13), (0.20, 0.13),
+                      (-0.20, 0.13)])
+    inside = ar._points_in_polygon(pu.ravel(), pv.ravel(),
+                                   verts).reshape(pu.shape)
+    dist = np.full(pu.shape, np.inf)
+    for i in range(len(verts)):
+        a = verts[i]
+        b = verts[(i + 1) % len(verts)]
+        ab = b - a
+        tt = np.clip(((pu - a[0]) * ab[0] + (pv - a[1]) * ab[1])
+                     / float(ab @ ab), 0.0, 1.0)
+        dist = np.minimum(dist, np.hypot(pu - (a[0] + tt * ab[0]),
+                                         pv - (a[1] + tt * ab[1])))
+    point_map = np.where(inside[..., None], recessed, back)
+    band = inside & (dist < 0.045)
+    point_map = np.where(band[..., None], front, point_map)
+    point_map = point_map + rng.normal(0, 0.0008, point_map.shape)
+    corners = []
+    for vx, vy in verts:
+        corner3 = centre + axis_u * vx + axis_v * vy
+        proj = (corner3[0] / corner3[2] * fx + cx,
+                corner3[1] / corner3[2] * fy + cy)
+        corners.append((int(round(proj[0])), int(round(proj[1]))))
+    return point_map, corners
+
+
+def test_polygon_spans_hollow_outline_is_flagged_suspect():
+    # The diagnostic's reason to exist: an outline around a hollow
+    # front fits a mixture of the frame band and the recessed
+    # interior, and the module must say so instead of presenting
+    # the spans as a solid-face measurement.
+    point_map, corners = _synthetic_hollow_map()
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    assert result["suspect_outline"] is True
+    assert result["suspect_reason"]
+    assert result["plane_residual_rel"] > ar.SUSPECT_RESIDUAL_REL
+    assert result["fit_on_plane_fraction"] < 0.5
 
 
 def test_polygon_spans_octagon_contaminated_map():
@@ -686,6 +768,7 @@ def test_polygon_spans_from_points_cloud():
     result = ar.polygon_spans_from_points(cloud, corners)
     assert result["spans"][0] == pytest.approx(0.40, rel=0.03)
     assert result["spans"][2] == pytest.approx(0.26, rel=0.03)
+    assert result["suspect_outline"] is False
     # The corner-extent estimate from the perturbed corners alone is
     # worse than the footprint span on the width axis.
     corner_uv = np.array([(np.array(c) - centre) @ axis_u

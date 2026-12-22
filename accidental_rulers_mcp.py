@@ -261,6 +261,11 @@ def ruler_measure_rectangle(
     percent.  Returns the refined spans, the raw chord means for
     comparison, the plane fit quality and the point counts; combine
     the refined spans with looked-up real sizes in ruler_solve_scale.
+    The result also carries the hollow / wrong-plane diagnostic
+    (suspect_outline, plane_residual_rel, fit_on_plane_fraction):
+    a suspect verdict means the fitted plane looks like a mixture
+    of surfaces -- the outline probably bounds a hollow object --
+    and a solid part outline should be measured instead.
     """
     point_map = np.load(point_map_path)
     result = ar.rectangle_spans_from_point_map(
@@ -287,7 +292,7 @@ def ruler_measure_polygon(
     interior of the outline and measures, per edge, the footprint
     extent of the on-plane points along that edge's axis; the inside
     test is a ray-casting point-in-polygon test, so concave outlines
-    (an L-shape's notch) are handled correctly.  Each span is the
+    (an L-shape's notch) are handled correctly.  The result carries the same hollow / wrong-plane diagnostic as ruler_measure_rectangle (suspect_outline and its supporting numbers).  Each span is the
     object's extent in its edge's direction -- the quantity a
     looked-up width, height or depth is compared with in
     ruler_solve_scale.  Returns the spans, the raw corner-chord

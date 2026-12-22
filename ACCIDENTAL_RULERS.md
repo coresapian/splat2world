@@ -275,7 +275,11 @@ the manual-prompt path above remains the candidate step.
   whose samples of the ruler's surface are clean -- and, for a
   hollow object such as a glass-front cabinet, an outline that
   bounds a solid part of the surface, since an outline around the
-  whole front fits its plane from whatever surfaces fill it. A
+  whole front fits its plane from whatever surfaces fill it. Every
+  footprint measurement now carries an automatic diagnostic for
+  exactly this case (see the iteration-6 section at the end): a
+  `suspect_outline` warning fires when the plane fit looks like a
+  mixture of surfaces rather than one solid face. A
   neighbouring surface coplanar with the ruler inside the
   expanded outline would inflate the footprint; the outline is
   the only guard, so corners should hug the object. Single-span
@@ -368,6 +372,15 @@ than twice as much); an MCP round-trip for
 `ruler_measure_rectangle`; and two refined real-scene tests
 (frames 250 and 120, below) asserting the solved scale within
 2 and 2.5 percent of the capture's reference.
+
+Iteration 6 adds: synthetic and real assertions for the hollow /
+wrong-plane outline diagnostic (next section) -- a synthetic
+hollow-front fixture (frame band on the front plane, interior
+recessed behind it) must be flagged suspect, the clean synthetic
+rectangle, octagon and point-cloud cases must stay clear, the
+cooler pipeline scene's whole-front and grille-band outlines must
+be flagged while its solid frame post stays clear, and the laptop
+deck on both real-capture frames must stay clear.
 
 ## Example run: a real scene (iteration 3)
 
@@ -573,3 +586,37 @@ runs end to end on a real pipeline output -- PLY in, spans
 measured, size looked up live, model identified, gated verdict
 out -- and its gate catches a distorted reconstruction instead of
 certifying it.
+
+## Hollow / wrong-plane outline diagnostic (iteration 6)
+
+Iteration 5 worked around the hollow-ruler trap by hand: on the
+cooler pipeline scene it measured each span on a solid part
+outline, because a whole-front outline fits its "plane" from the
+interior surfaces behind the glass. Iteration 6 makes that check
+automatic. Every footprint measurement (rectangle, polygon on a
+point map, polygon on a point cloud) now also returns:
+
+- `plane_residual_rel` -- the plane fit's residual standard
+  deviation divided by the mean measured span;
+- `fit_on_plane_fraction` -- the fraction of the plane-fit
+  samples lying within the footprint tolerance of the fitted
+  plane;
+- `suspect_outline` and `suspect_reason` -- the warning itself.
+
+The threshold was tuned on measured cases, not by intuition.
+Solid faces: the laptop deck on the two real-capture frames
+measures a residual ratio of 0.003, and the cooler's solid frame
+post 0.011, with on-plane fractions of 0.86 and up. Mixed-surface
+fits: the cooler's whole-front outline measures 0.115 with an
+on-plane fraction of 0.088, and its vented grille band 0.094 with
+0.092 -- the grille's fit samples are mostly the interior behind
+the slats, so the warning is honest there too; its width span is
+still carried by the band's frame, and the warning is about the
+fit, not a claim that every span from a flagged outline is wrong.
+The threshold sits at 0.04: more than 3x above every measured
+solid face, more than 2x below every measured mixed-surface fit.
+A second condition (on-plane fraction under 0.25 together with a
+residual ratio above half the threshold) guards the case where
+trimming hides the spread. The warning never changes the spans;
+it tells the caller to measure a solid part outline, or pick a
+different ruler.

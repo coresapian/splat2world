@@ -1552,6 +1552,86 @@ def _robust_plane_fit(points: np.ndarray, rounds: int = 3):
     return origin, normal, residual_std
 
 
+# ---------------------------------------------------------------------------
+# Hollow / wrong-plane outline diagnostic (iteration 6)
+#
+# A footprint measurement is only as good as the plane it fits.  On a
+# hollow object (a glass-front cabinet, a vented grille) an outline
+# around the whole object fits its "plane" from whatever interior
+# surfaces fill the outline, and the spans come out on a mixture of
+# surfaces instead of the object's face.  Iteration 5 measured that
+# failure by hand on the pipeline cooler scene; this diagnostic makes
+# it automatic.  Two numbers are reported with every footprint
+# measurement:
+#
+# * ``plane_residual_rel`` -- the plane fit's residual standard
+#   deviation divided by the mean measured span.  Measured values:
+#   solid faces sit at or below 0.011 (laptop deck on two real
+#   capture frames 0.003, cooler frame post 0.011), while
+#   mixed-surface fits sit at or above 0.094 (cooler whole front
+#   0.115, cooler vented grille band 0.094).
+# * ``fit_on_plane_fraction`` -- the fraction of the plane-fit
+#   samples that lie within the footprint tolerance of the fitted
+#   plane.  Solid faces measure 0.64 and up; the mixed-surface fits
+#   measure 0.09.
+#
+# ``suspect_outline`` is set when the residual ratio exceeds
+# SUSPECT_RESIDUAL_REL (0.04 -- above every measured solid face by
+# more than 3x, below every measured mixed-surface fit by more than
+# 2x), or when the on-plane fraction is under
+# SUSPECT_FIT_FRACTION (0.25) together with a residual ratio above
+# half the threshold.  The warning never changes the spans; it tells
+# the caller the outline probably bounds a hollow or mixed surface
+# and a solid part outline (or a different ruler) should be used.
+# ---------------------------------------------------------------------------
+
+SUSPECT_RESIDUAL_REL = 0.04
+SUSPECT_FIT_FRACTION = 0.25
+
+
+def _outline_diagnostic(residual_std, mean_span, fit_distances, tol):
+    """Hollow / wrong-plane diagnostic for one footprint fit."""
+    residual_rel = (
+        float(residual_std) / float(mean_span) if mean_span > 0 else None
+    )
+    fraction = None
+    if fit_distances is not None and tol and tol > 0:
+        dist = np.asarray(fit_distances, dtype=float)
+        dist = dist[np.isfinite(dist)]
+        if len(dist):
+            fraction = float(np.mean(dist < tol))
+    suspect = False
+    reason = None
+    if residual_rel is not None and residual_rel > SUSPECT_RESIDUAL_REL:
+        suspect = True
+        reason = (
+            f"plane residual is {residual_rel:.3f} of the mean span "
+            f"(threshold {SUSPECT_RESIDUAL_REL}); the fitted plane "
+            "looks like a mixture of surfaces, not one solid face -- "
+            "the outline may bound a hollow object; measure a solid "
+            "part outline instead"
+        )
+    elif (
+        fraction is not None
+        and fraction < SUSPECT_FIT_FRACTION
+        and residual_rel is not None
+        and residual_rel > SUSPECT_RESIDUAL_REL / 2.0
+    ):
+        suspect = True
+        reason = (
+            f"only {fraction:.2f} of the plane-fit samples lie on "
+            "the fitted plane and the residual ratio is "
+            f"{residual_rel:.3f}; the outline may bound a hollow "
+            "object; measure a solid part outline instead"
+        )
+    return {
+        "plane_residual_rel": residual_rel,
+        "fit_on_plane_fraction": fraction,
+        "suspect_outline": suspect,
+        "suspect_reason": reason,
+    }
+
+
 def rectangle_spans_from_point_map(
     point_map: np.ndarray,
     corners,
@@ -1664,9 +1744,13 @@ def rectangle_spans_from_point_map(
     proj_b = (on_plane - origin) @ axis_b
     span_a = float(np.quantile(proj_a, 1 - trim) - np.quantile(proj_a, trim))
     span_b = float(np.quantile(proj_b, 1 - trim) - np.quantile(proj_b, trim))
+    fit_distances = np.abs((np.array(grid) - origin) @ normal)
+    diagnostic = _outline_diagnostic(
+        residual_std, (span_a + span_b) / 2.0, fit_distances, tol)
     return {
         "span_a": span_a,
         "span_b": span_b,
+        **diagnostic,
         "raw_span_a": float(raw_span_a),
         "raw_span_b": float(raw_span_b),
         "raw_edges": [float(s) for s in raw_edges],
@@ -1756,7 +1840,8 @@ def _resolve_edges(edges, n):
 
 def _footprint_core(region_points, outline2d, origin, normal, basis_u,
                     basis_v, *, tol, trim, expand, edges,
-                    pre_filtered=False):
+                    pre_filtered=False, residual_std=None,
+                    fit_distances=None):
     """Shared footprint measurement on candidate points.
 
     Keeps the points that lie within ``tol`` of the fitted plane and
@@ -1794,7 +1879,7 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
         vals = proj @ (axis / length)
         spans.append(float(np.quantile(vals, 1.0 - trim)
                            - np.quantile(vals, trim)))
-    return {
+    result = {
         "spans": spans,
         "edges": [list(e) for e in edges],
         "span_a": spans[0],
@@ -1803,6 +1888,10 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
         "on_plane_points": int(len(proj)),
         "plane_tol": float(tol),
     }
+    if residual_std is not None:
+        result.update(_outline_diagnostic(
+            residual_std, float(np.mean(spans)), fit_distances, tol))
+    return result
 
 
 def polygon_spans_from_point_map(
@@ -1884,10 +1973,12 @@ def polygon_spans_from_point_map(
     region_mask = _points_in_polygon(flat_x, flat_y,
                                      expanded_px).reshape(arr.shape[:2])
     tol = tol_frac * float(np.mean(raw_edges))
+    fit_distances = np.abs((samples - origin) @ normal)
     result = _footprint_core(arr[region_mask], outline2d, origin, normal,
                              basis_u, basis_v, tol=tol, trim=trim,
                              expand=expand, edges=edge_list,
-                             pre_filtered=True)
+                             pre_filtered=True, residual_std=residual_std,
+                             fit_distances=fit_distances)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
     return result
@@ -1954,8 +2045,8 @@ def polygon_spans_from_points(
         fit_points = pts[order[: max(64, 4 * n)]]
     if len(fit_points) > 20000:
         fit_points = fit_points[:: int(np.ceil(len(fit_points) / 20000))]
-    origin, normal, residual_std = _robust_plane_fit(
-        np.concatenate([corner_arr, fit_points]))
+    fit_set = np.concatenate([corner_arr, fit_points])
+    origin, normal, residual_std = _robust_plane_fit(fit_set)
 
     basis_u = corner_arr[1] - corner_arr[0]
     basis_u = basis_u - normal * float(np.dot(basis_u, normal))
@@ -1967,9 +2058,11 @@ def polygon_spans_from_points(
     outline2d = np.stack([(corner_arr - origin) @ basis_u,
                            (corner_arr - origin) @ basis_v], axis=1)
     tol = tol_frac * mean_edge
+    fit_distances = np.abs((fit_set - origin) @ normal)
     result = _footprint_core(pts, outline2d, origin, normal, basis_u,
                              basis_v, tol=tol, trim=trim, expand=expand,
-                             edges=edge_list)
+                             edges=edge_list, residual_std=residual_std,
+                             fit_distances=fit_distances)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
     return result
