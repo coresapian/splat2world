@@ -1678,6 +1678,373 @@ def rectangle_spans_from_point_map(
 
 
 # ---------------------------------------------------------------------------
+# Polygon footprint spans (iteration 5)
+#
+# rectangle_spans_from_point_map (iteration 4) measures a rectangular
+# ruler from the extent of the on-plane points inside its outline.
+# The functions here generalise that footprint idea in two directions:
+#
+# * polygon_spans_from_point_map: the outline is any planar polygon
+#   (n corners in perimeter order) on a point map -- books, paper
+#   sheets, signs, tiles with cut corners, L-shaped panels.  The
+#   inside test is an even-odd ray-casting point-in-polygon test,
+#   which stays correct for concave outlines; the rectangle path's
+#   half-plane test is only valid for convex quads.
+# * polygon_spans_from_points: the same measurement directly on an
+#   unstructured point cloud (for example the vertices of a
+#   reconstructed PLY scene), with the outline supplied as 3D points
+#   near the ruler's corners and the plane fitted from cloud points
+#   near the outline (corners and edge segments).
+#
+# In both cases a span is reported per outline edge: the trimmed
+# quantile range of the on-plane projections along that edge's
+# in-plane axis, i.e. the object's extent in the edge's direction --
+# the quantity a looked-up width / height / depth is compared with.
+# ---------------------------------------------------------------------------
+
+
+def _points_in_polygon(xs, ys, poly):
+    """Even-odd ray-casting point-in-polygon test (vectorised).
+
+    ``poly`` is an (n, 2) array of vertices in perimeter order.  The
+    even-odd rule is correct for concave outlines (the notch of an
+    L-shape is outside), unlike a half-plane sign test, which is only
+    valid for convex polygons.
+    """
+    xs = np.asarray(xs, dtype=float)
+    ys = np.asarray(ys, dtype=float)
+    inside = np.zeros(np.broadcast(xs, ys).shape, dtype=bool)
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = float(poly[i][0]), float(poly[i][1])
+        x2, y2 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        crosses = (y1 > ys) != (y2 > ys)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x_int = x1 + (ys - y1) * (x2 - x1) / (y2 - y1)
+        inside ^= crosses & (xs < x_int)
+    return inside
+
+
+def _polygon_centroid_2d(poly):
+    """Area centroid of a simple polygon (vertex mean if degenerate)."""
+    poly = np.asarray(poly, dtype=float)
+    x, y = poly[:, 0], poly[:, 1]
+    cross = x * np.roll(y, -1) - np.roll(x, -1) * y
+    area = 0.5 * float(np.sum(cross))
+    if abs(area) < 1e-15:
+        return poly.mean(axis=0)
+    cx = float(np.sum((x + np.roll(x, -1)) * cross)) / (6.0 * area)
+    cy = float(np.sum((y + np.roll(y, -1)) * cross)) / (6.0 * area)
+    return np.array([cx, cy])
+
+
+def _resolve_edges(edges, n):
+    """Normalise the ``edges`` argument: adjacent pairs by default."""
+    if edges is None:
+        return [(i, (i + 1) % n) for i in range(n)]
+    out = []
+    for pair in edges:
+        i, j = int(pair[0]), int(pair[1])
+        if not (0 <= i < n and 0 <= j < n) or i == j:
+            raise ValueError(
+                f"invalid outline edge ({i}, {j}) for {n} corners")
+        out.append((i, j))
+    if not out:
+        raise ValueError("edges must name at least one outline edge")
+    return out
+
+
+def _footprint_core(region_points, outline2d, origin, normal, basis_u,
+                    basis_v, *, tol, trim, expand, edges,
+                    pre_filtered=False):
+    """Shared footprint measurement on candidate points.
+
+    Keeps the points that lie within ``tol`` of the fitted plane and
+    project inside the outline expanded by ``expand`` about its area
+    centroid, then reports, per requested edge, the ``trim``-quantile
+    range of the projections along that edge's in-plane axis.  With
+    ``pre_filtered`` the caller has already restricted the points to
+    the expanded outline in its own (exact) coordinate space, and the
+    in-plane inside test -- whose outline comes from sampled corner
+    points that silhouette contamination can pull inward -- is
+    skipped.
+    """
+    region = np.asarray(region_points, dtype=float)
+    region = region[np.all(np.isfinite(region), axis=1)]
+    if len(region) < 50:
+        raise ValueError("too few candidate points in the outline region")
+    on_plane = region[np.abs((region - origin) @ normal) < tol]
+    if len(on_plane) < 50:
+        raise ValueError("too few on-plane points in the outline region")
+    proj = np.stack([(on_plane - origin) @ basis_u,
+                     (on_plane - origin) @ basis_v], axis=1)
+    if not pre_filtered:
+        centroid = _polygon_centroid_2d(outline2d)
+        expanded = centroid + (outline2d - centroid) * (1.0 + expand)
+        keep = _points_in_polygon(proj[:, 0], proj[:, 1], expanded)
+        proj = proj[keep]
+    if len(proj) < 50:
+        raise ValueError("too few on-plane points inside the outline")
+    spans = []
+    for i, j in edges:
+        axis = outline2d[j] - outline2d[i]
+        length = float(np.linalg.norm(axis))
+        if length <= 0:
+            raise ValueError("degenerate outline edge")
+        vals = proj @ (axis / length)
+        spans.append(float(np.quantile(vals, 1.0 - trim)
+                           - np.quantile(vals, trim)))
+    return {
+        "spans": spans,
+        "edges": [list(e) for e in edges],
+        "span_a": spans[0],
+        "span_b": spans[1] if len(spans) > 1 else None,
+        "region_points": int(len(region)),
+        "on_plane_points": int(len(proj)),
+        "plane_tol": float(tol),
+    }
+
+
+def polygon_spans_from_point_map(
+    point_map,
+    corners,
+    *,
+    expand: float = 0.12,
+    tol_frac: float = 0.025,
+    trim: float = 0.001,
+    inset: float = 0.10,
+    edges=None,
+) -> dict:
+    """Measure per-edge spans of a planar polygonal ruler on a point map.
+
+    ``corners`` are (x, y) pixel coordinates in perimeter order, at
+    least three.  The ruler's plane is fitted robustly from the map
+    points inside the outline eroded by ``inset`` of the outline's
+    smaller bounding-box side (so silhouette blends at the boundary
+    stay out of the fit), then the footprint core measures the extent
+    of the on-plane points inside the expanded outline along each
+    requested edge's axis (all adjacent edge pairs by default).
+
+    Returns the footprint core's dict plus ``raw_edges`` (the
+    corner-to-corner chord lengths, for comparison) and
+    ``plane_residual_std``.
+    """
+    arr = np.asarray(point_map, dtype=float)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("point_map must have shape (H, W, 3)")
+    poly_px = np.array([np.asarray(c, dtype=float) for c in corners])
+    n = len(poly_px)
+    if n < 3:
+        raise ValueError("corners must contain at least three (x, y) points")
+    edge_list = _resolve_edges(edges, n)
+    corner_points = [_bilinear_sample(arr, tuple(c)) for c in poly_px]
+    raw_edges = [float(np.linalg.norm(corner_points[j] - corner_points[i]))
+                 for i, j in edge_list]
+
+    ys, xs = np.mgrid[0:arr.shape[0], 0:arr.shape[1]]
+    flat_x = xs.ravel().astype(float)
+    flat_y = ys.ravel().astype(float)
+    inside = _points_in_polygon(flat_x, flat_y, poly_px).reshape(arr.shape[:2])
+
+    # Erode the inside mask by k pixels (exact box erosion through an
+    # integral image) so the plane fit never sees silhouette blends.
+    span_px = min(poly_px[:, 0].max() - poly_px[:, 0].min(),
+                  poly_px[:, 1].max() - poly_px[:, 1].min())
+    k = max(1, int(round(inset * float(span_px))))
+    h, w = inside.shape
+    integral = np.pad(inside.astype(np.int64),
+                      ((1, 0), (1, 0))).cumsum(0).cumsum(1)
+    y0 = np.clip(np.arange(h) - k, 0, h)
+    y1 = np.clip(np.arange(h) + k + 1, 0, h)
+    x0 = np.clip(np.arange(w) - k, 0, w)
+    x1 = np.clip(np.arange(w) + k + 1, 0, w)
+    sums = (integral[np.ix_(y1, x1)] - integral[np.ix_(y0, x1)]
+            - integral[np.ix_(y1, x0)] + integral[np.ix_(y0, x0)])
+    areas = (y1 - y0)[:, None] * (x1 - x0)[None, :]
+    eroded = inside & (sums == areas)
+    fit_mask = eroded if int(eroded.sum()) >= 50 else inside
+    samples = arr[fit_mask]
+    samples = samples[np.all(np.isfinite(samples), axis=1)]
+    if len(samples) > 4000:
+        samples = samples[:: int(np.ceil(len(samples) / 4000))]
+    origin, normal, residual_std = _robust_plane_fit(samples)
+
+    basis_u = corner_points[1] - corner_points[0]
+    basis_u = basis_u - normal * float(np.dot(basis_u, normal))
+    norm_u = float(np.linalg.norm(basis_u))
+    if norm_u <= 0:
+        raise ValueError("the first two corners do not define a plane axis")
+    basis_u = basis_u / norm_u
+    basis_v = np.cross(normal, basis_u)
+    outline2d = np.stack([(np.array(corner_points) - origin) @ basis_u,
+                          (np.array(corner_points) - origin) @ basis_v],
+                         axis=1)
+    centroid_px = _polygon_centroid_2d(poly_px)
+    expanded_px = centroid_px + (poly_px - centroid_px) * (1.0 + expand)
+    region_mask = _points_in_polygon(flat_x, flat_y,
+                                     expanded_px).reshape(arr.shape[:2])
+    tol = tol_frac * float(np.mean(raw_edges))
+    result = _footprint_core(arr[region_mask], outline2d, origin, normal,
+                             basis_u, basis_v, tol=tol, trim=trim,
+                             expand=expand, edges=edge_list,
+                             pre_filtered=True)
+    result["raw_edges"] = raw_edges
+    result["plane_residual_std"] = float(residual_std)
+    return result
+
+
+def polygon_spans_from_points(
+    points,
+    corners,
+    *,
+    expand: float = 0.12,
+    tol_frac: float = 0.025,
+    trim: float = 0.001,
+    fit_radius_frac: float = 0.30,
+    edges=None,
+) -> dict:
+    """Measure per-edge spans of a planar polygonal ruler in a point cloud.
+
+    The cloud variant of the footprint method, for unstructured
+    points such as the vertices of a reconstructed PLY scene.
+    ``corners`` are (x, y, z) points near the ruler's outline corners
+    in perimeter order (at least three).  The ruler's plane is fitted
+    robustly from the cloud points near the outline -- within
+    ``fit_radius_frac`` of the mean raw edge length of any corner or
+    outline edge segment -- then the footprint core measures the
+    extent of the on-plane points inside the expanded outline along
+    each requested edge's axis (all adjacent edge pairs by default).
+
+    Returns the footprint core's dict plus ``raw_edges`` (the
+    corner-to-corner chord lengths, for comparison) and
+    ``plane_residual_std``.
+    """
+    pts = np.asarray(points, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError("points must have shape (N, 3)")
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    corner_arr = np.array([np.asarray(c, dtype=float) for c in corners])
+    n = len(corner_arr)
+    if n < 3:
+        raise ValueError(
+            "corners must contain at least three (x, y, z) points")
+    edge_list = _resolve_edges(edges, n)
+    raw_edges = [float(np.linalg.norm(corner_arr[j] - corner_arr[i]))
+                 for i, j in edge_list]
+    mean_edge = float(np.mean(raw_edges))
+    radius = fit_radius_frac * mean_edge
+
+    # Distance from every point to the nearest outline feature
+    # (corner or edge segment) selects the plane-fit candidates.
+    d2_min = np.full(len(pts), np.inf)
+    for i in range(n):
+        a = corner_arr[i]
+        b = corner_arr[(i + 1) % n]
+        ab = b - a
+        denom = float(ab @ ab)
+        if denom > 0:
+            tt = np.clip(((pts - a) @ ab) / denom, 0.0, 1.0)
+        else:
+            tt = np.zeros(len(pts))
+        closest = a + tt[:, None] * ab
+        d2_min = np.minimum(d2_min, np.sum((pts - closest) ** 2, axis=1))
+    fit_points = pts[d2_min < radius ** 2]
+    if len(fit_points) < 10:
+        order = np.argsort(d2_min)
+        fit_points = pts[order[: max(64, 4 * n)]]
+    if len(fit_points) > 20000:
+        fit_points = fit_points[:: int(np.ceil(len(fit_points) / 20000))]
+    origin, normal, residual_std = _robust_plane_fit(
+        np.concatenate([corner_arr, fit_points]))
+
+    basis_u = corner_arr[1] - corner_arr[0]
+    basis_u = basis_u - normal * float(np.dot(basis_u, normal))
+    norm_u = float(np.linalg.norm(basis_u))
+    if norm_u <= 0:
+        raise ValueError("the first two corners do not define a plane axis")
+    basis_u = basis_u / norm_u
+    basis_v = np.cross(normal, basis_u)
+    outline2d = np.stack([(corner_arr - origin) @ basis_u,
+                           (corner_arr - origin) @ basis_v], axis=1)
+    tol = tol_frac * mean_edge
+    result = _footprint_core(pts, outline2d, origin, normal, basis_u,
+                             basis_v, tol=tol, trim=trim, expand=expand,
+                             edges=edge_list)
+    result["raw_edges"] = raw_edges
+    result["plane_residual_std"] = float(residual_std)
+    return result
+
+
+def load_ply_points(path: str) -> np.ndarray:
+    """Load a PLY file's vertex positions as an (N, 3) float array.
+
+    Supports ascii and binary (little- or big-endian) PLY with scalar
+    vertex properties -- the layouts written by Open3D, COLMAP
+    exporters, Gaussian-splatting trainers and this repository's own
+    pipeline.  Face elements, when present, are ignored.  The vertex
+    element must be the first element in the file, the layout every
+    writer above produces.
+    """
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    header_end = raw.find(b"end_header")
+    if header_end < 0:
+        raise ValueError("not a PLY file (no end_header)")
+    header = raw[:header_end].decode("ascii", errors="strict")
+    body_start = header_end + len(b"end_header")
+    if raw[body_start:body_start + 1] == b"\r":
+        body_start += 1
+    if raw[body_start:body_start + 1] == b"\n":
+        body_start += 1
+    body = raw[body_start:]
+
+    fmt = None
+    vertex_count = None
+    properties: list[tuple[str, str]] = []
+    first_element = True
+    in_vertex = False
+    for line in header.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "format":
+            fmt = parts[1]
+        elif parts[0] == "element":
+            in_vertex = first_element and parts[1] == "vertex"
+            first_element = False
+            if in_vertex:
+                vertex_count = int(parts[2])
+        elif parts[0] == "property" and in_vertex:
+            if parts[1] == "list":
+                raise ValueError(
+                    "PLY vertex list properties are not supported")
+            properties.append((parts[1], parts[2]))
+    if vertex_count is None:
+        raise ValueError("PLY vertex element must come first and exist")
+    names = [name for _, name in properties]
+    for axis in ("x", "y", "z"):
+        if axis not in names:
+            raise ValueError(f"PLY vertex element has no {axis!r} property")
+
+    if fmt == "ascii":
+        lines = body.decode("ascii").splitlines()
+        out = np.empty((vertex_count, 3))
+        xi, yi, zi = names.index("x"), names.index("y"), names.index("z")
+        for i in range(vertex_count):
+            values = lines[i].split()
+            out[i] = (float(values[xi]), float(values[yi]),
+                      float(values[zi]))
+        return out
+    if fmt not in ("binary_little_endian", "binary_big_endian"):
+        raise ValueError(f"unsupported PLY format {fmt!r}")
+    endian = "<" if fmt == "binary_little_endian" else ">"
+    dtype = np.dtype([(name, endian + _PLY_TYPES[t][0])
+                      for t, name in properties])
+    arr = np.frombuffer(body, dtype=dtype, count=vertex_count)
+    return np.stack([arr["x"], arr["y"], arr["z"]], axis=1).astype(float)
+
+
+# ---------------------------------------------------------------------------
 # PLY scaling
 # ---------------------------------------------------------------------------
 

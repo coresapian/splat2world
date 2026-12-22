@@ -514,3 +514,208 @@ def test_rectangle_spans_recover_from_boundary_contamination():
     assert result["span_b"] == pytest.approx(depth, rel=0.04)
     assert abs(raw_a / width - 1) > 2 * abs(result["span_a"] / width - 1)
     assert abs(raw_b / depth - 1) > 2 * abs(result["span_b"] / depth - 1)
+
+
+# ---------------------------------------------------------------------------
+# Polygon footprint spans (iteration 5)
+# ---------------------------------------------------------------------------
+
+OCTAGON = [(-0.13, -0.13), (0.13, -0.13), (0.20, -0.06), (0.20, 0.06),
+           (0.13, 0.13), (-0.13, 0.13), (-0.20, 0.06), (-0.20, -0.06)]
+L_SHAPE = [(-0.15, -0.15), (0.15, -0.15), (0.15, -0.03), (-0.03, -0.03),
+           (-0.03, 0.15), (-0.15, 0.15)]
+
+
+def test_points_in_polygon_concave():
+    poly = np.array(L_SHAPE)
+    # Interior points of both arms of the L.
+    assert ar._points_in_polygon(np.array([0.10]), np.array([-0.10]), poly)[0]
+    assert ar._points_in_polygon(np.array([-0.10]), np.array([0.10]), poly)[0]
+    # The notch (upper right) is outside -- the case a convex
+    # half-plane test gets wrong.
+    assert not ar._points_in_polygon(np.array([0.10]), np.array([0.10]),
+                                     poly)[0]
+    # Exterior point.
+    assert not ar._points_in_polygon(np.array([0.40]), np.array([0.0]),
+                                     poly)[0]
+
+
+def _synthetic_polygon_map(vertices, contaminate, seed=0):
+    """A planar polygon (plane coordinates, metres) raycast per pixel.
+
+    Same construction as _synthetic_rectangle_map -- tilted plane,
+    parallel background plane 0.30 m behind, optional silhouette
+    blending -- with the rectangle replaced by an arbitrary polygon
+    given in (u, v) plane coordinates.  Returns (point_map, corners)
+    with the corners as the nearest interior pixels to the projected
+    polygon vertices, in perimeter order.
+    """
+    rng = np.random.default_rng(seed)
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    th_y, th_x = np.radians(20), np.radians(28)
+    rot_y = np.array([[np.cos(th_y), 0, np.sin(th_y)], [0, 1, 0],
+                      [-np.sin(th_y), 0, np.cos(th_y)]])
+    rot_x = np.array([[1, 0, 0], [0, np.cos(th_x), -np.sin(th_x)],
+                      [0, np.sin(th_x), np.cos(th_x)]])
+    rot = rot_y @ rot_x
+    axis_u = rot @ np.array([1.0, 0, 0])
+    axis_v = rot @ np.array([0, 1.0, 0])
+    normal = rot @ np.array([0, 0, 1.0])
+    centre = np.array([0.0, 0.02, 0.85])
+    ys, xs = np.mgrid[0:img_h, 0:img_w]
+    dirs = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.ones_like(xs, dtype=float)], axis=-1)
+
+    def intersect(plane_centre):
+        t = float(plane_centre @ normal) / (dirs @ normal)
+        return dirs * t[..., None]
+
+    obj = intersect(centre)
+    back = intersect(centre + np.array([0, 0, 0.30]))
+    rel = obj - centre
+    pu, pv = rel @ axis_u, rel @ axis_v
+    verts = np.array(vertices, dtype=float)
+    inside = ar._points_in_polygon(pu.ravel(), pv.ravel(),
+                                   verts).reshape(pu.shape)
+    point_map = np.where(inside[..., None], obj, back)
+    if contaminate:
+        # Distance from each interior pixel's plane coordinates to
+        # the polygon boundary; pixels within 1.2 px of it blend
+        # halfway toward the background point on the same ray.
+        dist = np.full(pu.shape, np.inf)
+        for i in range(len(verts)):
+            a = verts[i]
+            b = verts[(i + 1) % len(verts)]
+            ab = b - a
+            tt = np.clip(((pu - a[0]) * ab[0] + (pv - a[1]) * ab[1])
+                         / float(ab @ ab), 0.0, 1.0)
+            dist = np.minimum(
+                dist, np.hypot(pu - (a[0] + tt * ab[0]),
+                               pv - (a[1] + tt * ab[1])))
+        scale = fx / obj[..., 2]
+        blend = np.where((dist * scale < 1.2) & inside, 0.5, 0.0)[..., None]
+        point_map = point_map * (1 - blend) + back * blend
+    point_map = point_map + rng.normal(0, 0.0008, point_map.shape)
+    corners = []
+    for vx, vy in vertices:
+        corner3 = centre + axis_u * vx + axis_v * vy
+        proj = (corner3[0] / corner3[2] * fx + cx,
+                corner3[1] / corner3[2] * fy + cy)
+        best = None
+        for dx in range(-4, 5):
+            for dy in range(-4, 5):
+                px, py = int(round(proj[0])) + dx, int(round(proj[1])) + dy
+                if 0 <= px < img_w and 0 <= py < img_h and inside[py, px]:
+                    d2 = (px - proj[0]) ** 2 + (py - proj[1]) ** 2
+                    if best is None or d2 < best[0]:
+                        best = (d2, (px, py))
+        corners.append(best[1])
+    return point_map, corners
+
+
+def test_polygon_spans_octagon_clean_map():
+    point_map, corners = _synthetic_polygon_map(OCTAGON, False)
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    # Edge 0 runs along u: the span is the full width extent (0.40).
+    # Edge 2 runs along v: the span is the full height extent (0.26).
+    assert result["spans"][0] == pytest.approx(0.40, rel=0.015)
+    assert result["spans"][2] == pytest.approx(0.26, rel=0.015)
+    assert result["on_plane_points"] > 1000
+
+
+def test_polygon_spans_octagon_contaminated_map():
+    point_map, corners = _synthetic_polygon_map(OCTAGON, True)
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    # The width chord between the two mid-height corners (indices 7
+    # and 3) samples exactly the blended silhouette pixels; the
+    # footprint span along the same axis stays within 4 percent.
+    chord = ar.span_from_point_map(point_map, corners[7], corners[3])
+    assert result["spans"][0] == pytest.approx(0.40, rel=0.04)
+    assert result["spans"][2] == pytest.approx(0.26, rel=0.04)
+    assert abs(chord / 0.40 - 1) > 2 * abs(result["spans"][0] / 0.40 - 1)
+
+
+def test_polygon_spans_l_shape_map():
+    point_map, corners = _synthetic_polygon_map(L_SHAPE, True)
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    # Bottom edge axis (u): full 0.30 extent.  Left edge axis (v):
+    # full 0.30 extent.  Both are recovered even though the outline
+    # is concave and a quarter of the bounding box is notch.
+    assert result["spans"][0] == pytest.approx(0.30, rel=0.04)
+    assert result["spans"][5] == pytest.approx(0.30, rel=0.04)
+
+
+def test_polygon_spans_from_points_cloud():
+    rng = np.random.default_rng(7)
+    th_y, th_x = np.radians(20), np.radians(28)
+    rot_y = np.array([[np.cos(th_y), 0, np.sin(th_y)], [0, 1, 0],
+                      [-np.sin(th_y), 0, np.cos(th_y)]])
+    rot_x = np.array([[1, 0, 0], [0, np.cos(th_x), -np.sin(th_x)],
+                      [0, np.sin(th_x), np.cos(th_x)]])
+    rot = rot_y @ rot_x
+    axis_u = rot @ np.array([1.0, 0, 0])
+    axis_v = rot @ np.array([0, 1.0, 0])
+    normal = rot @ np.array([0, 0, 1.0])
+    centre = np.array([0.0, 0.02, 0.85])
+    verts = np.array(OCTAGON)
+    # Uniform samples inside the octagon, on its plane.
+    cand = rng.uniform([-0.20, -0.13], [0.20, 0.13], size=(30000, 2))
+    keep = ar._points_in_polygon(cand[:, 0], cand[:, 1], verts)
+    uv = cand[keep][:6000]
+    points = centre + uv[:, [0]] * axis_u + uv[:, [1]] * axis_v
+    points = points + rng.normal(0, 0.0008, points.shape)
+    # Background points on a parallel plane 0.25 behind, plus a
+    # boundary-blended subset pulled 40 percent toward it.
+    back_uv = rng.uniform([-0.20, -0.13], [0.20, 0.13], size=(900, 2))
+    back = (centre + np.array([0, 0, 0.25])
+            + back_uv[:, [0]] * axis_u + back_uv[:, [1]] * axis_v)
+    edge_uv = uv[np.abs(np.abs(uv[:, 0]) - 0.20) < 0.012]
+    blended = edge_uv[:400]
+    blended3 = (centre + blended[:, [0]] * axis_u
+                + blended[:, [1]] * axis_v
+                + np.array([0, 0, 0.25]) * 0.4)
+    cloud = np.concatenate([points, back, blended3])
+    # Supplied corners are the true corners perturbed by ~8 mm, the
+    # realistic accuracy of picking a corner in a reconstruction.
+    corners = []
+    for vx, vy in OCTAGON:
+        c3 = centre + axis_u * vx + axis_v * vy
+        corners.append(tuple(c3 + rng.normal(0, 0.008, 3)))
+    result = ar.polygon_spans_from_points(cloud, corners)
+    assert result["spans"][0] == pytest.approx(0.40, rel=0.03)
+    assert result["spans"][2] == pytest.approx(0.26, rel=0.03)
+    # The corner-extent estimate from the perturbed corners alone is
+    # worse than the footprint span on the width axis.
+    corner_uv = np.array([(np.array(c) - centre) @ axis_u
+                          for c in corners])
+    corner_extent = corner_uv.max() - corner_uv.min()
+    assert abs(corner_extent / 0.40 - 1) > abs(result["spans"][0] / 0.40 - 1)
+
+
+def test_load_ply_points_roundtrip(tmp_path):
+    verts = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0],
+                      [-0.5, 0.25, 100.0], [7.0, -8.0, 9.0]])
+    # ASCII.
+    ascii_path = tmp_path / "a.ply"
+    lines = ["ply", "format ascii 1.0", "element vertex 4",
+             "property float x", "property float y", "property float z",
+             "end_header"]
+    lines += [" ".join(repr(float(v)) for v in row) for row in verts]
+    ascii_path.write_text("\n".join(lines) + "\n")
+    np.testing.assert_allclose(ar.load_ply_points(str(ascii_path)), verts)
+    # Binary little-endian with a face element after the vertices
+    # (the Open3D mesh layout): faces must be ignored.
+    bin_path = tmp_path / "b.ply"
+    header = ("ply\nformat binary_little_endian 1.0\nelement vertex 4\n"
+              "property float x\nproperty float y\nproperty float z\n"
+              "property float nx\nproperty float ny\nproperty float nz\n"
+              "element face 1\nproperty list uchar int vertex_indices\n"
+              "end_header\n")
+    body = b""
+    for row in verts:
+        body += struct.pack("<6f", row[0], row[1], row[2], 0.0, 0.0, 1.0)
+    body += struct.pack("<B3i", 3, 0, 1, 2)
+    bin_path.write_bytes(header.encode("ascii") + body)
+    np.testing.assert_allclose(ar.load_ply_points(str(bin_path)), verts)
