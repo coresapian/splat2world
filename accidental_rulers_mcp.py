@@ -1,0 +1,240 @@
+"""MCP server for accidental rulers: the agentic half of the MAGE method.
+
+This is a Model Context Protocol server (stdio transport) that lives in
+the splat2world repository and exposes the accidental-ruler workflow as
+tools an agent calls.  The agent is the intelligence in the loop: it
+formulates ruler queries, runs ``ruler_web_search``, reads the evidence
+itself with ``ruler_fetch_page`` and ``ruler_extract_dimensions``,
+decides which candidate values are the object's real size, and records
+only confirmed values with ``ruler_record_evidence``.  The deterministic
+library code in :mod:`accidental_rulers` (extraction parser,
+distribution builder, log-space scale solver, span helper) does the
+arithmetic; it never decides what is true.
+
+Tools
+-----
+- ``ruler_web_search(query)`` -- free web search (no API key, no paid
+  service): Wikipedia (English and German), GSMArena, Bing RSS and
+  DuckDuckGo HTML backends; returns titles, URLs and snippets.
+- ``ruler_fetch_page(url)`` -- fetch a page and return its plain text
+  so the agent can read the evidence itself.
+- ``ruler_extract_dimensions(text, dimension)`` -- deterministic
+  candidate extraction from text the agent supplies (or a URL to fetch
+  first).  Candidates are labelled by dimension kind where determinable
+  and are NOT asserted to be true; the agent confirms them.
+- ``ruler_record_evidence(object_name, dimension, value_m, source_url)``
+  -- record one agent-confirmed size into the evidence store.
+- ``ruler_size_distribution(object_name, dimension)`` -- build the
+  log-space size distribution (Student's t / mixture / log-normal)
+  from all recorded evidence for that object.
+- ``ruler_solve_scale(observations)`` -- the log-space MAP scale
+  solver with posterior-variance acceptance gate and outlier rejection.
+- ``ruler_measure_span(point_map_path, p1, p2)`` -- relative 3D span
+  between two image endpoints on a saved NumPy point map (.npy).
+
+The evidence store and lookup cache live in the directory named by
+the ACCIDENTAL_RULERS_DIR environment variable, or in
+``~/.cache/splat2world/accidental_rulers`` by default.
+
+Run with:  python3 accidental_rulers_mcp.py   (stdio MCP transport)
+Requires the ``mcp`` package (official MCP Python SDK, v1 API).
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+from mcp.server.fastmcp import FastMCP
+
+import accidental_rulers as ar
+
+STORE_DIR = os.environ.get("ACCIDENTAL_RULERS_DIR") or ar.default_cache_dir()
+
+server = FastMCP("accidental-rulers")
+
+
+def _store() -> str:
+    os.makedirs(STORE_DIR, exist_ok=True)
+    return STORE_DIR
+
+
+@server.tool()
+def ruler_web_search(query: str) -> dict:
+    """Search the free web for a ruler object (no API key required).
+
+    Returns result titles, URLs, snippets and which backend produced
+    them, plus per-backend errors.  Use this to find specification
+    pages, standards summaries or encyclopaedia articles that state the
+    object's real physical size, then read the promising pages with
+    ruler_fetch_page.
+    """
+    return ar.web_search(query)
+
+
+@server.tool()
+def ruler_fetch_page(url: str, max_chars: int = 30000) -> dict:
+    """Fetch a web page and return its plain text for you to read.
+
+    The text is the evidence: look for the object's stated dimensions,
+    note which dimension kind each value belongs to, and beware sibling
+    sizes (other variants, package dimensions) listed on the same page.
+    """
+    return ar.fetch_page(url, max_chars=max_chars)
+
+
+@server.tool()
+def ruler_extract_dimensions(
+    text: str = "", url: str = "", dimension: str = ""
+) -> dict:
+    """Extract candidate physical dimensions from text, in metres.
+
+    Supply either raw ``text`` (for example from ruler_fetch_page) or a
+    ``url`` to fetch first.  Each candidate carries its value in
+    metres, a dimension kind (height / width / diameter / depth /
+    length) where the surrounding text determines it, and a context
+    snippet.  Candidates are unverified: confirm the object's real size
+    yourself before recording it with ruler_record_evidence.
+    """
+    source = url
+    if not text and url:
+        text = ar.fetch_page(url)["text"]
+    if not text:
+        return {"error": "supply text or a url", "mentions": []}
+    mentions = [
+        {
+            "value_m": m.value_m,
+            "kind": m.kind,
+            "context": m.context,
+            "source_url": m.source_url,
+        }
+        for m in ar.extract_dimensions(text, source)
+        if not dimension or m.kind == dimension
+    ]
+    return {"source_url": source, "mentions": mentions}
+
+
+@server.tool()
+def ruler_record_evidence(
+    object_name: str,
+    dimension: str,
+    value_m: float,
+    source_url: str,
+    note: str = "",
+) -> dict:
+    """Record one confirmed real-world size for an object, with its source.
+
+    Only record values you have confirmed by reading the source page:
+    the value must be the object's own size for the stated dimension
+    kind, not a sibling variant or a package dimension (note variants
+    in ``note`` when you record them under the same object name).
+    Returns the stored record and the evidence count for the object.
+    """
+    record = ar.record_evidence(
+        _store(), object_name, dimension, value_m, source_url, note
+    )
+    count = len(ar.list_evidence(_store(), object_name, dimension))
+    return {"recorded": record, "evidence_count": count}
+
+
+@server.tool()
+def ruler_size_distribution(object_name: str, dimension: str) -> dict:
+    """Build the log-space size distribution from recorded evidence.
+
+    Agreeing values give a narrow Student's t; spread values give a
+    log-normal; well-separated discrete size variants give a mixture
+    whose components are listed, with the most-evidenced component as
+    the reported median.  The result carries every source URL so the
+    size can be audited.
+    """
+    try:
+        dist = ar.distribution_from_evidence(_store(), object_name, dimension)
+    except ar.LookupFailure as exc:
+        return {"error": str(exc)}
+    return dist.to_dict()
+
+
+@server.tool()
+def ruler_solve_scale(observations: list[dict]) -> dict:
+    """Solve a scene's metric scale from ruler observations (MAP, gated).
+
+    Each observation is an object with:
+      name, relative_span (in the reconstruction's units),
+      span_rel_uncertainty (optional, relative, e.g. 0.01),
+    plus one size source:
+      size_median_m (+ size_sigma_log, size_family) -- an explicit
+        distribution, e.g. copied from ruler_size_distribution, or
+      object (+ dimension) -- resolved from recorded evidence, or
+      known_size_m (+ known_sigma_log, known_source).
+
+    The solver combines rulers in log space, rejects outliers,
+    re-solves, and only accepts the scale when the posterior standard
+    deviation in log space is at most 0.05 (about 5 percent).  A
+    rejected verdict withholds the scale: report it, do not use it.
+    """
+    built: list[ar.RulerObservation] = []
+    failures: list[dict] = []
+    for item in observations:
+        obs = ar.RulerObservation(
+            name=item["name"],
+            query=item.get("object", item.get("query", "")),
+            dimension=item.get("dimension", "height"),
+            relative_span=float(item["relative_span"]),
+            span_rel_uncertainty=float(item.get("span_rel_uncertainty", 0.0)),
+            known_size_m=item.get("known_size_m"),
+            known_sigma_log=float(item.get("known_sigma_log", 0.01)),
+            known_source=item.get("known_source", ""),
+        )
+        if item.get("size_median_m"):
+            obs.size = ar.SizeDistribution(
+                query=obs.query or obs.name,
+                dimension=obs.dimension,
+                median_m=float(item["size_median_m"]),
+                sigma_log=float(item.get("size_sigma_log", 0.02)),
+                family=item.get("size_family", "student_t"),
+                sources=item.get("sources", []),
+                source_type="supplied",
+            )
+        elif item.get("object"):
+            try:
+                obs.size = ar.distribution_from_evidence(
+                    _store(), item["object"], obs.dimension
+                )
+            except ar.LookupFailure as exc:
+                failures.append({"name": obs.name, "reason": str(exc)})
+                continue
+        built.append(obs)
+    result = ar.solve_scale(built)
+    report = result.to_dict()
+    report["rulers_rejected"] = failures + report["rulers_rejected"]
+    return {
+        "verdict": "accepted" if result.accepted else "rejected",
+        **report,
+    }
+
+
+@server.tool()
+def ruler_measure_span(
+    point_map_path: str, p1: list[float], p2: list[float]
+) -> dict:
+    """Measure a relative 3D span between two image endpoints.
+
+    ``point_map_path`` is a .npy file holding an H x W x 3 relative
+    point map (the output format of monocular geometry models such as
+    MoGe).  ``p1`` and ``p2`` are [x, y] pixel coordinates of the
+    ruler's endpoints.  Returns the span in the map's relative units;
+    combine it with a looked-up real size in ruler_solve_scale.
+    """
+    point_map = np.load(point_map_path)
+    span = ar.span_from_point_map(
+        point_map, (float(p1[0]), float(p1[1])), (float(p2[0]), float(p2[1]))
+    )
+    return {"point_map": point_map_path, "p1": p1, "p2": p2, "span": span}
+
+
+def main() -> None:
+    server.run()
+
+
+if __name__ == "__main__":
+    main()
