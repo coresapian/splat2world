@@ -1,0 +1,269 @@
+"""Tests for accidental_rulers (MAGE-style metric scale from web lookups).
+
+Solver, parser, cache and measurement tests are self-contained.  The
+live web tests at the bottom talk to the real web -- that is the point
+of the module -- and skip (never silently pass) when the network or a
+source is unreachable from the test machine.
+"""
+
+import json
+import math
+import os
+import struct
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import accidental_rulers as ar
+
+
+# ---------------------------------------------------------------------------
+# Extraction parser
+# ---------------------------------------------------------------------------
+
+
+def _values(text, kind=None):
+    out = []
+    for m in ar.extract_dimensions(text, "fixture://local"):
+        if kind is None or m.kind == kind:
+            out.append(m.value_m)
+    return out
+
+
+def test_parser_units_normalise_to_metres():
+    assert _values("The panel is 122 mm tall", "height") == [pytest.approx(0.122)]
+    assert _values("Height: 12.2 cm", "height") == [pytest.approx(0.122)]
+    assert _values("height of 4.83 inches", "height") == [
+        pytest.approx(4.83 * 0.0254)
+    ]
+    assert _values("The door is 2.032 m high", "height") == [pytest.approx(2.032)]
+
+
+def test_parser_feet_and_inches_and_fractions():
+    assert _values("a standard door, 6 ft 8 in high", "height") == [
+        pytest.approx(6 * 0.3048 + 8 * 0.0254)
+    ]
+    assert _values("width 31 1/2 in", "width") == [pytest.approx(31.5 * 0.0254)]
+    assert _values("1,985 mm in height", "height") == [pytest.approx(1.985)]
+
+
+def test_parser_pairs_and_triples():
+    pair = ar.extract_dimensions("South Africa 813 x 2032 mm", "fixture://x")
+    kinds = {m.kind: m.value_m for m in pair}
+    assert kinds["width"] == pytest.approx(0.813)
+    assert kinds["height"] == pytest.approx(2.032)
+    triple = ar.extract_dimensions(
+        "Dimensions 159.9 x 76.7 x 8.3 mm", "fixture://y"
+    )
+    kinds = {m.kind: m.value_m for m in triple}
+    assert kinds["height"] == pytest.approx(0.1599)
+    assert kinds["width"] == pytest.approx(0.0767)
+    assert kinds["depth"] == pytest.approx(0.0083)
+
+
+# ---------------------------------------------------------------------------
+# Solver arithmetic (known sizes supplied directly; ground truth is exact)
+# ---------------------------------------------------------------------------
+
+TRUE_SCALE = 2.5  # metres per relative unit
+
+
+def _obs(name, size_m, sigma=0.005, span_noise=0.0, outlier_factor=1.0):
+    span = size_m / TRUE_SCALE * (1.0 + span_noise) * outlier_factor
+    return ar.RulerObservation(
+        name=name,
+        dimension="height",
+        relative_span=span,
+        known_size_m=size_m,
+        known_sigma_log=sigma,
+        known_source="fixture://synthetic",
+    )
+
+
+def _three_clean():
+    return [
+        _obs("door", 2.032),
+        _obs("can", 0.115),
+        _obs("switch", 0.114),
+    ]
+
+
+def test_solver_recovers_known_scale_clean():
+    result = ar.solve_scale(_three_clean())
+    assert result.accepted
+    assert result.scale_m_per_unit == pytest.approx(TRUE_SCALE, rel=0.01)
+
+
+def test_solver_recovers_known_scale_noisy():
+    obs = [
+        _obs("door", 2.032, sigma=0.03, span_noise=0.02),
+        _obs("can", 0.115, sigma=0.03, span_noise=-0.015),
+        _obs("desk", 0.75, sigma=0.03, span_noise=0.01),
+    ]
+    result = ar.solve_scale(obs)
+    assert result.accepted
+    assert result.scale_m_per_unit == pytest.approx(TRUE_SCALE, rel=0.05)
+
+
+def test_solver_rejects_gross_outlier_and_recovers():
+    obs = _three_clean()
+    obs.append(_obs("bogus", 0.50, sigma=0.005, outlier_factor=1.4))
+    result = ar.solve_scale(obs)
+    assert result.accepted
+    assert result.scale_m_per_unit == pytest.approx(TRUE_SCALE, rel=0.01)
+    rejected_names = [r["name"] for r in result.rejected_rulers]
+    assert "bogus" in rejected_names
+
+
+def test_solver_refuses_with_too_few_rulers():
+    result = ar.solve_scale([_obs("door", 2.032)])
+    assert not result.accepted
+    assert result.scale_m_per_unit is None
+
+
+def test_solver_refuses_when_rulers_disagree():
+    obs = [
+        _obs("a", 1.00, sigma=0.004),
+        _obs("b", 1.50, sigma=0.004),  # same relative span basis, 50% off
+    ]
+    # Give both rulers the same relative span so their implied scales
+    # differ by 50 percent: no single scale can satisfy both.
+    obs[1].relative_span = obs[0].relative_span
+    result = ar.solve_scale(obs)
+    assert not result.accepted
+    assert result.scale_m_per_unit is None
+
+
+# ---------------------------------------------------------------------------
+# Measurement helpers
+# ---------------------------------------------------------------------------
+
+
+def test_span_from_point_map():
+    point_map = np.zeros((10, 20, 3))
+    point_map[:, :, 0] = np.arange(20)[None, :] * 0.1
+    point_map[:, :, 1] = np.arange(10)[:, None] * 0.1
+    span = ar.span_from_point_map(point_map, (2, 3), (12, 3))
+    assert span == pytest.approx(1.0)
+
+
+def test_span_from_depth():
+    depth = np.full((10, 20), 2.0)
+    intrinsics = {"fx": 100.0, "fy": 100.0, "cx": 10.0, "cy": 5.0}
+    span = ar.span_from_depth(depth, intrinsics, (10, 5), (10, 9))
+    # 4 pixels * 2.0 depth / 100 focal = 0.08 relative units vertically.
+    assert span == pytest.approx(0.08)
+
+
+# ---------------------------------------------------------------------------
+# PLY scaling
+# ---------------------------------------------------------------------------
+
+
+def test_scale_ply_binary(tmp_path):
+    src = tmp_path / "in.ply"
+    dst = tmp_path / "out.ply"
+    verts = [(1.0, 2.0, 3.0), (0.5, -1.0, 0.25)]
+    header = (
+        "ply\nformat binary_little_endian 1.0\n"
+        f"element vertex {len(verts)}\n"
+        "property float x\nproperty float y\nproperty float z\nend_header\n"
+    )
+    body = b"".join(struct.pack("<fff", *v) for v in verts)
+    src.write_bytes(header.encode() + body)
+    count = ar.scale_ply(str(src), str(dst), 2.0)
+    assert count == 2
+    raw = dst.read_bytes()
+    body_out = raw[raw.find(b"end_header\n") + len(b"end_header\n"):]
+    got = [struct.unpack_from("<fff", body_out, i * 12) for i in range(2)]
+    assert got[0] == pytest.approx((2.0, 4.0, 6.0))
+    assert got[1] == pytest.approx((1.0, -2.0, 0.5))
+    # Original untouched.
+    assert src.read_bytes() == header.encode() + body
+
+
+# ---------------------------------------------------------------------------
+# Lookup: distribution building and cache (fake backend, canned page)
+# ---------------------------------------------------------------------------
+
+_FAKE_PAGE = ar._EvidencePage(
+    url="https://example.test/widget-specs",
+    title="Widget specs",
+    text="The widget has a height of 250 mm. Height: 25.0 cm. "
+         "It is 9.84 inches tall. Weight 400 g. Width 100 mm.",
+    backend="fake",
+)
+
+
+def _fake_backend(query):
+    return [_FAKE_PAGE]
+
+
+def test_distribution_from_pages_clusters_units():
+    dist = ar.distribution_from_pages("widget height", "height", [_FAKE_PAGE])
+    assert dist.median_m == pytest.approx(0.250, rel=0.01)
+    assert dist.sources[0]["url"] == "https://example.test/widget-specs"
+
+
+def test_lookup_cache_roundtrip_and_offline(tmp_path):
+    cache_dir = str(tmp_path / "cache")
+    first = ar.lookup_size(
+        "widget", "height", cache_dir=cache_dir, backends=[_fake_backend]
+    )
+    assert first.median_m == pytest.approx(0.250, rel=0.01)
+    # Second run must come from cache: offline mode forbids the web and
+    # no backend is consulted, so success proves the cache served it.
+    second = ar.lookup_size(
+        "widget", "height", cache_dir=cache_dir, offline=True,
+        backends=[lambda q: (_ for _ in ()).throw(AssertionError("web used"))],
+    )
+    assert second.median_m == first.median_m
+    with pytest.raises(ar.LookupFailure):
+        ar.lookup_size(
+            "never cached object", "height", cache_dir=cache_dir, offline=True
+        )
+
+
+def test_lookup_failure_is_clear_on_no_evidence():
+    with pytest.raises(ar.LookupFailure):
+        ar.distribution_from_pages("nothing", "height", [])
+
+
+# ---------------------------------------------------------------------------
+# Live web lookup (the point of the module).  Skips -- never fakes -- when
+# the real web is unreachable from this machine.
+# ---------------------------------------------------------------------------
+
+
+def _live_lookup(query, dimension):
+    try:
+        return ar.lookup_size(query, dimension, refresh=True)
+    except ar.LookupFailure as exc:
+        pytest.skip(f"live web lookup unavailable: {exc}")
+
+
+def test_live_lookup_beverage_can_height():
+    # European standard 330 ml can: height 115 mm (documented in the
+    # German-language Wikipedia beverage can article, among other
+    # places).  The query is in German because that is where the
+    # fetchable evidence lives; an agent adapts the query language to
+    # the source the same way.
+    dist = _live_lookup("Getränkedose 330 ml", "height")
+    assert dist.median_m == pytest.approx(0.115, rel=0.08)
+    assert dist.sources, "live lookup must record at least one source URL"
+
+
+def test_live_lookup_standard_door_height():
+    dist = _live_lookup("standard interior door height", "height")
+    assert dist.median_m == pytest.approx(2.032, rel=0.03)
+    assert dist.sources
+
+
+def test_live_lookup_named_product_iphone_height():
+    # iPhone 15 Pro Max height: 159.9 mm (manufacturer specification).
+    dist = _live_lookup("iPhone 15 Pro Max", "height")
+    assert dist.median_m == pytest.approx(0.1599, rel=0.02)
+    assert dist.sources

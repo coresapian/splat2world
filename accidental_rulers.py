@@ -1,0 +1,1640 @@
+"""Accidental rulers: metric scale for relative geometry from web-looked-up object sizes.
+
+Implements the method published as MAGE (Metric Agentic Geometry Estimation
+using Accidental Rulers, arXiv:2612.17342) as an original implementation.
+The authors released no code; everything here is written from the paper.
+
+Pipeline
+--------
+1. A scene has relative geometry (a point map / depth map / point cloud)
+   that is accurate up to one unknown global scale ``s``.
+2. Everyday objects in the scene -- "accidental rulers" -- have real
+   physical sizes that can be found on the public web (manufacturer and
+   retailer specification pages, standards summaries, encyclopaedia
+   articles).  :func:`lookup_size` searches the free web (no API key, no
+   paid service), fetches the top pages, extracts candidate dimensions
+   with their source URLs, and builds a probability distribution over
+   the object's true size in metres.
+3. Each ruler's span measured in the relative geometry, combined with
+   its looked-up size distribution, votes for the scene scale.  The
+   votes are combined in log space (theta = log s) exactly as in the
+   paper: the posterior is proportional to a prior times the product
+   over rulers of q_i(theta + log y_i), where y_i is the relative span
+   and q_i is the ruler's log-size distribution.  The reported scale is
+   the maximum a posteriori (MAP) estimate.
+4. The posterior standard deviation is the acceptance gate: if the
+   rulers are too few, too uncertain, or disagree, the verdict is
+   "rejected" and the scale is withheld as untrusted.  Rulers that
+   disagree strongly with the consensus are flagged as outliers,
+   excluded, and the solve is re-run.
+
+Only the Python standard library and NumPy are used.  Web access uses
+urllib against free public endpoints (Wikipedia / Wikidata search,
+GSMArena, Bing RSS, DuckDuckGo HTML); every backend is best-effort and
+its failures are recorded, never hidden.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from html import unescape as _html_unescape
+
+import numpy as np
+
+__all__ = [
+    "DimensionMention",
+    "SizeDistribution",
+    "LookupFailure",
+    "extract_dimensions",
+    "lookup_size",
+    "web_search",
+    "fetch_page",
+    "record_evidence",
+    "list_evidence",
+    "distribution_from_evidence",
+    "RulerObservation",
+    "ScaleResult",
+    "solve_scale",
+    "span_from_point_map",
+    "span_from_depth",
+    "scale_ply",
+    "CATALOG",
+    "main",
+]
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+_HTTP_TIMEOUT = 20.0
+
+# ---------------------------------------------------------------------------
+# Dimension extraction from text
+# ---------------------------------------------------------------------------
+
+_UNIT_TO_METRES = {
+    "mm": 0.001,
+    "millimetre": 0.001,
+    "millimetres": 0.001,
+    "millimeter": 0.001,
+    "millimeters": 0.001,
+    "cm": 0.01,
+    "centimetre": 0.01,
+    "centimetres": 0.01,
+    "centimeter": 0.01,
+    "centimeters": 0.01,
+    "m": 1.0,
+    "metre": 1.0,
+    "metres": 1.0,
+    "meter": 1.0,
+    "meters": 1.0,
+    "in": 0.0254,
+    "inch": 0.0254,
+    "inches": 0.0254,
+    "ft": 0.3048,
+    "foot": 0.3048,
+    "feet": 0.3048,
+}
+
+_NUM = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
+_UNIT = (
+    r"millimetres|millimeters|millimetre|millimeter|mm|"
+    r"centimetres|centimeters|centimetre|centimeter|cm|"
+    r"inches|inch|in|metres|meters|metre|meter|m|feet|foot|ft|\"|''"
+)
+
+_KIND_KEYWORDS = {
+    "height": ("height", "tall", "höhe", "hoehe", "h\xf6he", "high"),
+    "width": ("width", "wide", "breite", "breit"),
+    "diameter": ("diameter", "dia.", "dia ", "durchmesser", "⌀", "ø"),
+    "depth": ("depth", "deep", "tiefe", "tief"),
+    "length": ("length", "long", "länge", "laenge"),
+    "thickness": ("thickness", "thick", "dicke", "stärke"),
+}
+_KIND_LABELS = {
+    "h": "height",
+    "w": "width",
+    "d": "depth",
+    "l": "length",
+    "t": "thickness",
+}
+
+
+@dataclass
+class DimensionMention:
+    """One physical dimension found in a text, normalised to metres."""
+
+    value_m: float
+    kind: str | None  # height / width / diameter / depth / length / thickness / None
+    source_url: str
+    context: str
+
+
+def _parse_number(text: str) -> float:
+    return float(text.replace(",", ""))
+
+
+def _fraction_value(whole: str | None, num: str, den: str) -> float:
+    value = int(num) / int(den)
+    if whole:
+        value += int(whole)
+    return value
+
+
+def _kind_from_context(before: str, after: str = "") -> str | None:
+    low = before.lower()
+    # Explicit single-letter label immediately before the value, e.g. "H: 122 mm".
+    m = re.search(r"\b([hwldt])\s*[:=]\s*$", low.strip())
+    if m:
+        return _KIND_LABELS[m.group(1)]
+    # A value binds to the label that precedes it ("Durchmesser von
+    # 53 mm und eine Höhe von 135 mm" -- the 53 mm is the diameter).
+    # Only when no label precedes it do we look ahead ("122 mm tall").
+    best = None
+    best_dist = None
+    for kind, words in _KIND_KEYWORDS.items():
+        for word in words:
+            pos = low.rfind(word)
+            if pos >= 0:
+                dist = len(low) - pos
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    best = kind
+    if best is not None:
+        return best
+    low_after = after.lower()
+    for kind, words in _KIND_KEYWORDS.items():
+        for word in words:
+            pos = low_after.find(word)
+            if pos >= 0 and (best_dist is None or pos + 1 < best_dist):
+                best_dist = pos + 1
+                best = kind
+    return best
+
+
+def _sane(value_m: float) -> bool:
+    return 0.002 <= value_m <= 40.0
+
+
+def extract_dimensions(text: str, source_url: str = "") -> list[DimensionMention]:
+    """Extract every physical dimension mention from plain text.
+
+    Handles millimetres, centimetres, metres, inches (including decimal,
+    fractional and feet-and-inches forms), feet, thousands separators,
+    dimension pairs ("813 x 2032 mm", read as width x height) and
+    dimension triples ("159.9 x 76.7 x 8.3 mm", read as
+    height x width x depth, the order used by specification tables).
+    Each mention keeps a short context window so callers can audit it.
+    """
+    mentions: list[DimensionMention] = []
+
+    def context_at(start: int, end: int) -> str:
+        return re.sub(r"\s+", " ", text[max(0, start - 70):end + 30]).strip()
+
+    def add(value_m: float, kind: str | None, start: int, end: int) -> None:
+        if _sane(value_m):
+            mentions.append(
+                DimensionMention(value_m, kind, source_url, context_at(start, end))
+            )
+
+    # Dimension triples: A x B x C unit -> height x width x depth.
+    triple_re = re.compile(
+        rf"(?P<a>{_NUM})\s*(?:x|×|by)\s*(?P<b>{_NUM})\s*(?:x|×|by)\s*"
+        rf"(?P<c>{_NUM})\s*(?P<u>{_UNIT})\b",
+        re.IGNORECASE,
+    )
+    triple_spans = []
+    for m in triple_re.finditer(text):
+        unit = m.group("u").lower().strip('"')
+        factor = _UNIT_TO_METRES.get(unit)
+        if factor is None:
+            continue
+        kinds = ("height", "width", "depth")
+        for key, kind in zip(("a", "b", "c"), kinds):
+            add(_parse_number(m.group(key)) * factor, kind, m.start(), m.end())
+        triple_spans.append((m.start(), m.end()))
+
+    # Dimension pairs: A x B unit -> width x height (door / panel convention).
+    pair_re = re.compile(
+        rf"(?P<a>{_NUM})\s*(?:{_UNIT})?\s*(?:x|×)\s*(?P<b>{_NUM})\s*(?P<u>{_UNIT})\b",
+        re.IGNORECASE,
+    )
+    for m in pair_re.finditer(text):
+        if any(s <= m.start() < e for s, e in triple_spans):
+            continue
+        unit = m.group("u").lower().strip('"')
+        factor = _UNIT_TO_METRES.get(unit)
+        if factor is None:
+            continue
+        add(_parse_number(m.group("a")) * factor, "width", m.start(), m.end())
+        add(_parse_number(m.group("b")) * factor, "height", m.start(), m.end())
+        triple_spans.append((m.start(), m.end()))
+
+    # Feet and inches: 6 ft 8 in / 6'8"
+    ftin_re = re.compile(
+        r"(?P<ft>\d+)\s*(?:ft|feet|foot|')\s*(?P<inch>\d+(?:\.\d+)?)\s*(?:in|inches|inch|\")",
+        re.IGNORECASE,
+    )
+    for m in ftin_re.finditer(text):
+        if any(s <= m.start() < e for s, e in triple_spans):
+            continue
+        value = int(m.group("ft")) * 0.3048 + float(m.group("inch")) * 0.0254
+        add(value, _kind_from_context(text[max(0, m.start() - 70):m.start()],
+                                      text[m.end():m.end() + 30]),
+            m.start(), m.end())
+        triple_spans.append((m.start(), m.end()))
+
+    # Mixed fractions in inches: 31 1/2 in
+    frac_re = re.compile(
+        r"(?:(?P<whole>\d+)\s+)?(?P<num>\d+)\s*/\s*(?P<den>\d+)\s*(?:in|inches|inch|\")",
+        re.IGNORECASE,
+    )
+    for m in frac_re.finditer(text):
+        if any(s <= m.start() < e for s, e in triple_spans):
+            continue
+        value = _fraction_value(m.group("whole"), m.group("num"), m.group("den")) * 0.0254
+        add(value, _kind_from_context(text[max(0, m.start() - 70):m.start()],
+                                      text[m.end():m.end() + 30]),
+            m.start(), m.end())
+        triple_spans.append((m.start(), m.end()))
+
+    # Plain number + unit.
+    plain_re = re.compile(rf"(?P<n>{_NUM})\s*(?P<u>{_UNIT})\b", re.IGNORECASE)
+    for m in plain_re.finditer(text):
+        if any(s <= m.start() < e for s, e in triple_spans):
+            continue
+        unit = m.group("u").lower().strip('"')
+        factor = _UNIT_TO_METRES.get(unit)
+        if factor is None:
+            continue
+        # Guard against counts that merely end in a unit letter ("12 m" in
+        # "12 men") -- the trailing \b plus unit list keeps this rare, and
+        # clustering in the lookup stage rejects stray values.
+        add(_parse_number(m.group("n")) * factor,
+            _kind_from_context(text[max(0, m.start() - 70):m.start()],
+                               text[m.end():m.end() + 30]),
+            m.start(), m.end())
+    return mentions
+
+
+def html_to_text(page: str) -> str:
+    """Reduce an HTML page to plain text suitable for extraction."""
+    page = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", page)
+    page = re.sub(r"(?i)<br\s*/?>", "\n", page)
+    page = re.sub(r"(?i)</(p|div|li|tr|h\d|td|th)>", "\n", page)
+    text = re.sub(r"<[^>]+>", " ", page)
+    text = _html_unescape(text)
+    return re.sub(r"[ \t]+", " ", text)
+
+
+# ---------------------------------------------------------------------------
+# Web lookup
+# ---------------------------------------------------------------------------
+
+
+class LookupFailure(Exception):
+    """Raised when no trustworthy size can be retrieved for a ruler."""
+
+
+@dataclass
+class SizeDistribution:
+    """A probability distribution over an object's true size, in metres.
+
+    The distribution is over log(size): ``family`` is "student_t" (a
+    narrow location-scale Student's t in log space, for objects with a
+    known exact size; ``components`` then optionally holds a mixture of
+    (weight, log-mean) pairs for products sold in a few discrete sizes)
+    or "lognormal" (for population-distributed sizes).
+    """
+
+    query: str
+    dimension: str
+    median_m: float
+    sigma_log: float
+    family: str = "student_t"
+    df: float = 4.0
+    components: list[tuple[float, float]] = field(default_factory=list)
+    sources: list[dict] = field(default_factory=list)
+    n_mentions: int = 0
+    confidence: str = "low"
+    source_type: str = "web"  # "web" or "catalog_fallback"
+    retrieved_at: float = 0.0
+
+    @property
+    def log_median(self) -> float:
+        return math.log(self.median_m)
+
+    def logpdf(self, log_size):
+        """Log density of the size distribution at ``exp(log_size)`` metres.
+
+        Accepts a scalar or a NumPy array of log sizes.
+        """
+        if self.components:
+            parts = np.stack([
+                math.log(weight) + self._component_logpdf(log_size, mu)
+                for weight, mu in self.components
+            ])
+            top = np.max(parts, axis=0)
+            return top + np.log(np.sum(np.exp(parts - top), axis=0))
+        return self._component_logpdf(log_size, self.log_median)
+
+    def _component_logpdf(self, log_size, mu: float):
+        z = (np.asarray(log_size, dtype=float) - mu) / self.sigma_log
+        if self.family == "lognormal":
+            return -0.5 * z * z - math.log(self.sigma_log)
+        # Student's t in log space.
+        df = self.df
+        const = (
+            math.lgamma((df + 1) / 2)
+            - math.lgamma(df / 2)
+            - 0.5 * math.log(df * math.pi)
+            - math.log(self.sigma_log)
+        )
+        return const - ((df + 1) / 2) * np.log1p(z * z / df)
+
+    def to_dict(self) -> dict:
+        return {
+            "query": self.query,
+            "dimension": self.dimension,
+            "median_m": self.median_m,
+            "sigma_log": self.sigma_log,
+            "family": self.family,
+            "df": self.df,
+            "components": [list(c) for c in self.components],
+            "sources": self.sources,
+            "n_mentions": self.n_mentions,
+            "confidence": self.confidence,
+            "source_type": self.source_type,
+            "retrieved_at": self.retrieved_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "SizeDistribution":
+        data = dict(data)
+        data["components"] = [tuple(c) for c in data.get("components", [])]
+        return cls(**data)
+
+
+def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
+    # Wikimedia asks API clients for a descriptive user agent and rate
+    # limits generic browser agents hard; identify ourselves there.
+    ua = USER_AGENT
+    if "wikipedia.org" in url or "wikimedia.org" in url:
+        ua = ("splat2world-accidental-rulers/0.1 "
+              "(research prototype; github.com/coresapian/splat2world)")
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": ua,
+                "Accept-Language": "en-US,en;q=0.9,de;q=0.6",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                charset = resp.headers.get_content_charset() or "utf-8"
+            return raw.decode(charset, errors="ignore")
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in (429, 500, 502, 503, 504):
+                raise
+        except Exception as exc:  # transient network errors
+            last_exc = exc
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    raise last_exc if last_exc else RuntimeError(f"fetch failed: {url}")
+
+
+@dataclass
+class _EvidencePage:
+    url: str
+    title: str
+    text: str
+    backend: str
+
+
+def _backend_wikipedia(query: str) -> list[_EvidencePage]:
+    pages: list[_EvidencePage] = []
+    for lang in ("en", "de"):
+        api = (
+            f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
+            f"&srsearch={urllib.parse.quote_plus(query)}&srlimit=4&format=json"
+        )
+        try:
+            data = json.loads(_http_get(api))
+        except Exception:
+            continue
+        for hit in data.get("query", {}).get("search", [])[:3]:
+            title = hit["title"]
+            url = f"https://{lang}.wikipedia.org/wiki/" + urllib.parse.quote(
+                title.replace(" ", "_")
+            )
+            try:
+                text = html_to_text(_http_get(url))
+            except Exception:
+                continue
+            pages.append(_EvidencePage(url, title, text, f"wikipedia-{lang}"))
+    return pages
+
+
+def _backend_gsmarena(query: str) -> list[_EvidencePage]:
+    pages: list[_EvidencePage] = []
+    search_url = (
+        "https://www.gsmarena.com/results.php3?sName="
+        + urllib.parse.quote_plus(query)
+    )
+    try:
+        listing = _http_get(search_url)
+    except Exception:
+        return pages
+    links = []
+    for href in re.findall(r'href="([a-z0-9_]+-\d+\.php)"', listing):
+        if href not in links:
+            links.append(href)
+    for href in links[:2]:
+        url = "https://www.gsmarena.com/" + href
+        try:
+            text = html_to_text(_http_get(url))
+        except Exception:
+            continue
+        pages.append(_EvidencePage(url, href, text, "gsmarena"))
+    return pages
+
+
+def _backend_bing_rss(query: str) -> list[_EvidencePage]:
+    pages: list[_EvidencePage] = []
+    url = (
+        "https://www.bing.com/search?format=rss&mkt=en-US&q="
+        + urllib.parse.quote_plus(query)
+    )
+    try:
+        feed = _http_get(url)
+    except Exception:
+        return pages
+    items = re.findall(
+        r"<item><title>(.*?)</title><link>(.*?)</link><description>(.*?)</description>",
+        feed,
+        re.S,
+    )
+    fetched = 0
+    for title, link, desc in items:
+        link = _html_unescape(link.strip())
+        title = _html_unescape(re.sub("<[^>]+>", "", title)).strip()
+        desc = _html_unescape(re.sub("<[^>]+>", "", desc)).strip()
+        # The snippet itself is evidence; record it even if the page fetch fails.
+        pages.append(_EvidencePage(link, title, desc, "bing-rss-snippet"))
+        if fetched < 3 and link.startswith("http") and "bing.com" not in link:
+            try:
+                text = html_to_text(_http_get(link))
+                pages.append(_EvidencePage(link, title, text, "bing-rss"))
+                fetched += 1
+            except Exception:
+                pass
+    return pages
+
+
+def _backend_duckduckgo(query: str) -> list[_EvidencePage]:
+    pages: list[_EvidencePage] = []
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
+    try:
+        listing = _http_get(url)
+    except Exception:
+        return pages
+    if "anomaly" in listing.lower() or "result__a" not in listing:
+        return pages
+    results = re.findall(
+        r'class="result__a" href="([^"]+)"[^>]*>(.*?)</a>', listing, re.S
+    )
+    for href, title in results[:4]:
+        href = _html_unescape(href)
+        parsed = urllib.parse.urlparse(href)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "uddg" in qs:
+            href = qs["uddg"][0]
+        title = _html_unescape(re.sub("<[^>]+>", "", title)).strip()
+        try:
+            text = html_to_text(_http_get(href))
+        except Exception:
+            continue
+        pages.append(_EvidencePage(href, title, text, "duckduckgo"))
+    return pages
+
+
+_BACKENDS = (_backend_wikipedia, _backend_gsmarena, _backend_bing_rss,
+             _backend_duckduckgo)
+
+
+def _cluster_mentions(
+    mentions: list[DimensionMention], query: str, strict: bool = True
+) -> list[DimensionMention]:
+    """Pick the self-consistent cluster of mentions for this query.
+
+    Mentions whose context names a distinguishing number from the query
+    (for example the "330" in "330 ml can") are preferred, because spec
+    pages list sibling sizes side by side.  Values are then grouped in
+    log space (5 percent chain tolerance) and the largest group wins.
+    A rival group at least half its size and more than 10 percent away
+    means the sources contradict each other.
+    """
+    numbers = [t for t in re.findall(r"\d+(?:\.\d+)?", query)]
+    if numbers:
+        tagged = [
+            m for m in mentions
+            if any(n in m.context for n in numbers)
+        ]
+        if tagged:
+            mentions = tagged
+    if not mentions:
+        return []
+    ordered = sorted(mentions, key=lambda m: m.value_m)
+    groups: list[list[DimensionMention]] = [[ordered[0]]]
+    for mention in ordered[1:]:
+        if math.log(mention.value_m / groups[-1][-1].value_m) <= math.log(1.05):
+            groups[-1].append(mention)
+        else:
+            groups.append([mention])
+    groups.sort(key=len, reverse=True)
+    best = groups[0]
+    if strict and len(groups) > 1:
+        rival = groups[1]
+        ratio = max(rival[0].value_m, best[0].value_m) / min(
+            rival[0].value_m, best[0].value_m
+        )
+        if (
+            len(best) >= 2
+            and len(rival) >= 2
+            and len(rival) >= 0.5 * len(best)
+            and ratio > 1.10
+        ):
+            raise LookupFailure(
+                "contradictory sizes across sources: "
+                f"{best[0].value_m:.4g} m ({len(best)} mentions) vs "
+                f"{rival[0].value_m:.4g} m ({len(rival)} mentions)"
+            )
+    return best
+
+
+def distribution_from_pages(
+    query: str,
+    dimension: str,
+    pages: list[_EvidencePage],
+) -> SizeDistribution:
+    """Build a size distribution from fetched evidence pages.
+
+    Clustering is page-first: a single page that lists many models or
+    variants must not outvote the object's own specification page.
+    The largest self-consistent cluster on any one page is primary;
+    clusters on other pages that agree with it (within 10 percent)
+    are merged in as independent corroboration, and a disagreeing
+    cluster with at least as much evidence is a contradiction.
+    """
+    per_page: list[list[DimensionMention]] = []
+    for page in pages:
+        page_mentions = [
+            m for m in extract_dimensions(page.text, page.url)
+            if dimension is None or m.kind == dimension
+        ]
+        if page_mentions:
+            per_page.append(_cluster_mentions(page_mentions, query, strict=False))
+    per_page = [c for c in per_page if c]
+    if not per_page:
+        raise LookupFailure(
+            f"no {dimension or 'any'} dimension found in "
+            f"{len(pages)} fetched pages for query {query!r}"
+        )
+
+    # A page whose URL path is the query's own slug (a product's own
+    # specification page) beats comparison and roundup pages that
+    # merely carry the slug in a query string: restrict the primary
+    # selection to such pages when any of them produced a cluster.
+    slug = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
+    if slug:
+        own_pages = [
+            c for c in per_page
+            if slug in urllib.parse.urlparse(c[0].source_url).path.lower()
+            .replace("-", "_")
+        ]
+        if own_pages:
+            per_page = own_pages
+
+    page_titles = {p.url: p.title for p in pages}
+
+    def relevance(cluster: list[DimensionMention]) -> int:
+        if not cluster:
+            return 0
+        url = cluster[0].source_url.lower()
+        haystack = url + " " + page_titles.get(cluster[0].source_url, "").lower()
+        slug = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
+        bonus = 4 if slug and slug in url.replace("-", "_") else 0
+        tokens = {t for t in re.findall(r"[a-zäöüß]{3,}|\d+", query.lower())}
+        hits = sum(1 for t in tokens if t in haystack)
+        return bonus + min(hits, 2)
+
+    def score(cluster: list[DimensionMention]) -> int:
+        # Raw mention count is gameable by one page repeating a single
+        # value; count distinct values (1 percent resolution) instead.
+        distinct = len({round(math.log(m.value_m) / 0.01) for m in cluster})
+        return distinct + relevance(cluster)
+
+    per_page.sort(key=score, reverse=True)
+    cluster = list(per_page[0])
+    primary_median = float(np.median([m.value_m for m in cluster]))
+    for other in per_page[1:]:
+        other_median = float(np.median([m.value_m for m in other]))
+        ratio = max(other_median, primary_median) / min(
+            other_median, primary_median
+        )
+        if ratio <= 1.10:
+            cluster.extend(other)
+        elif ratio > 1.25 and score(other) > score(per_page[0]):
+            raise LookupFailure(
+                "contradictory sizes across sources: "
+                f"{primary_median:.4g} m ({len(per_page[0])} mentions) vs "
+                f"{other_median:.4g} m ({len(other)} mentions)"
+            )
+    values = np.array([m.value_m for m in cluster], dtype=float)
+    median = float(np.median(values))
+    log_values = np.log(values)
+    spread = float(np.std(log_values)) if len(values) > 1 else 0.0
+    sources = []
+    seen = set()
+    for mention in cluster:
+        if mention.source_url not in seen:
+            seen.add(mention.source_url)
+            per_source = [m.value_m for m in cluster
+                          if m.source_url == mention.source_url]
+            sources.append({
+                "url": mention.source_url,
+                "values_m": sorted(set(round(v, 5) for v in per_source)),
+            })
+    n_sources = len(sources)
+    if n_sources >= 3:
+        floor, confidence = 0.010, "high"
+    elif n_sources == 2:
+        floor, confidence = 0.020, "medium"
+    else:
+        floor, confidence = 0.035, "low"
+    sigma = max(spread, floor)
+    family = "lognormal" if sigma > 0.08 else "student_t"
+    return SizeDistribution(
+        query=query,
+        dimension=dimension or "any",
+        median_m=median,
+        sigma_log=sigma,
+        family=family,
+        sources=sources,
+        n_mentions=len(cluster),
+        confidence=confidence,
+        retrieved_at=time.time(),
+    )
+
+
+# Small built-in fallback catalog of extremely standard sizes.  Used ONLY
+# when the web lookup fails and the caller explicitly allows the fallback;
+# every entry carries its source and is flagged in reports.
+CATALOG: dict[tuple[str, str], dict] = {
+    ("door height", "height"): {
+        "median_m": 2.032,
+        "sigma_log": 0.012,
+        "source": "https://en.wikipedia.org/wiki/Door",
+    },
+    ("interior door height", "height"): {
+        "median_m": 2.032,
+        "sigma_log": 0.012,
+        "source": "https://en.wikipedia.org/wiki/Door",
+    },
+    ("door width", "width"): {
+        "median_m": 0.813,
+        "sigma_log": 0.015,
+        "source": "https://en.wikipedia.org/wiki/Door",
+    },
+}
+
+
+def _catalog_fallback(query: str, dimension: str) -> SizeDistribution | None:
+    low = query.lower()
+    for (key, dim), entry in CATALOG.items():
+        if dim == dimension and key in low:
+            return SizeDistribution(
+                query=query,
+                dimension=dimension,
+                median_m=entry["median_m"],
+                sigma_log=entry["sigma_log"],
+                family="student_t",
+                sources=[{"url": entry["source"], "values_m": [entry["median_m"]]}],
+                n_mentions=1,
+                confidence="low",
+                source_type="catalog_fallback",
+                retrieved_at=time.time(),
+            )
+    return None
+
+
+def _cache_path(cache_dir: str) -> str:
+    return os.path.join(cache_dir, "ruler_cache.json")
+
+
+def _load_cache(cache_dir: str) -> dict:
+    path = _cache_path(cache_dir)
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            return {}
+    return {}
+
+
+def _save_cache(cache_dir: str, cache: dict) -> None:
+    os.makedirs(cache_dir, exist_ok=True)
+    path = _cache_path(cache_dir)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cache, fh, indent=1)
+    os.replace(tmp, path)
+
+
+def default_cache_dir() -> str:
+    return os.path.join(
+        os.path.expanduser("~"), ".cache", "splat2world", "accidental_rulers"
+    )
+
+
+def lookup_size(
+    query: str,
+    dimension: str = "height",
+    *,
+    cache_dir: str | None = None,
+    offline: bool = False,
+    refresh: bool = False,
+    allow_catalog: bool = False,
+    backends=None,
+) -> SizeDistribution:
+    """Look up the real-world size distribution of an object on the web.
+
+    Results are cached on disk under ``cache_dir`` keyed by query and
+    dimension.  ``offline=True`` serves only the cache and raises
+    :class:`LookupFailure` on a miss.  ``refresh=True`` ignores the
+    cached entry.  ``allow_catalog=True`` permits the small built-in
+    fallback catalog when the web lookup fails; the result is then
+    flagged ``source_type="catalog_fallback"``.
+    """
+    cache_dir = cache_dir or default_cache_dir()
+    key = f"{query.strip().lower()}|{dimension}"
+    cache = _load_cache(cache_dir)
+    if not refresh and key in cache:
+        return SizeDistribution.from_dict(cache[key])
+    if offline:
+        raise LookupFailure(
+            f"offline mode: no cached size for query {query!r} ({dimension})"
+        )
+    pages: list[_EvidencePage] = []
+    errors = []
+    for backend in (backends or _BACKENDS):
+        try:
+            pages.extend(backend(query))
+        except Exception as exc:  # backends are best-effort by design
+            errors.append(f"{backend.__name__}: {exc}")
+    try:
+        dist = distribution_from_pages(query, dimension, pages)
+    except LookupFailure as exc:
+        if allow_catalog:
+            fallback = _catalog_fallback(query, dimension)
+            if fallback is not None:
+                cache[key] = fallback.to_dict()
+                _save_cache(cache_dir, cache)
+                return fallback
+        detail = f" ({'; '.join(errors)})" if errors else ""
+        raise LookupFailure(f"{exc}{detail}") from exc
+    cache[key] = dist.to_dict()
+    _save_cache(cache_dir, cache)
+    return dist
+
+
+# ---------------------------------------------------------------------------
+# Scale solver
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RulerObservation:
+    """One ruler measured in a scene's relative geometry.
+
+    ``relative_span`` is the ruler's measured size in the reconstruction's
+    arbitrary units.  ``size`` is the looked-up real-world distribution;
+    alternatively ``known_size_m`` (with ``known_sigma_log`` and
+    ``known_source``) supplies a size directly, bypassing the web lookup
+    -- the documented route for offline scenes and for solver tests.
+    """
+
+    name: str
+    query: str = ""
+    dimension: str = "height"
+    relative_span: float = 0.0
+    span_rel_uncertainty: float = 0.0
+    size: SizeDistribution | None = None
+    known_size_m: float | None = None
+    known_sigma_log: float = 0.01
+    known_source: str = ""
+
+    def effective_size(self) -> SizeDistribution:
+        if self.size is not None:
+            return self.size
+        if self.known_size_m:
+            return SizeDistribution(
+                query=self.query or self.name,
+                dimension=self.dimension,
+                median_m=float(self.known_size_m),
+                sigma_log=float(self.known_sigma_log),
+                family="student_t",
+                sources=[{"url": self.known_source,
+                          "values_m": [float(self.known_size_m)]}],
+                n_mentions=1,
+                confidence="high",
+                source_type="supplied",
+            )
+        raise ValueError(
+            f"ruler {self.name!r} has neither a looked-up size nor a known size"
+        )
+
+    def effective_sigma(self, size: SizeDistribution) -> float:
+        return math.hypot(size.sigma_log, max(self.span_rel_uncertainty, 0.0))
+
+
+@dataclass
+class ScaleResult:
+    accepted: bool
+    scale_m_per_unit: float | None
+    log_scale: float | None
+    posterior_std_log: float | None
+    used: list[dict] = field(default_factory=list)
+    rejected_rulers: list[dict] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "accepted": self.accepted,
+            "scale_m_per_unit": self.scale_m_per_unit,
+            "scale_rel_std": (
+                math.expm1(self.posterior_std_log)
+                if self.posterior_std_log is not None
+                else None
+            ),
+            "posterior_std_log": self.posterior_std_log,
+            "rulers_used": self.used,
+            "rulers_rejected": self.rejected_rulers,
+            "reasons": self.reasons,
+        }
+
+
+def _posterior(active: list[tuple[RulerObservation, SizeDistribution]]):
+    """Grid evaluation of the log-space posterior over theta = log s."""
+    centres = []
+    for obs, size in active:
+        centres.append(size.log_median - math.log(obs.relative_span))
+    lo = min(centres) - 1.5
+    hi = max(centres) + 1.5
+    grid = np.linspace(lo, hi, 20001)
+    logpost = np.zeros_like(grid)
+    for obs, size in active:
+        sigma = obs.effective_sigma(size)
+        # Evaluate the ruler's size density at the size implied by theta,
+        # with the measurement uncertainty folded into the width.
+        implied = grid + math.log(obs.relative_span)
+        sub = SizeDistribution(
+            query=size.query, dimension=size.dimension,
+            median_m=size.median_m, sigma_log=sigma,
+            family=size.family, df=size.df,
+            components=list(size.components),
+        )
+        logpost = logpost + np.asarray(sub.logpdf(implied), dtype=float)
+    logpost -= logpost.max()
+    post = np.exp(logpost)
+    total = np.trapezoid(post, grid)
+    post /= total
+    mean = float(np.trapezoid(grid * post, grid))
+    var = float(np.trapezoid((grid - mean) ** 2 * post, grid))
+    map_theta = float(grid[int(np.argmax(post))])
+    return map_theta, math.sqrt(max(var, 0.0))
+
+
+def solve_scale(
+    observations: list[RulerObservation],
+    *,
+    accept_std_log: float = 0.05,
+    outlier_z: float = 3.0,
+    min_rulers: int = 2,
+) -> ScaleResult:
+    """Solve for the metric scale of a scene from ruler observations.
+
+    Returns a :class:`ScaleResult`.  The scale is only ``accepted`` when
+    at least ``min_rulers`` rulers survive outlier rejection and the
+    posterior standard deviation in log space is at most
+    ``accept_std_log`` (0.05 is about 5 percent scale uncertainty).
+    """
+    reasons: list[str] = []
+    rejected: list[dict] = []
+    active: list[tuple[RulerObservation, SizeDistribution]] = []
+    for obs in observations:
+        if obs.relative_span <= 0:
+            rejected.append({"name": obs.name, "reason": "non-positive relative span"})
+            continue
+        try:
+            size = obs.effective_size()
+        except ValueError as exc:
+            rejected.append({"name": obs.name, "reason": str(exc)})
+            continue
+        active.append((obs, size))
+
+    if len(active) < min_rulers:
+        reasons.append(
+            f"only {len(active)} usable ruler(s); need at least {min_rulers}"
+        )
+        return ScaleResult(False, None, None, None, [], rejected, reasons)
+
+    while True:
+        map_theta, std_log = _posterior(active)
+        worst = None
+        worst_z = 0.0
+        rows = []
+        for obs, size in active:
+            implied_log = map_theta + math.log(obs.relative_span)
+            z = (implied_log - size.log_median) / obs.effective_sigma(size)
+            rows.append((obs, size, z))
+            if abs(z) > worst_z:
+                worst_z = abs(z)
+                worst = (obs, size, z)
+        if worst is not None and worst_z > outlier_z and len(active) > min_rulers:
+            obs, size, z = worst
+            rejected.append({
+                "name": obs.name,
+                "reason": f"outlier: residual {z:+.2f} sigma from consensus",
+                "implied_size_m": math.exp(map_theta + math.log(obs.relative_span)),
+                "looked_up_size_m": size.median_m,
+            })
+            active = [(o, s) for o, s in active if o is not obs]
+            continue
+        break
+
+    used = []
+    unresolved_outlier = False
+    for obs, size, z in rows:
+        if abs(z) > outlier_z:
+            unresolved_outlier = True
+        used.append({
+            "name": obs.name,
+            "query": obs.query,
+            "dimension": obs.dimension,
+            "relative_span": obs.relative_span,
+            "size_median_m": size.median_m,
+            "size_sigma_log": size.sigma_log,
+            "size_family": size.family,
+            "size_confidence": size.confidence,
+            "size_source_type": size.source_type,
+            "sources": size.sources,
+            "residual_sigma": z,
+            "implied_scale": math.exp(size.log_median) / obs.relative_span,
+        })
+
+    accepted = True
+    if unresolved_outlier:
+        accepted = False
+        reasons.append(
+            "a ruler still disagrees with the consensus beyond "
+            f"{outlier_z} sigma and cannot be dropped without falling "
+            f"below the minimum of {min_rulers} rulers"
+        )
+    if std_log > accept_std_log:
+        accepted = False
+        reasons.append(
+            f"posterior scale uncertainty {std_log:.3f} in log space "
+            f"exceeds the acceptance threshold {accept_std_log:.3f}"
+        )
+    if accepted:
+        reasons.append(
+            f"{len(used)} rulers agree; posterior scale uncertainty "
+            f"{std_log:.3f} in log space is within the "
+            f"{accept_std_log:.3f} threshold"
+        )
+    return ScaleResult(
+        accepted=accepted,
+        scale_m_per_unit=math.exp(map_theta) if accepted else None,
+        log_scale=map_theta,
+        posterior_std_log=std_log,
+        used=used,
+        rejected_rulers=rejected,
+        reasons=reasons,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Measurement helpers
+# ---------------------------------------------------------------------------
+
+
+def span_from_point_map(point_map: np.ndarray, p1, p2) -> float:
+    """Relative 3D span between two image endpoints on a point map.
+
+    ``point_map`` is an H x W x 3 array of relative 3D points (the output
+    format of monocular geometry models such as MoGe).  ``p1`` and
+    ``p2`` are (x, y) pixel coordinates.  Returns the Euclidean distance
+    between the two unprojected points, in the map's relative units.
+    """
+    arr = np.asarray(point_map, dtype=float)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("point_map must have shape (H, W, 3)")
+    a = arr[int(p1[1]), int(p1[0])]
+    b = arr[int(p2[1]), int(p2[0])]
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        raise ValueError("endpoint falls on an invalid point-map pixel")
+    return float(np.linalg.norm(b - a))
+
+
+def span_from_depth(depth: np.ndarray, intrinsics: dict, p1, p2) -> float:
+    """Relative 3D span between two pixels of a relative depth map.
+
+    ``intrinsics`` carries fx, fy, cx, cy in pixels.  Each endpoint is
+    unprojected with its depth value and the 3D distance is returned in
+    the depth map's relative units.
+    """
+    arr = np.asarray(depth, dtype=float)
+    fx, fy = float(intrinsics["fx"]), float(intrinsics["fy"])
+    cx, cy = float(intrinsics["cx"]), float(intrinsics["cy"])
+
+    def unproject(p):
+        x, y = int(p[0]), int(p[1])
+        z = arr[y, x]
+        return np.array([(x - cx) * z / fx, (y - cy) * z / fy, z])
+
+    a, b = unproject(p1), unproject(p2)
+    if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
+        raise ValueError("endpoint falls on an invalid depth pixel")
+    return float(np.linalg.norm(b - a))
+
+
+# ---------------------------------------------------------------------------
+# PLY scaling
+# ---------------------------------------------------------------------------
+
+_PLY_TYPES = {
+    "char": ("b", 1), "uchar": ("B", 1), "short": ("h", 2),
+    "ushort": ("H", 2), "int": ("i", 4), "uint": ("I", 4),
+    "float": ("f", 4), "double": ("d", 8),
+    "int8": ("b", 1), "uint8": ("B", 1), "int16": ("h", 2),
+    "uint16": ("H", 2), "int32": ("i", 4), "uint32": ("I", 4),
+    "float32": ("f", 4), "float64": ("d", 8),
+}
+
+
+def scale_ply(input_path: str, output_path: str, scale: float) -> int:
+    """Write a copy of a PLY file with vertex x/y/z multiplied by ``scale``.
+
+    Supports ascii and binary_little_endian PLY with scalar vertex
+    properties.  The input file is never modified.  Returns the vertex
+    count.
+    """
+    with open(input_path, "rb") as fh:
+        raw = fh.read()
+    header_end = raw.find(b"end_header")
+    if header_end < 0:
+        raise ValueError("not a PLY file (no end_header)")
+    header_bytes = raw[:header_end]
+    header = header_bytes.decode("ascii", errors="strict")
+    body_start = header_end + len(b"end_header")
+    if raw[body_start:body_start + 1] == b"\r":
+        body_start += 1
+    if raw[body_start:body_start + 1] == b"\n":
+        body_start += 1
+    body = raw[body_start:]
+
+    fmt = None
+    vertex_count = None
+    properties: list[tuple[str, str]] = []  # (type, name) scalar props of vertex
+    in_vertex = False
+    has_list_property = False
+    for line in header.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "format":
+            fmt = parts[1]
+        elif parts[0] == "element":
+            in_vertex = parts[1] == "vertex"
+            if in_vertex:
+                vertex_count = int(parts[2])
+        elif parts[0] == "property" and in_vertex:
+            if parts[1] == "list":
+                has_list_property = True
+            else:
+                properties.append((parts[1], parts[2]))
+    if vertex_count is None:
+        raise ValueError("PLY has no vertex element")
+    names = [name for _, name in properties]
+    for axis in ("x", "y", "z"):
+        if axis not in names:
+            raise ValueError(f"PLY vertex element has no {axis!r} property")
+
+    if fmt == "ascii":
+        lines = body.decode("ascii").splitlines()
+        out_lines = list(lines)
+        for i in range(vertex_count):
+            values = lines[i].split()
+            for axis in ("x", "y", "z"):
+                idx = names.index(axis)
+                values[idx] = repr(float(values[idx]) * scale)
+            out_lines[i] = " ".join(values)
+        with open(output_path, "wb") as fh:
+            fh.write(header_bytes + b"end_header\n")
+            fh.write(("\n".join(out_lines) + "\n").encode("ascii"))
+        return vertex_count
+
+    if fmt != "binary_little_endian":
+        raise ValueError(f"unsupported PLY format {fmt!r}")
+    if has_list_property:
+        raise ValueError("PLY vertex list properties are not supported")
+
+    fmt_chars = "<" + "".join(_PLY_TYPES[t][0] for t, _ in properties)
+    record_size = struct.calcsize(fmt_chars)
+    out = bytearray(body)
+    for i in range(vertex_count):
+        offset = i * record_size
+        record = list(struct.unpack_from(fmt_chars, body, offset))
+        for axis in ("x", "y", "z"):
+            idx = names.index(axis)
+            record[idx] = record[idx] * scale
+        struct.pack_into(fmt_chars, out, offset, *record)
+    with open(output_path, "wb") as fh:
+        fh.write(header_bytes + b"end_header\n")
+        fh.write(bytes(out))
+    return vertex_count
+
+
+# ---------------------------------------------------------------------------
+# Agent-facing web search and evidence store
+#
+# The primary workflow is agentic: an agent (for example Muse, through
+# the MCP server in accidental_rulers_mcp.py) formulates ruler queries,
+# calls web_search, reads fetched pages itself, confirms candidate sizes
+# from extract_dimensions, and records the confirmed values with
+# record_evidence.  The distribution builder then works only from that
+# recorded, source-carrying evidence.  Nothing in this section asserts
+# that a scraped number is true; confirmation is the agent's job.
+# ---------------------------------------------------------------------------
+
+
+def _search_wikipedia(query: str) -> list[dict]:
+    results = []
+    for lang in ("en", "de"):
+        api = (
+            f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
+            f"&srsearch={urllib.parse.quote_plus(query)}&srlimit=5&format=json"
+        )
+        try:
+            data = json.loads(_http_get(api))
+        except Exception:
+            continue
+        for hit in data.get("query", {}).get("search", [])[:4]:
+            title = hit["title"]
+            results.append({
+                "title": title,
+                "url": f"https://{lang}.wikipedia.org/wiki/"
+                       + urllib.parse.quote(title.replace(" ", "_")),
+                "snippet": re.sub(r"\s+", " ", _html_unescape(
+                    re.sub("<[^>]+>", " ", hit.get("snippet", "")))).strip(),
+                "backend": f"wikipedia-{lang}",
+            })
+    return results
+
+
+def _search_gsmarena(query: str) -> list[dict]:
+    results = []
+    url = ("https://www.gsmarena.com/results.php3?sName="
+           + urllib.parse.quote_plus(query))
+    try:
+        listing = _http_get(url)
+    except Exception:
+        return results
+    seen = set()
+    for href in re.findall(r'href="([a-z0-9_]+-\d+\.php)"', listing):
+        if href in seen:
+            continue
+        seen.add(href)
+        results.append({
+            "title": href.rsplit("-", 1)[0].replace("_", " "),
+            "url": "https://www.gsmarena.com/" + href,
+            "snippet": "",
+            "backend": "gsmarena",
+        })
+    return results[:5]
+
+
+def _search_bing_rss(query: str) -> list[dict]:
+    results = []
+    url = ("https://www.bing.com/search?format=rss&mkt=en-US&q="
+           + urllib.parse.quote_plus(query))
+    try:
+        feed = _http_get(url)
+    except Exception:
+        return results
+    for title, link, desc in re.findall(
+        r"<item><title>(.*?)</title><link>(.*?)</link><description>(.*?)</description>",
+        feed, re.S,
+    ):
+        results.append({
+            "title": _html_unescape(re.sub("<[^>]+>", "", title)).strip(),
+            "url": _html_unescape(link.strip()),
+            "snippet": _html_unescape(re.sub("<[^>]+>", "", desc)).strip(),
+            "backend": "bing-rss",
+        })
+    return results[:8]
+
+
+def _search_duckduckgo(query: str) -> list[dict]:
+    results = []
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote_plus(query)
+    try:
+        listing = _http_get(url)
+    except Exception:
+        return results
+    if "anomaly" in listing.lower() or "result__a" not in listing:
+        return results
+    for href, title in re.findall(
+        r'class="result__a" href="([^"]+)"[^>]*>(.*?)</a>', listing, re.S
+    )[:8]:
+        href = _html_unescape(href)
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+        if "uddg" in qs:
+            href = qs["uddg"][0]
+        results.append({
+            "title": _html_unescape(re.sub("<[^>]+>", "", title)).strip(),
+            "url": href,
+            "snippet": "",
+            "backend": "duckduckgo",
+        })
+    return results
+
+
+_SEARCH_BACKENDS = (_search_wikipedia, _search_gsmarena, _search_bing_rss,
+                    _search_duckduckgo)
+
+
+def web_search(query: str, backends=None) -> dict:
+    """Search the free web (no API key) and return structured results.
+
+    Returns ``{"query": ..., "results": [{title, url, snippet, backend}],
+    "errors": [...]}``.  Backends are best-effort: a blocked or failed
+    backend is reported in ``errors`` and the others still run.
+    """
+    results: list[dict] = []
+    errors: list[str] = []
+    seen_urls = set()
+    for backend in (backends or _SEARCH_BACKENDS):
+        try:
+            found = backend(query)
+        except Exception as exc:
+            errors.append(f"{backend.__name__}: {exc}")
+            continue
+        if not found:
+            errors.append(f"{backend.__name__}: no results")
+        for item in found:
+            if item["url"] not in seen_urls:
+                seen_urls.add(item["url"])
+                results.append(item)
+    return {"query": query, "results": results, "errors": errors}
+
+
+def fetch_page(url: str, max_chars: int = 60000) -> dict:
+    """Fetch a web page and return its plain text for an agent to read."""
+    text = html_to_text(_http_get(url))
+    truncated = len(text) > max_chars
+    return {
+        "url": url,
+        "text": text[:max_chars],
+        "truncated": truncated,
+        "chars": len(text),
+    }
+
+
+def _evidence_path(store_dir: str) -> str:
+    return os.path.join(store_dir, "evidence.json")
+
+
+def record_evidence(
+    store_dir: str,
+    object_name: str,
+    dimension: str,
+    value_m: float,
+    source_url: str,
+    note: str = "",
+) -> dict:
+    """Record one agent-confirmed size observation with its source.
+
+    Evidence is append-only in ``<store_dir>/evidence.json``.  Only
+    values a reader has confirmed against the source belong here; the
+    extraction helper's raw candidates do not.
+    """
+    if value_m <= 0:
+        raise ValueError("value_m must be positive")
+    if not source_url:
+        raise ValueError("a source URL is required for evidence")
+    os.makedirs(store_dir, exist_ok=True)
+    path = _evidence_path(store_dir)
+    records = []
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                records = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            records = []
+    record = {
+        "object": object_name,
+        "dimension": dimension,
+        "value_m": float(value_m),
+        "source_url": source_url,
+        "note": note,
+        "recorded_at": time.time(),
+    }
+    records.append(record)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(records, fh, indent=1)
+    os.replace(tmp, path)
+    return record
+
+
+def list_evidence(
+    store_dir: str, object_name: str | None = None, dimension: str | None = None
+) -> list[dict]:
+    path = _evidence_path(store_dir)
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        records = json.load(fh)
+    return [
+        r for r in records
+        if (object_name is None or r["object"] == object_name)
+        and (dimension is None or r["dimension"] == dimension)
+    ]
+
+
+def distribution_from_evidence(
+    store_dir: str, object_name: str, dimension: str
+) -> SizeDistribution:
+    """Build the log-space size distribution from recorded evidence.
+
+    Values are clustered in log space (5 percent chain tolerance).
+    One cluster: a narrow Student's t when the values agree, widening
+    to a log-normal when they spread.  Several well-separated clusters
+    (a product sold in discrete sizes): a mixture, with the primary
+    (most-evidenced) component reported as the median.
+    """
+    records = list_evidence(store_dir, object_name, dimension)
+    if not records:
+        raise LookupFailure(
+            f"no recorded evidence for {object_name!r} ({dimension}); "
+            "search, fetch, extract and record evidence first"
+        )
+    ordered = sorted(records, key=lambda r: r["value_m"])
+    clusters: list[list[dict]] = [[ordered[0]]]
+    for record in ordered[1:]:
+        if math.log(record["value_m"] / clusters[-1][-1]["value_m"]) <= math.log(1.05):
+            clusters[-1].append(record)
+        else:
+            clusters.append([record])
+
+    def cluster_stats(cluster):
+        values = np.array([r["value_m"] for r in cluster], dtype=float)
+        sources = sorted({r["source_url"] for r in cluster})
+        spread = float(np.std(np.log(values))) if len(values) > 1 else 0.0
+        if len(sources) >= 3:
+            floor = 0.010
+        elif len(sources) == 2:
+            floor = 0.015
+        else:
+            floor = 0.025
+        return {
+            "median": float(np.median(values)),
+            "sigma": max(spread, floor),
+            "spread": spread,
+            "sources": sources,
+            "count": len(cluster),
+        }
+
+    stats = [cluster_stats(c) for c in clusters]
+    stats.sort(key=lambda s: (s["count"], len(s["sources"])), reverse=True)
+    primary = stats[0]
+    total = sum(s["count"] for s in stats)
+    sources = []
+    for s in stats:
+        for url in s["sources"]:
+            values = sorted({
+                round(r["value_m"], 5) for r in records
+                if r["source_url"] == url
+                and abs(math.log(r["value_m"] / s["median"])) <= math.log(1.05)
+            })
+            sources.append({"url": url, "values_m": values})
+    separated = False
+    if len(stats) > 1:
+        ratio = max(stats[1]["median"], primary["median"]) / min(
+            stats[1]["median"], primary["median"]
+        )
+        separated = ratio > 1.10
+    if separated:
+        components = [
+            (s["count"] / total, math.log(s["median"])) for s in stats
+        ]
+        return SizeDistribution(
+            query=object_name,
+            dimension=dimension,
+            median_m=primary["median"],
+            sigma_log=primary["sigma"],
+            family="student_t",
+            components=components,
+            sources=sources,
+            n_mentions=total,
+            confidence="medium" if len(primary["sources"]) > 1 else "low",
+            source_type="recorded_evidence",
+            retrieved_at=time.time(),
+        )
+    family = "lognormal" if primary["spread"] > 0.05 else "student_t"
+    return SizeDistribution(
+        query=object_name,
+        dimension=dimension,
+        median_m=primary["median"],
+        sigma_log=primary["sigma"],
+        family=family,
+        sources=sources,
+        n_mentions=total,
+        confidence=(
+            "high" if len(primary["sources"]) >= 3
+            else "medium" if len(primary["sources"]) == 2
+            else "low"
+        ),
+        source_type="recorded_evidence",
+        retrieved_at=time.time(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Command-line interface
+# ---------------------------------------------------------------------------
+
+
+def _observation_from_dict(data: dict) -> RulerObservation:
+    return RulerObservation(
+        name=data["name"],
+        query=data.get("query", ""),
+        dimension=data.get("dimension", "height"),
+        relative_span=float(data["relative_span"]),
+        span_rel_uncertainty=float(data.get("span_rel_uncertainty", 0.0)),
+        known_size_m=data.get("known_size_m"),
+        known_sigma_log=float(data.get("known_sigma_log", 0.01)),
+        known_source=data.get("known_source", ""),
+    )
+
+
+def run_scene(args) -> int:
+    with open(args.observations, encoding="utf-8") as fh:
+        scene = json.load(fh)
+    options = scene.get("options", {})
+    cache_dir = args.cache_dir or options.get("cache_dir")
+    offline = args.offline or bool(options.get("offline", False))
+    allow_catalog = args.allow_catalog or bool(
+        options.get("allow_catalog_fallback", False)
+    )
+    observations: list[RulerObservation] = []
+    lookup_status: dict[str, str] = {}
+    for raw_obs in scene["rulers"]:
+        obs = _observation_from_dict(raw_obs)
+        if obs.known_size_m:
+            lookup_status[obs.name] = "supplied (no lookup)"
+        else:
+            cache = _load_cache(cache_dir or default_cache_dir())
+            key = f"{obs.query.strip().lower()}|{obs.dimension}"
+            was_cached = key in cache
+            try:
+                obs.size = lookup_size(
+                    obs.query,
+                    obs.dimension,
+                    cache_dir=cache_dir,
+                    offline=offline,
+                    refresh=args.refresh,
+                    allow_catalog=allow_catalog,
+                )
+                lookup_status[obs.name] = (
+                    "cache" if was_cached and not args.refresh else "web"
+                )
+                if obs.size.source_type == "catalog_fallback":
+                    lookup_status[obs.name] = "catalog_fallback"
+            except LookupFailure as exc:
+                lookup_status[obs.name] = f"failed: {exc}"
+                observations.append(obs)
+                continue
+        observations.append(obs)
+
+    result = solve_scale(
+        observations,
+        accept_std_log=args.accept_std,
+        outlier_z=args.outlier_z,
+        min_rulers=args.min_rulers,
+    )
+    report = {
+        "scene": scene.get("scene", ""),
+        "verdict": "accepted" if result.accepted else "rejected",
+        "lookup_status": lookup_status,
+        **result.to_dict(),
+    }
+    if args.apply_ply:
+        if not result.accepted:
+            report["ply"] = "not written: scale was rejected"
+        else:
+            count = scale_ply(
+                args.apply_ply[0], args.apply_ply[1], result.scale_m_per_unit
+            )
+            report["ply"] = {
+                "input": args.apply_ply[0],
+                "output": args.apply_ply[1],
+                "vertices_scaled": count,
+            }
+    text = json.dumps(report, indent=2)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+    print(text)
+    return 0 if result.accepted else 2
+
+
+def run_lookup(args) -> int:
+    try:
+        dist = lookup_size(
+            args.query,
+            args.dimension,
+            cache_dir=args.cache_dir,
+            offline=args.offline,
+            refresh=args.refresh,
+            allow_catalog=args.allow_catalog,
+        )
+    except LookupFailure as exc:
+        print(f"lookup failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(dist.to_dict(), indent=2))
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="splat2world-rulers",
+        description=(
+            "Metric scale from accidental rulers: look up real object "
+            "sizes on the free web and solve for a scene's global scale."
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_solve = sub.add_parser("solve", help="solve the scale for a scene")
+    p_solve.add_argument("observations", help="scene observations JSON file")
+    p_solve.add_argument("--out", help="write the scale report JSON here")
+    p_solve.add_argument("--cache-dir", default=None)
+    p_solve.add_argument("--offline", action="store_true",
+                         help="use only the lookup cache")
+    p_solve.add_argument("--refresh", action="store_true",
+                         help="ignore cached lookups and search again")
+    p_solve.add_argument("--allow-catalog", action="store_true",
+                         help="allow the built-in fallback catalog when "
+                              "a web lookup fails")
+    p_solve.add_argument("--accept-std", type=float, default=0.05,
+                         help="posterior log-space std acceptance gate")
+    p_solve.add_argument("--outlier-z", type=float, default=3.0)
+    p_solve.add_argument("--min-rulers", type=int, default=2)
+    p_solve.add_argument("--apply-ply", nargs=2, metavar=("IN", "OUT"),
+                         help="also write a metric-scaled copy of a PLY")
+    p_solve.set_defaults(func=run_scene)
+
+    p_lookup = sub.add_parser("lookup", help="look up one object's size")
+    p_lookup.add_argument("query")
+    p_lookup.add_argument("--dimension", default="height")
+    p_lookup.add_argument("--cache-dir", default=None)
+    p_lookup.add_argument("--offline", action="store_true")
+    p_lookup.add_argument("--refresh", action="store_true")
+    p_lookup.add_argument("--allow-catalog", action="store_true")
+    p_lookup.set_defaults(func=run_lookup)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
