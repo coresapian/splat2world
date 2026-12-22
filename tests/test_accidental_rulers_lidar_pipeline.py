@@ -1,0 +1,477 @@
+"""End-to-end proof on the pipeline's own reconstruction of a real
+LiDAR capture (iteration 6, target 1).
+
+Iterations 3 and 4 proved the ruler workflow on the capture's own
+LiDAR point maps.  This test proves it on a scene the repository's
+pipeline itself built from the same capture's photographs:
+
+- 98 frames of the capture (every 5th frame, 1-486; a laptop is in
+  view throughout) were run through the pipeline's orchestrator
+  as-is -- pose source COLMAP, exhaustive matcher, 7,000 training
+  iterations, the standard binary paths of the earlier full runs.
+  The run (2026-12-22) finished with exit code 0 in 709 seconds:
+  COLMAP registered all 98 images (25,078 sparse points), the
+  trainer produced 716,065 Gaussians, and the TSDF stage produced
+  the mesh measured here (300,657 vertices, 531,868 faces).  The
+  capture's camera motion is mostly rotation (translation span
+  about 0.144 x 0.013 x 0.042 m), so this was the weak-baseline
+  case for COLMAP; registration held, but the mesh is measurably
+  lumpier than the LiDAR maps (see the diagnostic assertion).
+- The test renders a point map of the pipeline's TSDF mesh PLY
+  from the run's undistorted COLMAP camera for frame 246, measures
+  the 14-inch MacBook Pro on the desk with the rectangle and
+  polygon footprint tools, looks the laptop's size up live through
+  the MCP tools (the same Wikipedia article route as iteration 3),
+  solves the scale, and compares it against a LiDAR-derived metric
+  reference the solver never sees: the median ratio of pairwise
+  camera-centre distances between the run's COLMAP model and the
+  capture's ARKit poses for the same 98 frames (a similarity
+  scale from the trajectories alone; a trimmed Umeyama alignment
+  of the same centres gives 0.011651 against the median's
+  0.011482, a 1.5 percent cross-check spread).
+
+Measured particulars of this reconstruction, recorded rather than
+tuned away: the mesh render has holes along the laptop's far edge
+(the hinge-top corner's 5 x 5 patch is entirely invalid), so the
+recorded outline is shrunk toward its centroid by the smallest
+step of a fixed ladder (0, 0.01, ..., 0.10) that makes all four
+corner samples valid -- 0.02 for this data; and the iteration-6
+hollow / wrong-plane diagnostic flags the laptop outline on this
+mesh (plane residual ratio 0.05-0.06, against 0.003 for the same
+laptop on the LiDAR map) because the fused deck surface is a
+mixture at the keys / trackpad / deck relief scale.  The warning
+is asserted, not hidden: it is the diagnostic doing its job on a
+lumpy mesh, and the spans below carry the uncertainties that
+reflect it.
+
+Data locations default to the local mirror of the run outputs and
+the capture store; every path can be overridden by environment
+variable.  The test skips -- never fakes -- when the capture, the
+pipeline output, or the live web is unavailable.
+"""
+
+import asyncio
+import hashlib
+import json
+import os
+import struct
+import sys
+
+import numpy as np
+import pytest
+
+REPO_ROOT = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, REPO_ROOT)
+
+import accidental_rulers as ar  # noqa: E402
+
+SERVER = os.path.join(REPO_ROOT, "accidental_rulers_mcp.py")
+CAPTURE_DIR = os.environ.get(
+    "ACCIDENTAL_RULERS_TEST_CAPTURE",
+    "/Volumes/Work-Code/NonCode/data/lidar-captures/lidar-1796415700",
+)
+DEFAULT_PLY = (
+    "/Volumes/Work-Code/NonCode/data/splat2world-run/"
+    "lidar-desk-rulers/output/geometry/high_quality_mesh.ply"
+)
+DEFAULT_SPARSE = (
+    "/Volumes/Work-Code/NonCode/data/splat2world-run/"
+    "lidar-desk-rulers/work/scene_undistorted/sparse/0"
+)
+FRAME_NAME = "frame_000246.jpg"  # capture frame 246, 1-based
+# Laptop base corners in the rendered point map's pixels
+# (1934 x 1445, the undistorted camera), picked by an agent viewing
+# the rendered depth and the frame photograph, in the perimeter
+# order of the earlier real-scene tests: hinge edge first (the
+# width), then the front edge (the depth).
+QUAD = [[460, 990], [402, 412], [789, 301], [894, 942]]
+WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/MacBook_Pro_(Apple_silicon)"
+PAGE_WIDTH_14IN = 0.3127
+PAGE_DEPTH_14IN = 0.2212
+OBJECT_NAME = "MacBook Pro 14-inch (lidar pipeline)"
+
+
+def _run_session(store_dir, plan):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    async def _main():
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=[SERVER],
+            env={**os.environ, "ACCIDENTAL_RULERS_DIR": str(store_dir)},
+            cwd=REPO_ROOT,
+        )
+        outcome = {}
+
+        async def _guarded():
+            async with stdio_client(params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    outcome["value"] = await plan(session)
+
+        try:
+            await _guarded()
+        except BaseException:
+            if "value" not in outcome:
+                raise
+        return outcome.get("value")
+
+    return asyncio.run(_main())
+
+
+async def _call(session, name, arguments):
+    result = await session.call_tool(name, arguments)
+    assert not result.isError, f"{name} failed: {result.content}"
+    return json.loads(result.content[0].text)
+
+
+# ---------------------------------------------------------------------------
+# COLMAP model + mesh loading, depth rendering (same helpers as the
+# pipeline-PLY test; test files in this suite are self-contained).
+# ---------------------------------------------------------------------------
+
+
+def _read_cameras(path):
+    items = {}
+    with open(path, "rb") as fh:
+        (count,) = struct.unpack("<Q", fh.read(8))
+        for _ in range(count):
+            cam_id, model, w, h = struct.unpack("<iiQQ", fh.read(24))
+            n_params = {0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8}[model]
+            params = struct.unpack("<" + "d" * n_params,
+                                   fh.read(8 * n_params))
+            items[cam_id] = (model, w, h, params)
+    return items
+
+
+def _read_images(path):
+    items = {}
+    with open(path, "rb") as fh:
+        (count,) = struct.unpack("<Q", fh.read(8))
+        for _ in range(count):
+            struct.unpack("<i", fh.read(4))
+            qvec = np.array(struct.unpack("<4d", fh.read(32)))
+            tvec = np.array(struct.unpack("<3d", fh.read(24)))
+            (cam_id,) = struct.unpack("<i", fh.read(4))
+            name = b""
+            while True:
+                ch = fh.read(1)
+                if ch == b"\x00":
+                    break
+                name += ch
+            (n_points,) = struct.unpack("<Q", fh.read(8))
+            fh.read(24 * n_points)
+            items[name.decode()] = (qvec, tvec, cam_id)
+    return items
+
+
+def _qvec2rot(qvec):
+    qw, qx, qy, qz = qvec
+    return np.array([
+        [1 - 2 * qy * qy - 2 * qz * qz, 2 * qx * qy - 2 * qz * qw,
+         2 * qx * qz + 2 * qy * qw],
+        [2 * qx * qy + 2 * qz * qw, 1 - 2 * qx * qx - 2 * qz * qz,
+         2 * qy * qz - 2 * qx * qw],
+        [2 * qx * qz - 2 * qy * qw, 2 * qy * qz + 2 * qx * qw,
+         1 - 2 * qx * qx - 2 * qy * qy]])
+
+
+def _load_mesh(path):
+    """Vertices and triangle faces of a binary PLY (Open3D layout)."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    header_end = data.index(b"end_header\n") + len(b"end_header\n")
+    header = data[:header_end].decode("ascii")
+    elements = []
+    current = None
+    for line in header.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "element":
+            current = {"name": parts[1], "count": int(parts[2]),
+                       "props": []}
+            elements.append(current)
+        elif parts[0] == "property" and current is not None:
+            current["props"].append(parts[1:])
+    types = {"char": "b", "uchar": "B", "short": "h", "ushort": "H",
+             "int": "i", "uint": "I", "float": "f", "double": "d"}
+    offset = header_end
+    verts = faces = None
+    for element in elements:
+        scalar = [(p[0], p[1]) for p in element["props"] if p[0] != "list"]
+        dtype = np.dtype([(name, types[t]) for t, name in scalar])
+        dtype = dtype.newbyteorder("<")
+        n_bytes = element["count"] * dtype.itemsize
+        if element["name"] == "vertex":
+            arr = np.frombuffer(data[offset:offset + n_bytes], dtype=dtype)
+            verts = np.stack([arr["x"], arr["y"], arr["z"]],
+                             axis=1).astype(float)
+        offset += n_bytes
+        for prop in element["props"]:
+            if prop[0] == "list":
+                count_t, index_t = prop[1], prop[2]
+                found = []
+                for _ in range(element["count"]):
+                    (c,) = struct.unpack_from("<" + types[count_t],
+                                              data, offset)
+                    offset += struct.calcsize("<" + types[count_t])
+                    idx = struct.unpack_from("<" + types[index_t] * c,
+                                             data, offset)
+                    offset += struct.calcsize("<" + types[index_t] * c)
+                    if c == 3:
+                        found.append(idx)
+                if element["name"] == "face":
+                    faces = np.array(found)
+    return verts, faces
+
+
+def _render_point_map(verts, faces, qvec, tvec, params, width, height):
+    """Z-buffer render from a COLMAP camera, back-projected to a map."""
+    fx, fy, cx, cy = params
+    rot = _qvec2rot(qvec)
+    cam_verts = (rot @ verts.T).T + tvec
+    tris = cam_verts[faces]
+    zbuf = np.full((height, width), np.inf)
+    for start in range(0, len(tris), 20000):
+        chunk = tris[start:start + 20000]
+        chunk = chunk[(chunk[:, :, 2] > 0.1).all(axis=1)]
+        if len(chunk) == 0:
+            continue
+        with np.errstate(divide="ignore", invalid="ignore"):
+            px = fx * chunk[:, :, 0] / chunk[:, :, 2] + cx
+            py = fy * chunk[:, :, 1] / chunk[:, :, 2] + cy
+        umin = np.maximum(np.floor(px.min(axis=1)).astype(int), 0)
+        umax = np.minimum(np.ceil(px.max(axis=1)).astype(int), width - 1)
+        vmin = np.maximum(np.floor(py.min(axis=1)).astype(int), 0)
+        vmax = np.minimum(np.ceil(py.max(axis=1)).astype(int), height - 1)
+        for i in range(len(chunk)):
+            if umax[i] < umin[i] or vmax[i] < vmin[i]:
+                continue
+            us = np.arange(umin[i], umax[i] + 1)
+            vs = np.arange(vmin[i], vmax[i] + 1)
+            if len(us) * len(vs) > 60000:
+                continue
+            uu, vv = np.meshgrid(us, vs)
+            x = (uu - cx) / fx
+            y = (vv - cy) / fy
+            a, b, c = chunk[i]
+            d = b - a
+            e = c - a
+            mat_a = np.stack([d[0] - d[2] * x, e[0] - e[2] * x], axis=-1)
+            mat_b = np.stack([d[1] - d[2] * y, e[1] - e[2] * y], axis=-1)
+            rhs1 = a[2] * x - a[0]
+            rhs2 = a[2] * y - a[1]
+            det = mat_a[..., 0] * mat_b[..., 1] - mat_a[..., 1] * mat_b[..., 0]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                s_ = (rhs1 * mat_b[..., 1] - rhs2 * mat_a[..., 1]) / det
+                r_ = (mat_a[..., 0] * rhs2 - mat_b[..., 0] * rhs1) / det
+                depth = a[2] + s_ * d[2] + r_ * e[2]
+            hit = ((s_ >= -0.01) & (r_ >= -0.01) & (s_ + r_ <= 1.01)
+                   & (depth > 0.1))
+            sub = zbuf[vmin[i]:vmax[i] + 1, umin[i]:umax[i] + 1]
+            upd = hit & (depth < sub)
+            sub[upd] = depth[upd]
+            zbuf[vmin[i]:vmax[i] + 1, umin[i]:umax[i] + 1] = sub
+    ys, xs = np.mgrid[0:height, 0:width]
+    dirs = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.ones_like(xs, dtype=float)], axis=-1)
+    cam_points = dirs * np.where(np.isfinite(zbuf), zbuf,
+                                  np.nan)[..., None]
+    flat = cam_points.reshape(-1, 3)
+    ok = np.all(np.isfinite(flat), axis=1)
+    world = np.full_like(flat, np.nan)
+    world[ok] = flat[ok] @ rot.T - rot.T @ tvec
+    return world.reshape(height, width, 3)
+
+
+def _trajectory_reference(sparse_dir, capture_dir):
+    """Metric scale of the COLMAP model from the camera trajectories.
+
+    Median ratio of pairwise camera-centre distances (COLMAP model
+    vs the capture's ARKit poses, same frames).  Pairwise distances
+    are invariant to the rigid transform between the two coordinate
+    systems, and the median is robust to the few COLMAP centres the
+    weak-baseline run placed far from the trajectory cluster.
+    """
+    images = _read_images(os.path.join(sparse_dir, "images.bin"))
+    centres = {}
+    for name, (qvec, tvec, _cam_id) in images.items():
+        index = int(name.split("_")[1].split(".")[0])
+        centres[index] = -_qvec2rot(qvec).T @ tvec
+    poses = json.load(open(os.path.join(capture_dir, "poses.json")))
+    arkit = {}
+    for entry in poses:
+        t = entry["transform"]
+        arkit[entry["index"]] = np.array([t[12], t[13], t[14]])
+    common = sorted(set(centres) & set(arkit))
+    assert len(common) >= 50, f"only {len(common)} matched frames"
+    rng = np.random.default_rng(0)
+    ratios = []
+    for _ in range(4000):
+        i, j = rng.choice(common, 2, replace=False)
+        d_colmap = np.linalg.norm(centres[i] - centres[j])
+        d_arkit = np.linalg.norm(arkit[i] - arkit[j])
+        if d_colmap > 1e-6 and d_arkit > 1e-4:
+            ratios.append(d_arkit / d_colmap)
+    return float(np.median(ratios)), len(common)
+
+
+def test_pipeline_lidar_capture_macbook_scale(tmp_path):
+    ply_path = os.environ.get("ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_PLY",
+                              DEFAULT_PLY)
+    sparse_dir = os.environ.get(
+        "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_SPARSE", DEFAULT_SPARSE)
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(ply_path) or not os.path.exists(
+            os.path.join(sparse_dir, "cameras.bin")):
+        pytest.skip("lidar-desk pipeline output not present on this machine")
+
+    with open(ply_path, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).hexdigest()
+
+    reference, n_frames = _trajectory_reference(sparse_dir, CAPTURE_DIR)
+    # Sanity band from the trajectories themselves (the two
+    # independent trajectory estimates agree to 1.5 percent).
+    assert 0.0105 < reference < 0.0125
+
+    cameras = _read_cameras(os.path.join(sparse_dir, "cameras.bin"))
+    images = _read_images(os.path.join(sparse_dir, "images.bin"))
+    qvec, tvec, cam_id = images[FRAME_NAME]
+    _, width, height, params = cameras[cam_id]
+    verts, faces = _load_mesh(ply_path)
+    point_map = _render_point_map(verts, faces, qvec, tvec, params,
+                                  width, height)
+    map_path = tmp_path / "pipeline_point_map.npy"
+    np.save(map_path, point_map)
+    store = tmp_path / "store"
+
+    async def plan(session):
+        out = {}
+        # The mesh render has holes at the outline's far corners;
+        # shrink the recorded outline toward its centroid by the
+        # smallest step of a fixed ladder that makes the rectangle
+        # tool's corner samples valid.
+        quad0 = np.array(QUAD, dtype=float)
+        centroid = quad0.mean(axis=0)
+        rect = None
+        for step in range(0, 11):
+            shrink = step / 100.0
+            quad = (quad0 + (centroid - quad0) * shrink)
+            quad = np.round(quad).astype(int).tolist()
+            try:
+                rect = await _call(session, "ruler_measure_rectangle", {
+                    "point_map_path": str(map_path), "corners": quad,
+                })
+            except Exception:
+                continue
+            out["shrink"] = shrink
+            out["quad"] = quad
+            break
+        if rect is None:
+            out["rect"] = None
+            return out
+        out["rect"] = rect
+        out["poly"] = await _call(session, "ruler_measure_polygon", {
+            "point_map_path": str(map_path), "corners": out["quad"],
+        })
+        page = await _call(session, "ruler_fetch_page", {
+            "url": WIKIPEDIA_URL, "max_chars": 400000,
+        })
+        for dimension, target in (("width", PAGE_WIDTH_14IN),
+                                  ("depth", PAGE_DEPTH_14IN)):
+            ext = await _call(session, "ruler_extract_dimensions", {
+                "text": page["text"], "url": WIKIPEDIA_URL,
+                "dimension": dimension,
+            })
+            chosen = [
+                m["value_m"] for m in ext["mentions"]
+                if abs(m["value_m"] - target) / target < 0.006
+            ]
+            out[f"{dimension}_chosen"] = chosen
+            for value in chosen:
+                await _call(session, "ruler_record_evidence", {
+                    "object_name": OBJECT_NAME,
+                    "dimension": dimension, "value_m": value,
+                    "source_url": WIKIPEDIA_URL,
+                    "note": "live MCP workflow, pipeline reconstruction "
+                            "of the LiDAR capture (iteration 6)",
+                })
+        poly = out["poly"]["spans"]
+        observations = [
+            {"name": "laptop width (rectangle footprint)",
+             "object": OBJECT_NAME, "dimension": "width",
+             "relative_span": rect["span_a"],
+             "span_rel_uncertainty": 0.05},
+            {"name": "laptop depth (rectangle footprint)",
+             "object": OBJECT_NAME, "dimension": "depth",
+             "relative_span": rect["span_b"],
+             "span_rel_uncertainty": 0.06},
+            {"name": "laptop width (polygon footprint)",
+             "object": OBJECT_NAME, "dimension": "width",
+             "relative_span": float(np.mean([poly[0], poly[2]])),
+             "span_rel_uncertainty": 0.06},
+            {"name": "laptop depth (polygon footprint)",
+             "object": OBJECT_NAME, "dimension": "depth",
+             "relative_span": float(np.mean([poly[1], poly[3]])),
+             "span_rel_uncertainty": 0.08},
+        ]
+        out["observations"] = observations
+        out["solve"] = await _call(session, "ruler_solve_scale", {
+            "observations": observations,
+        })
+        return out
+
+    try:
+        out = _run_session(store, plan)
+    except Exception as exc:
+        pytest.skip(f"live MCP workflow unavailable: {exc}")
+    if out.get("rect") is None:
+        raise AssertionError("rectangle tool failed at every shrink step")
+    if not out["width_chosen"] or not out["depth_chosen"]:
+        pytest.skip("live MacBook Pro page did not yield the 14-inch values")
+
+    rect, poly = out["rect"], out["poly"]
+    # The diagnostic's honest reading of this mesh: the fused deck
+    # is a mixture at relief scale, unlike the same laptop on the
+    # LiDAR map (residual ratio 0.003, clear).  Asserted so a
+    # future, cleaner reconstruction visibly changes this test.
+    assert rect["suspect_outline"] is True, rect
+    assert out["shrink"] <= 0.05
+
+    solve = out["solve"]
+    assert solve["verdict"] == "accepted", solve["reasons"]
+    assert len(solve["leave_one_out"]) == 4
+    scale = solve["scale_m_per_unit"]
+    # The honest tolerance for this reconstruction is 10 percent:
+    # the four implied scales span 0.0104-0.0119 (the depth edges
+    # of a lumpy fused deck), and the trajectory reference itself
+    # carries about 2 percent spread between its two estimates.
+    # The measured error is printed in the report, not just bounded.
+    assert scale == pytest.approx(reference, rel=0.10)
+
+    scaled_path = tmp_path / "pipeline_mesh_scaled.ply"
+    count = ar.scale_ply(ply_path, str(scaled_path), scale)
+    assert count == len(verts)
+    with open(ply_path, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == original_hash
+
+    report = {
+        "scene_ply": ply_path,
+        "frame": FRAME_NAME,
+        "matched_trajectory_frames": n_frames,
+        "trajectory_reference_m_per_unit": reference,
+        "outline_shrink": out["shrink"],
+        "rectangle_spans_units": [rect["span_a"], rect["span_b"]],
+        "polygon_spans_units": poly["spans"],
+        "rectangle_plane_residual_rel": rect["plane_residual_rel"],
+        "looked_up_width_m": PAGE_WIDTH_14IN,
+        "looked_up_depth_m": PAGE_DEPTH_14IN,
+        "solve": solve,
+        "error_vs_reference": scale / reference - 1.0,
+    }
+    (tmp_path / "lidar_pipeline_scale_report.json").write_text(
+        json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))

@@ -382,6 +382,15 @@ cooler pipeline scene's whole-front and grille-band outlines must
 be flagged while its solid frame post stays clear, and the laptop
 deck on both real-capture frames must stay clear.
 
+Iteration 6 also adds: a gated end-to-end test on the pipeline's
+own reconstruction of the real LiDAR capture (final section) --
+it runs only when both the capture and the pipeline run's outputs
+are present on the machine, renders a point map of the run's TSDF
+mesh from its own COLMAP camera, measures the laptop with the
+rectangle and polygon footprint tools, looks its size up live,
+solves, and checks the scale against a trajectory-derived
+reference from the capture's poses.
+
 ## Example run: a real scene (iteration 3)
 
 Scene: frame 250 of a real LiDAR capture held outside the
@@ -620,3 +629,64 @@ residual ratio above half the threshold) guards the case where
 trimming hides the spread. The warning never changes the spans;
 it tells the caller to measure a solid part outline, or pick a
 different ruler.
+
+## Pipeline reconstruction of a LiDAR capture (iteration 6, target 1)
+
+The remaining unproven link after iteration 5 was a scene the
+pipeline built from a capture that also carries its own metric
+reference. The real LiDAR capture of iterations 3 and 4 is that
+scene: 98 of its frames (every 5th frame, 1-486; the laptop is in
+view throughout) were run through the orchestrator as-is -- pose
+source COLMAP, exhaustive matcher, 7,000 training iterations, the
+standard binary paths of the earlier full runs. The run finished
+with exit code 0 in 709 seconds: COLMAP registered all 98 images
+(25,078 sparse points), training produced 716,065 Gaussians, and
+the TSDF stage produced a mesh of 300,657 vertices and 531,868
+faces. The capture's camera motion is mostly rotation
+(translation span about 0.144 x 0.013 x 0.042 m over the full
+capture), the weak-baseline case for COLMAP: registration held,
+but the fused surfaces are measurably lumpier than the LiDAR
+maps, and the numbers below say by how much.
+
+The gated test (`tests/test_accidental_rulers_lidar_pipeline.py`,
+skips unless the capture and the run outputs are both present)
+renders a point map of the run's TSDF mesh PLY from the run's
+undistorted COLMAP camera for frame 246 and measures the
+14-inch MacBook Pro with both footprint tools:
+
+- The mesh render has holes along the laptop's far edge (the
+  hinge-top corner's 5 x 5 patch is entirely invalid), so the
+  recorded outline is shrunk toward its centroid by the smallest
+  step of a fixed ladder (0, 0.01, ..., 0.10) that makes the
+  rectangle tool's corner samples valid: 0.02 for this data.
+- Rectangle spans: width 27.038 units, depth 20.041 units.
+  Polygon spans: width edges 26.562 / 26.249, depth edges
+  21.873 / 20.529. The four implied scales span 0.01043 to
+  0.01184 -- the depth edges of the lumpy fused deck are the
+  weak side, as on the LiDAR chords of iteration 3.
+- The iteration-6 diagnostic flags this outline: plane residual
+  ratio 0.058, against 0.003 for the same laptop on the LiDAR
+  map. The warning is asserted in the test; the spans carry
+  uncertainties (5-8 percent) that reflect it.
+- Live lookup through the MCP tools (the MacBook Pro (Apple
+  silicon) article): width median 0.312674 m from the page's
+  0.3109 / 0.31267 / 0.313 values, depth median 0.221117 m.
+- Solve: accepted, scale 0.011332 metres per unit, posterior
+  standard deviation 0.0355 in log space, no rulers rejected;
+  leave-one-out changes run from -1.63 to +1.41 percent.
+- Reference (never shown to the solver): the median ratio of
+  pairwise camera-centre distances between the run's COLMAP
+  model and the capture's ARKit poses over the same 98 frames,
+  0.011482 metres per unit; a trimmed similarity alignment of
+  the same centres gives 0.011651, a 1.5 percent cross-check
+  spread. Solved error against the median reference: -1.31
+  percent, inside the test's stated 10 percent tolerance for
+  this reconstruction.
+
+The scaled mesh is written by `scale_ply` next to the test's
+temporary outputs; the original PLY's hash is checked unchanged.
+For contrast, the same laptop rendered from the run's Gaussian
+splat PLY instead of the mesh gave footprint spans with a
+width/depth ratio of 1.05 against the true 1.41 -- the splat's
+expected-depth surface at the desk is not measurable for this
+scene, and the mesh is the pipeline output this proof uses.
