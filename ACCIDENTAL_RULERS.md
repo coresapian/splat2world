@@ -30,13 +30,14 @@ an agent calls:
 
 | Tool | What it does |
 | --- | --- |
-| `ruler_web_search` | Free web search (no account, no key, no paid service). Backends: Wikipedia in English and German, GSMArena, Bing RSS, DuckDuckGo HTML. Returns titles, URLs and snippets, and reports per-backend failures honestly. |
+| `ruler_web_search` | Free web search (no account, no key, no paid service). Backends: Wikipedia search in ten languages, GSMArena, Bing RSS, DuckDuckGo HTML. Returns titles, URLs and snippets, and reports per-backend failures honestly. |
 | `ruler_fetch_page` | Fetches a page and returns its plain text so the agent can read the evidence itself. |
 | `ruler_extract_dimensions` | Deterministic helper that pulls candidate dimension values out of text, normalised to metres and labelled by kind (height, width, diameter, depth, length) where the surrounding text determines it. Candidates are **not** asserted to be true. |
 | `ruler_record_evidence` | Records one agent-confirmed size into the evidence store, with its source URL and an optional note. |
 | `ruler_size_distribution` | Builds the log-space size distribution from all recorded evidence for an object. |
 | `ruler_solve_scale` | Solves the scene scale from ruler observations (see below). |
 | `ruler_measure_span` | Measures a ruler's span in a saved NumPy point map (.npy, H x W x 3) between two image endpoints. |
+| `ruler_propose_queries` | The manual-prompt candidate path: turn object labels seen in a scene into lookup queries (see "Ruler candidates" below). |
 
 The agent's job in this loop is judgement: choosing queries (adapting
 language to where the evidence lives — the 330 ml beverage can is
@@ -100,12 +101,28 @@ scale must not be applied to geometry.
 
 `accidental_rulers.py` also works without an agent. Its `lookup`
 subcommand runs the same search backends itself, clusters the
-extracted values page-first (a product's own specification page
-outranks comparison pages), and builds the same distributions; its
+extracted values page-first, and builds the same distributions; its
 `solve` subcommand reads a scene file, performs any needed lookups,
 solves, and writes the report. This route is convenient for batch work;
 the MCP route above is the one that puts an agent's judgement between
 the web and the evidence store.
+
+**Relevance filtering (pooled route).** Clustering alone is not
+enough for the pooled route: a page can state a size that *agrees
+numerically* with the right answer while being about a different
+object entirely. An early pooled door lookup merged a vehicle page
+into the door evidence and shifted the median from 2.032 m to
+1.982 m. The pooled builder now scores every page cluster for
+relevance — query object terms present in the page's URL, title, and
+the contexts of its own dimension mentions — and excludes clusters
+from pages that do not support the queried object, however well they
+agree. Excluded pages are listed, with their median and the reason,
+in the result's `excluded` field, so the audit trail shows what was
+*not* used and why. With this in place, the pooled door lookup
+returns 2.031 m and its excluded list shows the irrelevant pages it
+dropped. Clustering is also anchored (a value joins a cluster only
+within 5 percent of the cluster's smallest value), so a chain of
+nearby values can no longer drift a cluster's median to an end value.
 
 ```bash
 python3 accidental_rulers.py lookup "iPhone 15 Pro Max" --dimension height
@@ -165,19 +182,49 @@ open the sources, confirm the values are the objects' own sizes for
 the stated dimension kind (not a sibling variant, not package
 dimensions), and confirm the residuals in the report are small.
 
+## Ruler candidates
+
+Automatic detection of rulers in images is **not implemented** (see
+Limits). The implemented candidate step is the manual-prompt path:
+a human, or an agent viewing the scene, supplies the object labels
+visible in it, and the module turns each label into the dimensions
+worth measuring and a ready-made lookup query per dimension —
+`ruler_propose_queries` on the MCP server, or:
+
+```bash
+python3 accidental_rulers.py propose "door" "soda can" "IKEA BILLY bookcase"
+```
+
+The same command reports the automatic-detection status honestly:
+the repository's detector is WildDet3D / WildTrack3D (see
+`wildtrack3d_adapter.py`), a text-prompted video tracking model that
+needs its own weights and a GPU environment; it is not importable
+from this module's environment, so no detection result is ever
+fabricated here. Proposals assert no sizes — every proposed query
+still goes through search, fetch, confirmation and evidence
+recording like any other ruler.
+
 ## Limits
 
 - One global scale per scene. The module cannot fix geometry that is
   wrong by different amounts in different places.
 - Ruler measurement input is supplied, or computed from two endpoints
   on a point/depth map. **Automatic detection and segmentation of
-  rulers in images is a later step and is not implemented here.**
+  rulers in images is not implemented** — the candidate step above is
+  a manual-prompt path, for the reason stated there.
 - Search backends are free public endpoints and some are bot-walled
   from some networks at some times; the tools report those failures
   per backend instead of hiding them, and the cache means a size only
-  has to be fetched once. In the current test environment, general
-  search engines are largely blocked and Wikipedia (English and
-  German) plus GSMArena carry most successful lookups.
+  has to be fetched once. Measured from the current test environment:
+  DuckDuckGo HTML is bot-walled (anomaly pages and timeouts — it is
+  kept as a last backend but no longer retried, which cut minutes
+  from live lookups), Brave returns 429, Ecosia and the Qwant API
+  return 403, Mojeek serves a captcha, Yandex serves a captcha, and
+  public SearXNG instances variously rate-limit (429), refuse (418),
+  or disable JSON. The routes that carry successful lookups are
+  Wikipedia (search in ten languages; the pooled route fetches six),
+  GSMArena, and Bing RSS, plus direct fetching of the
+  dimension-reference pages those backends surface.
 - A size distribution is only as good as its sources. The gate rejects
   scales whose rulers disagree, but two sources repeating the same
   wrong number will agree; that is why sources are printed in every
@@ -191,12 +238,23 @@ python3 -m pytest tests/test_accidental_rulers.py tests/test_accidental_rulers_m
 
 The suite covers the extraction parser (millimetres, centimetres,
 inches, fractional inches, feet-and-inches, dimension pairs and
-triples), solver arithmetic against known ground truth (clean, noisy,
-outlier, and refusal cases), the measurement helpers, PLY scaling, the
-evidence store and cache (including an offline cache round-trip), and
-MCP protocol round-trips (server start, tool listing, and an
-extract → record → distribution → solve flow through the protocol).
-Live tests then run the same flows against the real web — through the
-MCP tools for the door, the 330 ml can, the BILLY bookcase and a named
-phone — and skip with the reason, rather than passing silently, when a
-source is unreachable from the test machine.
+triples, and nearest-label kind binding — a label that *follows* a
+value wins when it is nearer, which is what stops a can lid's
+diameter being read as its height), solver arithmetic against known
+ground truth (clean, noisy, outlier, and refusal cases), the
+measurement helpers, PLY scaling, the evidence store and cache
+(including an offline cache round-trip), the pooled relevance filter
+(a fixture reproducing the vehicle-page contamination, with the
+median asserted back at the door size), and MCP protocol round-trips
+(server start, tool listing, and an extract → record → distribution →
+solve flow through the protocol). Live tests then run the same flows
+against the real web — through the MCP tools for the door height and
+width (the width test checks the full standard mixture, primary
+32 in), the 330 ml can, the 355 ml can (122.7 mm — verified live in
+iteration 2 through the drink-can article route; the test asserts
+rather than skips), the switch plate (standard 2.75 × 4.5 in, with
+midway and jumbo variants recorded but never primary), the BILLY
+bookcase and a named phone — and skip with the reason, rather than
+passing silently, when a source is unreachable from the test machine.
+Live tests are slow by design (real searches and fetches); select
+them with `-k live`, or everything else with `-k "not live"`.

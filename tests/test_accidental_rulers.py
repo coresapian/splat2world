@@ -64,6 +64,33 @@ def test_parser_pairs_and_triples():
     assert kinds["depth"] == pytest.approx(0.0083)
 
 
+def test_parser_label_after_value_wins_when_nearer():
+    # Real sentence shape from the English drink-can article: the lid
+    # diameter's label FOLLOWS its value, and a "high" for the height
+    # precedes it further back.  Nearest label wins, on either side.
+    text = ("The standard can is 4.83 in or 12.3 cm high, 2.13 in or "
+            "5.41 cm in diameter at the lid")
+    heights = _values(text, "height")
+    diameters = _values(text, "diameter")
+    assert pytest.approx(0.0541) in diameters
+    assert pytest.approx(0.0541) not in heights
+    assert pytest.approx(0.123) in heights
+
+
+def test_cluster_mentions_anchored_not_chained():
+    # Chain grouping would drift 1.981 -> 2.10 into one group (each
+    # step under 5 percent); anchored grouping must not: every value
+    # in the returned cluster is within 5 percent of its smallest.
+    mentions = [
+        ar.DimensionMention(v, "height", "fixture://c", f"value {v} m high")
+        for v in (1.981, 2.000, 2.032, 2.045, 2.100, 2.156)
+    ]
+    cluster = ar._cluster_mentions(mentions, "door height")
+    values = [m.value_m for m in cluster]
+    assert max(values) / min(values) <= 1.05
+    assert 2.156 not in values
+
+
 # ---------------------------------------------------------------------------
 # Solver arithmetic (known sizes supplied directly; ground truth is exact)
 # ---------------------------------------------------------------------------
@@ -233,6 +260,69 @@ def test_lookup_failure_is_clear_on_no_evidence():
 
 
 # ---------------------------------------------------------------------------
+# Pooled-lookup relevance (iteration 2 regression): an agreeing but
+# irrelevant page must not contaminate a pooled distribution.
+# Iteration 1 observed a vehicle page merging into the door evidence
+# and shifting the pooled door median from 2.032 m to 1.982 m.
+# ---------------------------------------------------------------------------
+
+_DOOR_PAGE = ar._EvidencePage(
+    url="https://example.test/guides/standard-interior-door-sizes",
+    title="Standard interior door sizes and rough openings",
+    text=(
+        "A standard interior door is 80 inches tall. Door height: "
+        "2,032 mm. The standard door height of 80 in (2.032 m) pairs "
+        "with an 8-foot ceiling. Interior door height 2032 mm is the "
+        "usual default for bedrooms and bathrooms."
+    ),
+    backend="fake",
+)
+
+_VEHICLE_PAGE = ar._EvidencePage(
+    url="https://example.test/camper-van-specs",
+    title="Camper van specifications and standing room",
+    text=(
+        "The camper van has a standing height of 1.98 m inside. "
+        "Interior standing height: 1982 mm. Headroom height is "
+        "1,982 mm under the roof, and the cargo height is 1.98 m. "
+        "Van height overall is 2.60 m."
+    ),
+    backend="fake",
+)
+
+
+def test_pooled_lookup_excludes_agreeing_but_irrelevant_page():
+    dist = ar.distribution_from_pages(
+        "standard interior door height", "height",
+        [_DOOR_PAGE, _VEHICLE_PAGE],
+    )
+    # The vehicle cluster (1.982 m) agrees with the door cluster
+    # within 2.5 percent, so numeric agreement alone would merge it
+    # and drag the median down -- the iteration 1 defect.  Relevance
+    # filtering must exclude it and keep the median at the door size.
+    assert dist.median_m == pytest.approx(2.032, rel=0.01)
+    excluded_urls = [e["url"] for e in dist.excluded]
+    assert _VEHICLE_PAGE.url in excluded_urls
+
+
+def test_propose_ruler_queries_manual_path():
+    proposals = ar.propose_ruler_queries(["door", "soda can", "mystery object"])
+    by_object = {}
+    for p in proposals:
+        by_object.setdefault(p["object"], []).append(p)
+    assert by_object["door"][0]["query"] == "door height"
+    assert {p["dimension"] for p in by_object["soda can"]} == {
+        "height", "diameter",
+    }
+    # Unknown labels still get the generic height/width proposals.
+    assert {p["dimension"] for p in by_object["mystery object"]} == {
+        "height", "width",
+    }
+    status = ar.automatic_detection_status()
+    assert "available" in status and status["reason"]
+
+
+# ---------------------------------------------------------------------------
 # Live web lookup (the point of the module).  Skips -- never fakes -- when
 # the real web is unreachable from this machine.
 # ---------------------------------------------------------------------------
@@ -259,6 +349,21 @@ def test_live_lookup_beverage_can_height():
 def test_live_lookup_standard_door_height():
     dist = _live_lookup("standard interior door height", "height")
     assert dist.median_m == pytest.approx(2.032, rel=0.03)
+    assert dist.sources
+
+
+def test_live_lookup_can_355_height():
+    # Standard 12 oz / 355 ml can, finished height 4.83 in = 122.7 mm
+    # (Can Manufacturers Institute 211x413 format).  Iteration 1 could
+    # not verify this live: general search engines are bot-walled from
+    # this environment and the fetchable encyclopaedia route was not
+    # being reached.  Iteration 2 routes that work: Wikipedia search
+    # in more languages finds the drink-can article (which states the
+    # United States standard can height), and the extraction parser's
+    # nearest-label fix stops the lid diameter (54.1 mm) being read as
+    # a height on that page.
+    dist = _live_lookup("aluminum can dimensions", "height")
+    assert dist.median_m == pytest.approx(0.1227, rel=0.05)
     assert dist.sources
 
 

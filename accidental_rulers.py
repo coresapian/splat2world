@@ -66,6 +66,8 @@ __all__ = [
     "RulerObservation",
     "ScaleResult",
     "solve_scale",
+    "propose_ruler_queries",
+    "automatic_detection_status",
     "span_from_point_map",
     "span_from_depth",
     "scale_ply",
@@ -158,27 +160,27 @@ def _kind_from_context(before: str, after: str = "") -> str | None:
     m = re.search(r"\b([hwldt])\s*[:=]\s*$", low.strip())
     if m:
         return _KIND_LABELS[m.group(1)]
-    # A value binds to the label that precedes it ("Durchmesser von
-    # 53 mm und eine Höhe von 135 mm" -- the 53 mm is the diameter).
-    # Only when no label precedes it do we look ahead ("122 mm tall").
+    # A value binds to the NEAREST label, on either side.  Looking only
+    # backwards mislabels values whose label follows them: in "4.83 in
+    # or 12.3 cm high, 2.13 in or 5.41 cm in diameter", the 5.41 cm is
+    # the diameter, not the height -- "diameter" follows it 3 characters
+    # away, while "high" precedes it much further back.
     best = None
     best_dist = None
     for kind, words in _KIND_KEYWORDS.items():
         for word in words:
             pos = low.rfind(word)
             if pos >= 0:
-                dist = len(low) - pos
+                dist = len(low) - (pos + len(word))
                 if best_dist is None or dist < best_dist:
                     best_dist = dist
                     best = kind
-    if best is not None:
-        return best
     low_after = after.lower()
     for kind, words in _KIND_KEYWORDS.items():
         for word in words:
             pos = low_after.find(word)
-            if pos >= 0 and (best_dist is None or pos + 1 < best_dist):
-                best_dist = pos + 1
+            if pos >= 0 and (best_dist is None or pos < best_dist):
+                best_dist = pos
                 best = kind
     return best
 
@@ -330,6 +332,10 @@ class SizeDistribution:
     confidence: str = "low"
     source_type: str = "web"  # "web" or "catalog_fallback"
     retrieved_at: float = 0.0
+    # Pages/clusters the pooled builder dropped (irrelevant to the
+    # query, or disagreeing with the consensus), with reasons.  Kept so
+    # a pooled result stays auditable: what was NOT used, and why.
+    excluded: list[dict] = field(default_factory=list)
 
     @property
     def log_median(self) -> float:
@@ -377,6 +383,7 @@ class SizeDistribution:
             "confidence": self.confidence,
             "source_type": self.source_type,
             "retrieved_at": self.retrieved_at,
+            "excluded": self.excluded,
         }
 
     @classmethod
@@ -394,7 +401,12 @@ def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
         ua = ("splat2world-accidental-rulers/0.1 "
               "(research prototype; github.com/coresapian/splat2world)")
     last_exc: Exception | None = None
-    for attempt in range(3):
+    # DuckDuckGo's HTML endpoint is bot-walled from some networks and
+    # answers only after long timeouts; retrying it three times per
+    # query added minutes to every live lookup in iteration 1 without
+    # ever producing a result.  One attempt is enough there.
+    attempts = 1 if "duckduckgo.com" in url else 3
+    for attempt in range(attempts):
         req = urllib.request.Request(
             url,
             headers={
@@ -413,7 +425,7 @@ def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
                 raise
         except Exception as exc:  # transient network errors
             last_exc = exc
-        if attempt < 2:
+        if attempt < attempts - 1:
             time.sleep(1.5 * (attempt + 1))
     raise last_exc if last_exc else RuntimeError(f"fetch failed: {url}")
 
@@ -428,7 +440,12 @@ class _EvidencePage:
 
 def _backend_wikipedia(query: str) -> list[_EvidencePage]:
     pages: list[_EvidencePage] = []
-    for lang in ("en", "de"):
+    # More languages than iteration 1: the fetchable evidence for an
+    # object often lives in another language's article (the 355 ml
+    # can's 122.7 mm height is stated in the English "Drink can"
+    # article and several other languages' can articles, while the
+    # German article documents the 330 ml can).
+    for lang in ("en", "de", "nl", "es", "it", "pt"):
         api = (
             f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
             f"&srsearch={urllib.parse.quote_plus(query)}&srlimit=4&format=json"
@@ -437,7 +454,7 @@ def _backend_wikipedia(query: str) -> list[_EvidencePage]:
             data = json.loads(_http_get(api))
         except Exception:
             continue
-        for hit in data.get("query", {}).get("search", [])[:3]:
+        for hit in data.get("query", {}).get("search", [])[:2]:
             title = hit["title"]
             url = f"https://{lang}.wikipedia.org/wiki/" + urllib.parse.quote(
                 title.replace(" ", "_")
@@ -559,10 +576,16 @@ def _cluster_mentions(
             mentions = tagged
     if not mentions:
         return []
+    # Anchored grouping: a value joins the group only if it is within
+    # 5 percent of the group's FIRST (smallest) value.  Chain grouping
+    # (each value within 5 percent of its neighbour) lets a group drift
+    # -- 1.981, 2.000, 2.032, 2.045 m chain into one "cluster" whose
+    # median can sit at an end value no source actually states as the
+    # standard size.
     ordered = sorted(mentions, key=lambda m: m.value_m)
     groups: list[list[DimensionMention]] = [[ordered[0]]]
     for mention in ordered[1:]:
-        if math.log(mention.value_m / groups[-1][-1].value_m) <= math.log(1.05):
+        if math.log(mention.value_m / groups[-1][0].value_m) <= math.log(1.05):
             groups[-1].append(mention)
         else:
             groups.append([mention])
@@ -587,6 +610,57 @@ def _cluster_mentions(
     return best
 
 
+_QUERY_STOPWORDS = {
+    "dimension", "dimensions", "size", "sizes", "the", "and", "for",
+    "with", "standard",  # "standard" appears on nearly every sizes page
+}
+_KIND_WORDS = {w for words in _KIND_KEYWORDS.values() for w in words} | set(
+    _KIND_KEYWORDS
+)
+
+
+def _query_head_tokens(query: str) -> set[str]:
+    """The query's object-identifying tokens (dimension words removed)."""
+    return {
+        t
+        for t in re.findall(r"[a-zäöüß]{3,}|\d+", query.lower())
+        if t not in _QUERY_STOPWORDS and t not in _KIND_WORDS
+    }
+
+
+def _page_support(
+    query: str, page: _EvidencePage, cluster: list[DimensionMention]
+) -> int:
+    """How strongly a page supports the queried object, as a score.
+
+    Iteration 1 defect: the pooled builder merged any page cluster
+    that merely AGREED numerically with the primary cluster, so an
+    agreeing-but-irrelevant page (a vehicle page whose standing
+    height happens to sit near a door's height) contaminated the door
+    distribution and shifted its median.  Agreement is not relevance.
+    Support is therefore scored from evidence that the page is about
+    the queried object at all: query head tokens in the URL path
+    (weight 3), in the page title (weight 2), and in the contexts of
+    the cluster's own mentions (weight 1).
+    """
+    head = _query_head_tokens(query)
+    if not head:
+        return 3  # nothing to judge relevance against; do not filter
+    url_path = urllib.parse.urlparse(page.url).path.lower()
+    url_tokens = set(re.findall(r"[a-zäöüß]{3,}|\d+", url_path.replace("-", " ").replace("_", " ")))
+    title_tokens = set(re.findall(r"[a-zäöüß]{3,}|\d+", page.title.lower()))
+    context_tokens: set[str] = set()
+    for mention in cluster:
+        context_tokens |= set(
+            re.findall(r"[a-zäöüß]{3,}|\d+", mention.context.lower())
+        )
+    return (
+        3 * len(head & url_tokens)
+        + 2 * len(head & title_tokens)
+        + 1 * len(head & context_tokens)
+    )
+
+
 def distribution_from_pages(
     query: str,
     dimension: str,
@@ -596,75 +670,105 @@ def distribution_from_pages(
 
     Clustering is page-first: a single page that lists many models or
     variants must not outvote the object's own specification page.
-    The largest self-consistent cluster on any one page is primary;
-    clusters on other pages that agree with it (within 10 percent)
-    are merged in as independent corroboration, and a disagreeing
-    cluster with at least as much evidence is a contradiction.
+    Each page's self-consistent cluster is then judged for RELEVANCE
+    to the query (see :func:`_page_support`): clusters from pages that
+    do not support the queried object are excluded and recorded in
+    the result's ``excluded`` list, however well they agree numerically
+    with the consensus.  The primary cluster is the best-supported one,
+    corroborated by other supported clusters within 5 percent;
+    supported clusters further away are excluded as disagreements
+    (or, if one out-scores the primary while disagreeing by more than
+    25 percent, reported as a contradiction).
     """
-    per_page: list[list[DimensionMention]] = []
+    per_page: list[tuple[_EvidencePage, list[DimensionMention]]] = []
     for page in pages:
         page_mentions = [
             m for m in extract_dimensions(page.text, page.url)
             if dimension is None or m.kind == dimension
         ]
         if page_mentions:
-            per_page.append(_cluster_mentions(page_mentions, query, strict=False))
-    per_page = [c for c in per_page if c]
+            cluster = _cluster_mentions(page_mentions, query, strict=False)
+            if cluster:
+                per_page.append((page, cluster))
     if not per_page:
         raise LookupFailure(
             f"no {dimension or 'any'} dimension found in "
             f"{len(pages)} fetched pages for query {query!r}"
         )
 
-    # A page whose URL path is the query's own slug (a product's own
-    # specification page) beats comparison and roundup pages that
-    # merely carry the slug in a query string: restrict the primary
-    # selection to such pages when any of them produced a cluster.
-    slug = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
-    if slug:
-        own_pages = [
-            c for c in per_page
-            if slug in urllib.parse.urlparse(c[0].source_url).path.lower()
-            .replace("-", "_")
-        ]
-        if own_pages:
-            per_page = own_pages
+    excluded: list[dict] = []
+    scored = [
+        (page, cluster, _page_support(query, page, cluster))
+        for page, cluster in per_page
+    ]
+    supported = [entry for entry in scored if entry[2] >= 3]
+    if supported:
+        for page, cluster, support in scored:
+            if support < 3:
+                excluded.append({
+                    "url": page.url,
+                    "median_m": float(np.median([m.value_m for m in cluster])),
+                    "support": support,
+                    "reason": "page does not support the queried object "
+                              "(query terms absent from its URL, title and "
+                              "mention contexts)",
+                })
+    else:
+        # Nothing reaches the support bar: keep only the best-supported
+        # cluster rather than pooling unsupported pages together.
+        scored.sort(key=lambda entry: entry[2], reverse=True)
+        supported = scored[:1]
+        for page, cluster, support in scored[1:]:
+            excluded.append({
+                "url": page.url,
+                "median_m": float(np.median([m.value_m for m in cluster])),
+                "support": support,
+                "reason": "below the relevance bar; only the best-supported "
+                          "page was used",
+            })
 
-    page_titles = {p.url: p.title for p in pages}
+    def median_of(cluster: list[DimensionMention]) -> float:
+        return float(np.median([m.value_m for m in cluster]))
 
-    def relevance(cluster: list[DimensionMention]) -> int:
-        if not cluster:
-            return 0
-        url = cluster[0].source_url.lower()
-        haystack = url + " " + page_titles.get(cluster[0].source_url, "").lower()
-        slug = re.sub(r"[^a-z0-9]+", "_", query.lower()).strip("_")
-        bonus = 4 if slug and slug in url.replace("-", "_") else 0
-        tokens = {t for t in re.findall(r"[a-zäöüß]{3,}|\d+", query.lower())}
-        hits = sum(1 for t in tokens if t in haystack)
-        return bonus + min(hits, 2)
-
-    def score(cluster: list[DimensionMention]) -> int:
-        # Raw mention count is gameable by one page repeating a single
-        # value; count distinct values (1 percent resolution) instead.
+    def score(entry) -> float:
+        page, cluster, support = entry
+        median = median_of(cluster)
+        corroborators = sum(
+            1
+            for other_page, other_cluster, _ in supported
+            if other_page is not page
+            and max(median, median_of(other_cluster))
+            / min(median, median_of(other_cluster)) <= 1.05
+        )
         distinct = len({round(math.log(m.value_m) / 0.01) for m in cluster})
-        return distinct + relevance(cluster)
+        return support + 2 * corroborators + min(distinct, 3)
 
-    per_page.sort(key=score, reverse=True)
-    cluster = list(per_page[0])
-    primary_median = float(np.median([m.value_m for m in cluster]))
-    for other in per_page[1:]:
-        other_median = float(np.median([m.value_m for m in other]))
+    supported.sort(key=score, reverse=True)
+    primary_page, primary_cluster, primary_support = supported[0]
+    primary_median = median_of(primary_cluster)
+    primary_score = score(supported[0])
+    cluster = list(primary_cluster)
+    for page, other, support in supported[1:]:
+        other_median = median_of(other)
         ratio = max(other_median, primary_median) / min(
             other_median, primary_median
         )
-        if ratio <= 1.10:
+        if ratio <= 1.05:
             cluster.extend(other)
-        elif ratio > 1.25 and score(other) > score(per_page[0]):
+        elif ratio > 1.25 and score((page, other, support)) > primary_score:
             raise LookupFailure(
                 "contradictory sizes across sources: "
-                f"{primary_median:.4g} m ({len(per_page[0])} mentions) vs "
+                f"{primary_median:.4g} m ({len(primary_cluster)} mentions) vs "
                 f"{other_median:.4g} m ({len(other)} mentions)"
             )
+        else:
+            excluded.append({
+                "url": page.url,
+                "median_m": other_median,
+                "support": support,
+                "reason": "supported page whose size disagrees with the "
+                          "consensus cluster by more than 5 percent",
+            })
     values = np.array([m.value_m for m in cluster], dtype=float)
     median = float(np.median(values))
     log_values = np.log(values)
@@ -699,6 +803,7 @@ def distribution_from_pages(
         n_mentions=len(cluster),
         confidence=confidence,
         retrieved_at=time.time(),
+        excluded=excluded,
     )
 
 
@@ -1197,7 +1302,10 @@ def scale_ply(input_path: str, output_path: str, scale: float) -> int:
 
 def _search_wikipedia(query: str) -> list[dict]:
     results = []
-    for lang in ("en", "de"):
+    # Search-only (no page fetches), so a wide language sweep is cheap:
+    # ten languages.  An agent adapts the query language to where the
+    # evidence lives; this returns candidates in all of them.
+    for lang in ("en", "de", "nl", "es", "it", "pt", "fr", "sv", "pl", "ja"):
         api = (
             f"https://{lang}.wikipedia.org/w/api.php?action=query&list=search"
             f"&srsearch={urllib.parse.quote_plus(query)}&srlimit=5&format=json"
@@ -1410,7 +1518,9 @@ def distribution_from_evidence(
     ordered = sorted(records, key=lambda r: r["value_m"])
     clusters: list[list[dict]] = [[ordered[0]]]
     for record in ordered[1:]:
-        if math.log(record["value_m"] / clusters[-1][-1]["value_m"]) <= math.log(1.05):
+        # Anchored grouping (within 5 percent of the cluster's first
+        # value), not chain grouping -- see _cluster_mentions.
+        if math.log(record["value_m"] / clusters[-1][0]["value_m"]) <= math.log(1.05):
             clusters[-1].append(record)
         else:
             clusters.append([record])
@@ -1486,6 +1596,112 @@ def distribution_from_evidence(
         source_type="recorded_evidence",
         retrieved_at=time.time(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Ruler candidates: the manual-prompt path (automatic detection status)
+#
+# The repo's object detector is WildDet3D / WildTrack3D (see
+# wildtrack3d_adapter.py): a text-prompted video tracking model that
+# needs its own model weights and a GPU environment.  It is not
+# importable from this module's environment, so automatic ruler
+# detection in images remains unimplemented here -- stated plainly,
+# not stubbed.  What IS implemented is the manual-prompt path an
+# agent or user actually drives today: supply object labels seen in a
+# scene ("door", "soda can", "IKEA BILLY bookcase") and get back, per
+# label, the dimensions worth measuring and a ready-made lookup query
+# for each.  The agent then runs the normal search -> fetch -> record
+# workflow for those queries.
+# ---------------------------------------------------------------------------
+
+_RULER_DIMENSION_HINTS: dict[str, list[str]] = {
+    "door": ["height", "width"],
+    "soda can": ["height", "diameter"],
+    "beverage can": ["height", "diameter"],
+    "can": ["height", "diameter"],
+    "bottle": ["height", "diameter"],
+    "light switch": ["width", "height"],
+    "switch plate": ["width", "height"],
+    "outlet": ["width", "height"],
+    "bookcase": ["width", "height"],
+    "bookshelf": ["width", "height"],
+    "phone": ["height", "width"],
+    "smartphone": ["height", "width"],
+    "laptop": ["width", "depth"],
+    "monitor": ["width", "height"],
+    "chair": ["height", "width"],
+    "table": ["height", "width", "length"],
+    "desk": ["height", "width", "length"],
+    "car": ["length", "width", "height"],
+    "sign": ["width", "height"],
+    "brick": ["length", "height"],
+    "paper": ["width", "length"],
+    "ceiling tile": ["width", "length"],
+    "window": ["width", "height"],
+    "person": ["height"],
+}
+
+
+def propose_ruler_queries(labels: list[str]) -> list[dict]:
+    """Turn scene object labels into lookup queries (manual-prompt path).
+
+    For each label, returns one entry per dimension worth measuring,
+    with a ready-made web lookup query.  Known ruler classes use the
+    hint table above; an unknown label falls back to height and width.
+    This proposes candidates only -- it does not assert any size.
+    """
+    proposals: list[dict] = []
+    for label in labels:
+        clean = " ".join(str(label).split()).strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        dimensions = None
+        for key, dims in _RULER_DIMENSION_HINTS.items():
+            if key in low:
+                dimensions = dims
+                break
+        if dimensions is None:
+            dimensions = ["height", "width"]
+        for dimension in dimensions:
+            proposals.append({
+                "object": clean,
+                "dimension": dimension,
+                "query": f"{clean} {dimension}",
+            })
+    return proposals
+
+
+def automatic_detection_status() -> dict:
+    """Report whether automatic ruler detection can run here, honestly.
+
+    Checks for the repo's detector stack (WildDet3D, imported lazily
+    by wildtrack3d_adapter.py, and PyTorch).  Detection is reported
+    unavailable unless both are importable; this function never fakes
+    a detection result.
+    """
+    import importlib.util
+
+    wilddet = importlib.util.find_spec("wilddet3d") is not None
+    torch = importlib.util.find_spec("torch") is not None
+    available = wilddet and torch
+    return {
+        "available": available,
+        "detector": "WildDet3D / WildTrack3D (wildtrack3d_adapter.py)",
+        "wilddet3d_importable": wilddet,
+        "torch_importable": torch,
+        "reason": (
+            "detector stack importable; detection itself is not wired "
+            "into this module yet"
+            if available
+            else "the repo's detector (WildDet3D, a text-prompted video "
+                 "tracking model needing its own weights and GPU "
+                 "environment) is not importable from this module's "
+                 "environment, so automatic detection remains "
+                 "unimplemented; use propose_ruler_queries with labels "
+                 "supplied by a human or an agent viewing the scene"
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1577,6 +1793,14 @@ def run_scene(args) -> int:
     return 0 if result.accepted else 2
 
 
+def run_propose(args) -> int:
+    print(json.dumps({
+        "proposals": propose_ruler_queries(args.labels),
+        "automatic_detection": automatic_detection_status(),
+    }, indent=2))
+    return 0
+
+
 def run_lookup(args) -> int:
     try:
         dist = lookup_size(
@@ -1622,6 +1846,14 @@ def main(argv=None) -> int:
     p_solve.add_argument("--apply-ply", nargs=2, metavar=("IN", "OUT"),
                          help="also write a metric-scaled copy of a PLY")
     p_solve.set_defaults(func=run_scene)
+
+    p_propose = sub.add_parser(
+        "propose",
+        help="turn scene object labels into ruler lookup queries "
+             "(manual-prompt path; no sizes are asserted)",
+    )
+    p_propose.add_argument("labels", nargs="+", help="object labels, quoted")
+    p_propose.set_defaults(func=run_propose)
 
     p_lookup = sub.add_parser("lookup", help="look up one object's size")
     p_lookup.add_argument("query")
