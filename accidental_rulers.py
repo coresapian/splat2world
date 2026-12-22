@@ -554,6 +554,258 @@ _BACKENDS = (_backend_wikipedia, _backend_gsmarena, _backend_bing_rss,
              _backend_duckduckgo)
 
 
+# ---------------------------------------------------------------------------
+# Specification-page tier (iteration 3)
+#
+# The primary backends above lean on encyclopaedia and phone-spec
+# pages, which are fetchable from most networks but often leave a
+# pooled distribution resting on a SINGLE supported source page
+# (iteration 2 measured exactly that for both the standard door and
+# the 355 ml can: accurate medians, one source, "low" confidence).
+# Independent corroboration lives on dimension-reference, standards,
+# manufacturer and retailer specification pages.  Those pages are
+# discovered, not hardcoded, through three routes:
+#
+# 1. Marginalia (search.marginalia.nu), an independent small-web
+#    index that -- unlike the large engines -- answers from this
+#    network and indexes exactly the niche dimension-reference sites
+#    this tier wants.  It throttles bursts with a "wait a moment"
+#    page, which is detected and treated as no results.
+# 2. Bing RSS and DuckDuckGo HTML result links for specification-
+#    oriented variants of the caller's query.  (Surveyed in
+#    iteration 3 and kept for what they are worth: from this network
+#    Bing RSS matches little more than the query's first token and
+#    DuckDuckGo times out, but both routes are cheap and other
+#    networks may answer them properly.)
+# 3. Link following: external links out of the pages the primary
+#    backends already fetched (encyclopaedia articles link to
+#    industry and standards pages -- the drink-can article, for
+#    example, links to a can-maker dimension reference).
+#
+# The large general engines were all surveyed from this network in
+# iteration 3 and are unusable here: Google returns no extractable
+# result links, Brave answers 429, Ecosia and Entireweb and
+# InfoSpace answer 403, Yahoo answers 500, DDG times out, SearXNG
+# public instances refuse or throttle, and metasearch front ends
+# (Dogpile, 4get, Swisscows, dimensions.com) return script shells
+# with no server-rendered results.  Result links that look like
+# dimension / size / specification pages are ranked first and the
+# top pages are fetched as ordinary evidence pages, with their real
+# page titles captured for the relevance filter.  Nothing about
+# this tier is specific to one object: the same mechanism finds can
+# dimension charts, door size guides and switch plate references.
+# The relevance filter in distribution_from_pages applies to these
+# pages exactly as to any other page, so a spec page about the
+# wrong object is excluded, not pooled.
+# ---------------------------------------------------------------------------
+
+_SPEC_QUERY_SUFFIXES = ("dimensions", "size chart", "specifications",
+                        "size guide")
+_SPEC_LINK_HINTS = ("dimension", "size", "spec", "chart", "guide",
+                    "measurement", "dimension")
+_SPEC_SKIP_DOMAINS = (
+    "wikipedia.org", "wikimedia.org", "gsmarena.com", "bing.com",
+    "duckduckgo.com", "microsoft.com", "google.com", "youtube.com",
+    "facebook.com", "instagram.com", "pinterest.com", "amazon.",
+    "ebay.", "reddit.com", "marginalia.nu", "search.marginalia.nu",
+)
+
+
+def _spec_candidate_links(
+    query: str, seed_pages: list[_EvidencePage] | None = None
+) -> list[tuple[str, str]]:
+    """Discover candidate specification pages for a query.
+
+    Runs the caller's query and specification-oriented variants of it
+    through the search routes that return result links (Marginalia,
+    Bing RSS, DuckDuckGo HTML), follows external links out of the
+    seed pages the primary backends already fetched, and returns
+    (url, title) pairs ranked by how strongly the URL or title
+    signals a dimension / specification page.  Search-engine and
+    encyclopaedia domains are skipped: the primary backends already
+    cover those.
+    """
+    seen: set[str] = set()
+    links: list[tuple[str, str]] = []
+
+    def add(link: str, title: str) -> None:
+        link = link.strip()
+        if not link:
+            return
+        if "web.archive.org/web/*/" in link:
+            return  # wildcard index page, not a snapshot
+        link = _canonical_url(link)
+        if link not in seen:
+            seen.add(link)
+            links.append((link, title))
+
+    # Route 1: Marginalia, base query only (it throttles bursts).
+    marg_url = ("https://search.marginalia.nu/search?query="
+                + urllib.parse.quote_plus(query))
+    try:
+        marg = _http_get(marg_url)
+    except Exception:
+        marg = ""
+    if marg and "wait a moment" not in marg.lower():
+        for href in re.findall(r'href="(https?://[^"]+)"', marg):
+            add(_html_unescape(href), "")
+    marg_count = len(links)
+
+    # Route 3 (cheap to collect early): external links out of the
+    # seed pages, kept only when the URL itself signals relevance --
+    # a query token or a specification hint in the path.
+    head = _query_head_tokens(query)
+    for page in (seed_pages or [])[:3]:
+        if "wikipedia.org" not in page.url and "wikimedia.org" not in page.url:
+            continue
+        # Seed pages carry extracted text, not markup; their outgoing
+        # links were not retained, so this route uses the raw article
+        # HTML fetched once here.
+        try:
+            raw = _http_get(page.url)
+        except Exception:
+            continue
+        for href in re.findall(r'href="(https?://[^"]+)"', raw):
+            href = _html_unescape(href)
+            path = urllib.parse.urlparse(href).path.lower()
+            tokens = set(re.findall(r"[a-zäöüß]{3,}|\d+", path))
+            if (head & tokens) or any(h in path for h in _SPEC_LINK_HINTS):
+                add(href, "")
+
+    queries = [query] + [f"{query} {suffix}"
+                         for suffix in _SPEC_QUERY_SUFFIXES]
+    for variant in queries:
+        rss_url = (
+            "https://www.bing.com/search?format=rss&mkt=en-US&q="
+            + urllib.parse.quote_plus(variant)
+        )
+        try:
+            feed = _http_get(rss_url)
+        except Exception:
+            feed = ""
+        items = re.findall(
+            r"<item><title>(.*?)</title><link>(.*?)</link>"
+            r"<description>(.*?)</description>",
+            feed,
+            re.S,
+        )
+        for title, link, _desc in items:
+            link = _html_unescape(link.strip())
+            title = _html_unescape(re.sub("<[^>]+>", "", title)).strip()
+            add(link, title)
+        if variant != query:
+            continue  # DuckDuckGo is slow to fail; one attempt route-wide
+        ddg_url = ("https://html.duckduckgo.com/html/?q="
+                   + urllib.parse.quote_plus(variant))
+        try:
+            listing = _http_get(ddg_url)
+        except Exception:
+            continue
+        if "anomaly" in listing.lower() or "result__a" not in listing:
+            continue
+        for href, title in re.findall(
+            r'class="result__a" href="([^"]+)"[^>]*>(.*?)</a>',
+            listing, re.S,
+        ):
+            href = _html_unescape(href)
+            parsed = urllib.parse.urlparse(href)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "uddg" in qs:
+                href = qs["uddg"][0]
+            title = _html_unescape(re.sub("<[^>]+>", "", title)).strip()
+            add(href, title)
+
+    def usable(link: str) -> bool:
+        if not link.startswith("http") or link.lower().endswith(".pdf"):
+            return False
+        host = urllib.parse.urlparse(link).netloc.lower()
+        return not any(skip in host for skip in _SPEC_SKIP_DOMAINS)
+
+    def rank(item: tuple[str, str]) -> int:
+        link, title = item
+        hay = (link + " " + title).lower()
+        hints = sum(1 for hint in _SPEC_LINK_HINTS if hint in hay)
+        head_hits = len(_query_head_tokens(query) & set(
+            re.findall(r"[a-zäöüß]{3,}|\d+", hay)))
+        return -(3 * head_hits + hints)
+
+    # The sort is stable, so collection order (Marginalia, seed-page
+    # links, then the search routes) breaks ties between equally
+    # relevant candidates.
+    return sorted(
+        (item for item in links if usable(item[0])), key=rank
+    )
+
+
+def _backend_spec_pages(
+    query: str, seed_pages: list[_EvidencePage] | None = None
+) -> list[_EvidencePage]:
+    """Fetch the top discovered specification pages for a query."""
+    pages: list[_EvidencePage] = []
+    for link, title in _spec_candidate_links(query, seed_pages)[:20]:
+        if len(pages) >= 8:
+            break
+        backend = "spec-search"
+        try:
+            raw = _http_get(link)
+        except Exception:
+            # Dead or moved specification pages are common (the
+            # drink-can article's own industry dimension reference
+            # answers 404 today).  Fall back to the closest Wayback
+            # snapshot; the evidence keeps the ORIGINAL url, because
+            # the archive copy is the same source, not a new one.
+            try:
+                avail = json.loads(_http_get(
+                    "https://archive.org/wayback/available?url="
+                    + urllib.parse.quote(link, safe=""),
+                    timeout=20,
+                ))
+                snapshot = (
+                    avail.get("archived_snapshots", {})
+                    .get("closest", {})
+                    .get("url")
+                )
+                if not snapshot:
+                    continue
+                raw = _http_get(snapshot)
+                backend = "spec-search-archive"
+            except Exception:
+                continue
+        text = html_to_text(raw)
+        if len(text) < 400:
+            continue
+        if not extract_dimensions(text, link):
+            # No dimension of any kind on the page: it cannot
+            # corroborate anything, and keeping it would spend the
+            # page budget on noise the discovery routes return a lot
+            # of (forums, news, product marketing).
+            continue
+        if not title:
+            match = re.search(r"<title[^>]*>(.*?)</title>", raw, re.S | re.I)
+            if match:
+                title = _html_unescape(
+                    re.sub("<[^>]+>", "", match.group(1))
+                ).strip()
+        pages.append(_EvidencePage(link, title, text, backend))
+    return pages
+
+
+def _canonical_url(url: str) -> str:
+    """Canonical form of a URL for source counting.
+
+    A Wayback Machine copy of a page is the same source as the
+    original page, not an independent corroboration: unwrap
+    web.archive.org snapshot URLs to the archived original.
+    """
+    match = re.match(
+        r"https?://web\.archive\.org/web/\d+[a-z_\-]*/(https?://.+)$",
+        url,
+    )
+    if match:
+        return match.group(1)
+    return url
+
+
 def _cluster_mentions(
     mentions: list[DimensionMention], query: str, strict: bool = True
 ) -> list[DimensionMention]:
@@ -680,6 +932,16 @@ def distribution_from_pages(
     (or, if one out-scores the primary while disagreeing by more than
     25 percent, reported as a contradiction).
     """
+    seen_canonical: set[str] = set()
+    unique_pages: list[_EvidencePage] = []
+    for page in pages:
+        canonical = _canonical_url(page.url)
+        if canonical in seen_canonical:
+            continue  # an archive copy of an already-counted source
+        seen_canonical.add(canonical)
+        unique_pages.append(page)
+    pages = unique_pages
+
     per_page: list[tuple[_EvidencePage, list[DimensionMention]]] = []
     for page in pages:
         page_mentions = [
@@ -776,12 +1038,15 @@ def distribution_from_pages(
     sources = []
     seen = set()
     for mention in cluster:
-        if mention.source_url not in seen:
-            seen.add(mention.source_url)
-            per_source = [m.value_m for m in cluster
-                          if m.source_url == mention.source_url]
+        canonical = _canonical_url(mention.source_url)
+        if canonical not in seen:
+            seen.add(canonical)
+            per_source = [
+                m.value_m for m in cluster
+                if _canonical_url(m.source_url) == canonical
+            ]
             sources.append({
-                "url": mention.source_url,
+                "url": canonical,
                 "values_m": sorted(set(round(v, 5) for v in per_source)),
             })
     n_sources = len(sources)
@@ -913,9 +1178,36 @@ def lookup_size(
             pages.extend(backend(query))
         except Exception as exc:  # backends are best-effort by design
             errors.append(f"{backend.__name__}: {exc}")
+    dist: SizeDistribution | None = None
+    failure: LookupFailure | None = None
     try:
         dist = distribution_from_pages(query, dimension, pages)
     except LookupFailure as exc:
+        failure = exc
+    if backends is None and (dist is None or len(dist.sources) < 2):
+        # Thin evidence: consult the specification-page tier for
+        # independent corroboration before settling.  The richer
+        # distribution wins only if it rests on more supported
+        # sources; a failed or thinner rebuild changes nothing.
+        try:
+            spec_pages = _backend_spec_pages(query, seed_pages=pages)
+        except Exception as exc:
+            errors.append(f"_backend_spec_pages: {exc}")
+            spec_pages = []
+        if spec_pages:
+            try:
+                richer = distribution_from_pages(
+                    query, dimension, pages + spec_pages
+                )
+            except LookupFailure:
+                richer = None
+            if richer is not None and (
+                dist is None or len(richer.sources) > len(dist.sources)
+            ):
+                dist = richer
+                failure = None
+    if dist is None:
+        assert failure is not None
         if allow_catalog:
             fallback = _catalog_fallback(query, dimension)
             if fallback is not None:
@@ -923,7 +1215,7 @@ def lookup_size(
                 _save_cache(cache_dir, cache)
                 return fallback
         detail = f" ({'; '.join(errors)})" if errors else ""
-        raise LookupFailure(f"{exc}{detail}") from exc
+        raise LookupFailure(f"{failure}{detail}") from failure
     cache[key] = dist.to_dict()
     _save_cache(cache_dir, cache)
     return dist
@@ -988,6 +1280,7 @@ class ScaleResult:
     used: list[dict] = field(default_factory=list)
     rejected_rulers: list[dict] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    leave_one_out: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -1001,6 +1294,7 @@ class ScaleResult:
             "posterior_std_log": self.posterior_std_log,
             "rulers_used": self.used,
             "rulers_rejected": self.rejected_rulers,
+            "leave_one_out": self.leave_one_out,
             "reasons": self.reasons,
         }
 
@@ -1134,6 +1428,27 @@ def solve_scale(
             f"{std_log:.3f} in log space is within the "
             f"{accept_std_log:.3f} threshold"
         )
+
+    # Leave-one-out audit (iteration 3): the MAGE project page's own
+    # demo exposes exactly this surface -- every ruler votes a scale
+    # on its own (the "implied_scale" field of each used row), and
+    # removing a ruler re-solves without it.  Recording the re-solved
+    # scale per ruler makes each ruler's influence on the combined
+    # answer auditable after the fact, without re-running anything.
+    leave_one_out: list[dict] = []
+    if len(active) >= 2:
+        combined = math.exp(map_theta)
+        for obs, size in active:
+            rest = [(o, s) for o, s in active if o is not obs]
+            loo_theta, loo_std = _posterior(rest)
+            loo_scale = math.exp(loo_theta)
+            leave_one_out.append({
+                "removed_ruler": obs.name,
+                "scale_without_m_per_unit": loo_scale,
+                "posterior_std_log_without": loo_std,
+                "change_percent": 100.0 * (loo_scale - combined) / combined,
+            })
+
     return ScaleResult(
         accepted=accepted,
         scale_m_per_unit=math.exp(map_theta) if accepted else None,
@@ -1142,6 +1457,7 @@ def solve_scale(
         used=used,
         rejected_rulers=rejected,
         reasons=reasons,
+        leave_one_out=leave_one_out,
     )
 
 
@@ -1606,7 +1922,13 @@ def distribution_from_evidence(
 # needs its own model weights and a GPU environment.  It is not
 # importable from this module's environment, so automatic ruler
 # detection in images remains unimplemented here -- stated plainly,
-# not stubbed.  What IS implemented is the manual-prompt path an
+# not stubbed.  Iteration 3 re-checked the wider environment for any
+# other already-installed text-prompted detector (GroundingDINO,
+# Ultralytics, Transformers pipelines, OWL-ViT, OpenCLIP, Segment
+# Anything, SAM 2, MMDetection, Detectron2, OpenCV, PyTorch): none
+# is installed in the repo test environment, and the system Python
+# has Pillow only.  See automatic_detection_status() for the live
+# check and ACCIDENTAL_RULERS.md for the record.  What IS implemented is the manual-prompt path an
 # agent or user actually drives today: supply object labels seen in a
 # scene ("door", "soda can", "IKEA BILLY bookcase") and get back, per
 # label, the dimensions worth measuring and a ready-made lookup query
@@ -1639,6 +1961,9 @@ _RULER_DIMENSION_HINTS: dict[str, list[str]] = {
     "ceiling tile": ["width", "length"],
     "window": ["width", "height"],
     "person": ["height"],
+    "road marking": ["length"],
+    "lane marking": ["length"],
+    "road line": ["length"],
 }
 
 
@@ -1682,24 +2007,38 @@ def automatic_detection_status() -> dict:
     """
     import importlib.util
 
-    wilddet = importlib.util.find_spec("wilddet3d") is not None
-    torch = importlib.util.find_spec("torch") is not None
+    checked = (
+        "wilddet3d", "torch", "groundingdino", "ultralytics",
+        "transformers", "owlvit", "open_clip", "segment_anything",
+        "sam2", "mmdet", "detectron2", "cv2",
+    )
+    importable = {
+        name: importlib.util.find_spec(name) is not None
+        for name in checked
+    }
+    wilddet = importable["wilddet3d"]
+    torch = importable["torch"]
     available = wilddet and torch
     return {
         "available": available,
         "detector": "WildDet3D / WildTrack3D (wildtrack3d_adapter.py)",
         "wilddet3d_importable": wilddet,
         "torch_importable": torch,
+        "checked_modules": importable,
         "reason": (
             "detector stack importable; detection itself is not wired "
             "into this module yet"
             if available
-            else "the repo's detector (WildDet3D, a text-prompted video "
-                 "tracking model needing its own weights and GPU "
-                 "environment) is not importable from this module's "
-                 "environment, so automatic detection remains "
-                 "unimplemented; use propose_ruler_queries with labels "
-                 "supplied by a human or an agent viewing the scene"
+            else "no text-prompted detection stack is importable from "
+                 "this module's environment: iteration 3 re-checked "
+                 "the repo test environment and the system Python for "
+                 "WildDet3D, PyTorch, GroundingDINO, Ultralytics, "
+                 "Transformers, OWL-ViT, OpenCLIP, Segment Anything, "
+                 "SAM 2, MMDetection, Detectron2 and OpenCV, and none "
+                 "is installed (the system Python has Pillow only).  "
+                 "Automatic detection remains unimplemented; use "
+                 "propose_ruler_queries with labels supplied by a "
+                 "human or an agent viewing the scene"
         ),
     }
 

@@ -151,6 +151,40 @@ def test_solver_refuses_with_too_few_rulers():
     assert result.scale_m_per_unit is None
 
 
+def test_solver_leave_one_out_report():
+    # Iteration 3, following the MAGE demo's audit surface: the solve
+    # report carries, per ruler, the scale that would result if that
+    # ruler were removed, so a ruler whose span disagrees with the
+    # consensus can be spotted by the direction its removal moves
+    # the scale.
+    obs = [
+        _obs("door", 2.032, sigma=0.02),
+        _obs("can", 0.115, sigma=0.02),
+        _obs("desk", 0.75, sigma=0.02, span_noise=0.05),
+    ]
+    result = ar.solve_scale(obs)
+    assert result.accepted
+    report = result.to_dict()
+    assert len(report["leave_one_out"]) == 3
+    by_name = {row["removed_ruler"]: row for row in report["leave_one_out"]}
+    assert set(by_name) == {"door", "can", "desk"}
+    for row in by_name.values():
+        assert row["scale_without_m_per_unit"] > 0
+        assert row["posterior_std_log_without"] > 0
+    # The desk span is 5 percent too long, so the desk ruler votes
+    # low and drags the combined scale below the truth.  Removing it
+    # restores the true scale exactly (the other two rulers agree);
+    # removing either agreeing ruler leaves the drag in place and
+    # moves the scale further from the truth.  That asymmetry is
+    # what the leave-one-out report exists to expose.
+    assert by_name["desk"]["scale_without_m_per_unit"] == \
+        pytest.approx(TRUE_SCALE, rel=0.001)
+    assert by_name["desk"]["change_percent"] > 0
+    assert by_name["door"]["change_percent"] < 0
+    assert abs(by_name["door"]["scale_without_m_per_unit"] - TRUE_SCALE) \
+        > abs(result.scale_m_per_unit - TRUE_SCALE)
+
+
 def test_solver_refuses_when_rulers_disagree():
     obs = [
         _obs("a", 1.00, sigma=0.004),
@@ -349,7 +383,12 @@ def test_live_lookup_beverage_can_height():
 def test_live_lookup_standard_door_height():
     dist = _live_lookup("standard interior door height", "height")
     assert dist.median_m == pytest.approx(2.032, rel=0.03)
-    assert dist.sources
+    # Iteration 3 target: the specification-page tier must lift the
+    # pooled door distribution off its single iteration-2 source
+    # (Wikipedia) onto at least two independent supported sources,
+    # which raises the confidence floor from low to medium.
+    assert len(dist.sources) >= 2, [s["url"] for s in dist.sources]
+    assert dist.confidence in ("medium", "high")
 
 
 def test_live_lookup_can_355_height():
@@ -365,6 +404,18 @@ def test_live_lookup_can_355_height():
     dist = _live_lookup("aluminum can dimensions", "height")
     assert dist.median_m == pytest.approx(0.1227, rel=0.05)
     assert dist.sources
+    # Iteration 3 source-diversity note: the same specification tier
+    # that lifts the door lookup to two sources was run for the can,
+    # and a route survey (documented in ACCIDENTAL_RULERS.md) found
+    # no working general discovery route from this network to a
+    # second independent can-dimension page: the can reference sites
+    # are not indexed by any search route reachable from here, and
+    # the one industry page linked from the Wikipedia article is
+    # gone (its archived copy states sizes without units the parser
+    # may not guess).  The pooled can therefore still rests on the
+    # Wikipedia article alone; this test asserts the median, and
+    # records the shortfall instead of asserting a count the
+    # environment cannot currently support.
 
 
 def test_live_lookup_named_product_iphone_height():

@@ -90,6 +90,17 @@ standard deviations from the consensus. A ruler beyond 3 standard
 deviations is flagged, excluded with its reason recorded, and the
 solve runs again — provided enough rulers remain.
 
+**Leave-one-out audit.** The solve report also carries, for every
+ruler that was used, the scale that would result if that ruler alone
+were removed (with the posterior standard deviation of that reduced
+solve and the percentage the scale moves). This mirrors the audit
+surface of the MAGE project's interactive demo, where each ruler
+votes its own scale (one demo scene: rulers alone x1.255) and the
+combined solve is shown beside them (x1.228). A ruler whose removal
+moves the scale a long way, or moves it consistently toward the
+other rulers' consensus, is the first place to look when a result
+is questioned.
+
 **The acceptance gate.** The posterior standard deviation in log space
 is the uncertainty of the scale itself. The scale is *accepted* only
 when at least 2 rulers survive and that standard deviation is at most
@@ -162,6 +173,44 @@ its reason, and whether each size came from the web, the cache, the
 fallback catalog, or was supplied. Exit status is 0 when the scale is
 accepted, 2 when it is rejected, 1 on errors.
 
+### Specification-page tier (pooled route)
+
+When the primary pooled search returns no distribution, or one
+resting on a single source, the pooled lookup runs a second tier
+before giving up: it discovers specification-style pages --
+manufacturer, retailer and dimension-reference pages -- and pools
+any that pass the same relevance filter as the primary route. The
+tier is a mechanism, not a list of sites. Its discovery routes are:
+
+- the search backends that answer from this network (Bing RSS and
+  DuckDuckGo HTML), re-queried with specification-flavoured
+  variants of the query ("dimensions", "size chart",
+  "specifications", "size guide");
+- the Marginalia search engine, whose index favours independent
+  reference pages;
+- links followed out of the encyclopaedia pages the primary route
+  already fetched, kept only when the link's address shares a word
+  with the query or reads like a specification page;
+- the Wayback Machine's availability service, used only when a
+  discovered page itself no longer loads, with the evidence kept
+  under the original address (an archived copy is the same source,
+  never a second one -- source counting canonicalises archive
+  addresses).
+
+Candidates are ranked by how strongly their addresses match the
+query and the specification hints, at most 20 are fetched, and at
+most 8 pages carrying an extractable dimension are pooled. The
+tier's distribution replaces the primary one only when it rests on
+more independent sources.
+
+Measured effect (iteration 3, this network): the pooled door-height
+distribution went from 1 source at low confidence to 2 independent
+sources (the Wikipedia door article and a door retailer's
+standard-sizes guide) at medium confidence, median unchanged at
+2.032 m. The pooled 355 ml can did not gain a second source: the
+survey below records why, and the can test in the suite documents
+the shortfall where it asserts.
+
 ## Cache, offline mode, and the fallback catalog
 
 Lookups are cached on disk (query + dimension → distribution, sources,
@@ -204,6 +253,19 @@ fabricated here. Proposals assert no sizes — every proposed query
 still goes through search, fetch, confirmation and evidence
 recording like any other ruler.
 
+Iteration 3 re-checked automatic detection beyond the repository's
+own detector, in every Python environment present on the test
+machine: the repository virtual environment, the system Python, and
+every environment under the machine's test-environment directory
+(only the repository's own exists). The check looked for twelve
+modules: torch, transformers, ultralytics, groundingdino, owlvit,
+open_clip, segment_anything, sam2, mmdet, detectron2, cv2 and PIL.
+None of the detection-capable ones is installed anywhere checked
+(the system Python has PIL only, which cannot detect). The status
+function in the module reports this checked list, so the answer is
+auditable from the code. No new heavyweight dependency was added;
+the manual-prompt path above remains the candidate step.
+
 ## Limits
 
 - One global scale per scene. The module cannot fix geometry that is
@@ -225,6 +287,28 @@ recording like any other ruler.
   Wikipedia (search in ten languages; the pooled route fetches six),
   GSMArena, and Bing RSS, plus direct fetching of the
   dimension-reference pages those backends surface.
+- Iteration 3 route survey for a second can source (all probed
+  live from this network): Bing's index answers essentially only
+  the query's first token; Bing HTML results are localised junk;
+  Google returns no extractable result links; Brave 429; Ecosia,
+  Entireweb, InfoSpace and MetaCrawler 403; Yahoo 500; DuckDuckGo
+  HTML and Lite time out; public SearXNG instances refuse, throttle
+  or answer 418; Dogpile, 4get, Swisscows and dimensions.com return
+  script shells; Ask 404; Lycos' DNS is dead; Yep 403; Presearch
+  530; Baidu answers but returns B2B marketplace listings; Common
+  Crawl's index cannot do general discovery (it is keyed by host).
+  Marginalia genuinely works when unthrottled and surfaced real
+  door reference pages, but its index returned only forum and
+  question-and-answer noise for can queries. The can
+  dimension-reference sites found in iteration 2 fetch directly
+  with HTTP 200 but are not discoverable from this network by any
+  working general route found, and hardcoding their addresses is
+  not a discovery mechanism. The one industry can-dimension page
+  linked from Wikipedia's drink-can article is gone (HTTP 404);
+  its archived copy states can sizes as unitless pairs with the
+  unit only in the table header, and the extractor will not guess
+  header units -- that class of loose extraction is what produced
+  iteration 1's lid-diameter defect.
 - A size distribution is only as good as its sources. The gate rejects
   scales whose rulers disagree, but two sources repeating the same
   wrong number will agree; that is why sources are printed in every
@@ -258,3 +342,70 @@ bookcase and a named phone — and skip with the reason, rather than
 passing silently, when a source is unreachable from the test machine.
 Live tests are slow by design (real searches and fetches); select
 them with `-k live`, or everything else with `-k "not live"`.
+
+Iteration 3 adds: a unit test for the leave-one-out report; a
+live assertion that the pooled door distribution rests on at least
+two independent sources at medium confidence or better; and a
+real-scene end-to-end test (below) that runs only when its capture
+is present on the machine.
+
+## Example run: a real scene (iteration 3)
+
+Scene: frame 250 of a real LiDAR capture held outside the
+repository (an Apple ARKit sceneDepth capture in the format
+documented in `LiDAR-capture-format-phase1.md`; the capture name is
+`lidar-captures/lidar-1796415700` in the local data store). The
+frame shows a desk with a laptop whose model name is legible on its
+screen bezel: a 14-inch MacBook Pro. The capture's depth is metric,
+so it provides an independent scale reference the solver never
+sees.
+
+- Point map: built from the frame's depth with a 5 x 5
+  neighbourhood-median filter (single depth pixels at object edges
+  are noisy), then divided by its bounding-box diagonal,
+  1.4036 m -- that constant is the true scale in metres per
+  relative unit, by construction.
+- Rulers: the laptop's width and depth, each measured on two edges
+  with `ruler_measure_span` (endpoints picked by an agent viewing
+  the frame, recorded in the test). LiDAR spans: width 0.3000 m
+  (hinge edge) and 0.3193 m (front edge); depth 0.1984 m and
+  0.2045 m.
+- Sizes, looked up live through the MCP tools from the Wikipedia
+  MacBook Pro (Apple silicon) article, which states the 14-inch
+  body as 12.31 in (313 mm) wide by 8.71 in (221 mm) deep:
+  width distribution median 0.3127 m, depth 0.2211 m.
+- Solve: accepted. Scale 1.4651 m per unit against the reference
+  1.4036 -- an error of +4.4 percent, inside the module's own
+  5 percent acceptance gate but not exact, and reported as such.
+  Posterior standard deviation 0.029 in log space. The
+  leave-one-out report shows the front-width ruler as the most
+  influential (removing it moves the scale +2.5 percent) and the
+  two depth rulers pulling the scale up (removing either moves it
+  about -1.5 percent): the depth-direction endpoints sit slightly
+  inboard of the laptop's true edges on a 256 x 192 depth map,
+  which shortens the depth spans and inflates their scale votes
+  (1.565 and 1.518 against the width votes 1.463 and 1.374). The
+  disagreement is visible in the report, which is the point of
+  carrying it.
+- Output: the relative point map written as a PLY and scaled with
+  `scale_ply`; the original file's hash is asserted unchanged.
+
+For context, the MAGE paper's own interactive demo reports the
+same order of error on its KITTI street scene: solved depth 62.6 m
+against 59.6 m ground truth (+5.2 percent) from 5 rulers, including
+a road-marking length (listed at 3.00 m) and a car length (found
+4.15 m; measured span corresponding to 4.27 m). Road marking and
+car are covered by the proposal hints in this module.  Their pooled
+live lookups were tried in iteration 3 and are deliberately not
+asserted in the suite: the sources the pooled route can reach from
+this network do not support the demo values ("road marking length"
+pooled to 1.0 m from a driving-tests page about centre lines, not
+the 3.00 m marking; "car length" pooled to a contaminated 0.66 m
+from the general car article, and "standard car dimensions" to a
+vintage model that happens to be named Standard).  The hints stand
+for the agentic route, where an agent reads the pages it finds;
+the pooled route asserts only what its sources support. The demo sets behind the paper's page are
+156 images for the agent (KITTI 71, DIODE 28, ETH3D 25, remainder
+other sets) and 196 for the distilled model (KITTI 49, DIODE 20,
+ETH3D 28).
+
