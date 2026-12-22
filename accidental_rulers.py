@@ -70,6 +70,7 @@ __all__ = [
     "automatic_detection_status",
     "span_from_point_map",
     "span_from_depth",
+    "rectangle_spans_from_point_map",
     "scale_ply",
     "CATALOG",
     "main",
@@ -1504,6 +1505,176 @@ def span_from_depth(depth: np.ndarray, intrinsics: dict, p1, p2) -> float:
     if not (np.all(np.isfinite(a)) and np.all(np.isfinite(b))):
         raise ValueError("endpoint falls on an invalid depth pixel")
     return float(np.linalg.norm(b - a))
+
+
+def _bilinear_sample(point_map: np.ndarray, xy) -> np.ndarray:
+    """Bilinearly interpolated 3D point at fractional pixel ``xy``."""
+    arr = np.asarray(point_map, dtype=float)
+    x, y = float(xy[0]), float(xy[1])
+    x0, y0 = int(math.floor(x)), int(math.floor(y))
+    x1 = min(x0 + 1, arr.shape[1] - 1)
+    y1 = min(y0 + 1, arr.shape[0] - 1)
+    x0, y0 = max(x0, 0), max(y0, 0)
+    dx, dy = x - x0, y - y0
+    return (
+        arr[y0, x0] * (1 - dx) * (1 - dy)
+        + arr[y0, x1] * dx * (1 - dy)
+        + arr[y1, x0] * (1 - dx) * dy
+        + arr[y1, x1] * dx * dy
+    )
+
+
+def _robust_plane_fit(points: np.ndarray, rounds: int = 3):
+    """Least-squares plane through ``points`` with MAD trimming.
+
+    Returns ``(origin, normal, residual_std)``.  Trimming keeps a
+    dominant surface (for example a laptop deck sampled inside its
+    outline) from being dragged by the minority of samples that fall
+    on neighbouring surfaces.
+    """
+    pts = np.asarray(points, dtype=float)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    if len(pts) < 10:
+        raise ValueError("not enough finite points to fit a plane")
+    origin = pts.mean(axis=0)
+    normal = np.linalg.svd(pts - origin, full_matrices=False)[2][-1]
+    keep = pts
+    for _ in range(rounds):
+        dist = (keep - origin) @ normal
+        mad = float(np.median(np.abs(dist - np.median(dist)))) * 1.4826
+        trimmed = keep[np.abs(dist) < max(3.0 * mad, 1e-12)]
+        if len(trimmed) < 10:
+            break
+        keep = trimmed
+        origin = keep.mean(axis=0)
+        normal = np.linalg.svd(keep - origin, full_matrices=False)[2][-1]
+    residual_std = float(np.std((keep - origin) @ normal))
+    return origin, normal, residual_std
+
+
+def rectangle_spans_from_point_map(
+    point_map: np.ndarray,
+    corners,
+    *,
+    expand: float = 0.12,
+    tol_frac: float = 0.025,
+    trim: float = 0.001,
+    inset: float = 0.10,
+) -> dict:
+    """Measure both spans of a rectangular planar ruler on a point map.
+
+    ``corners`` are the ruler's four corners as (x, y) pixel
+    coordinates in perimeter order; the first edge (corner 0 to
+    corner 1) defines span A and the adjacent edge (corner 1 to
+    corner 2) defines span B.  The corner-to-corner chords
+    (:func:`span_from_point_map`) are returned as ``raw_span_a`` /
+    ``raw_span_b`` for comparison.
+
+    Why this exists: on a real low-resolution point map the corner
+    pixels are the *worst* samples of the object -- their depth mixes
+    the object with whatever lies behind it, which displaces the
+    unprojected corner points along the view direction and biases
+    every chord that touches a corner (measured on a real LiDAR
+    capture: width chord -4.0 percent, depth chords -10.3 and
+    -7.6 percent, while the deck interior is planar to about a
+    millimetre).  Walking a single edge outward to find its exit was
+    also implemented and measured on that capture and rejected: it
+    improved one chord, degraded two others, and its result swung
+    with the deviation tolerance, because along the side edges the
+    surface leaves the object's plane gradually (hinge, stand, desk)
+    rather than at a detectable discontinuity.
+
+    This function instead measures the object's *footprint* on its
+    own fitted surface plane:
+
+    1. fit the surface plane robustly from samples inside the quad,
+    2. take every point-map point inside the quad outline (expanded
+       by ``expand`` about its centroid) whose distance to the plane
+       is below ``tol_frac`` times the mean raw span -- boundary
+       pixels displaced off the plane are excluded by construction,
+    3. project those points onto the two in-plane axes defined by
+       the quad's edges and report the ``trim``-quantile range of
+       each projection as the span.
+
+    The defaults (``expand`` 0.12, ``tol_frac`` 0.025, ``trim``
+    0.001) sit in the middle of the parameter plateau measured on
+    the real capture, not at its optimum: across tol_frac
+    0.02--0.03 and trim 0--0.002 the two spans stayed within
+    about +/-2 percent of the true sizes.  Known limitation: a
+    neighbouring surface coplanar with the ruler and inside the
+    expanded outline would inflate the footprint; the outline is
+    the only guard, so corners should hug the object.
+    """
+    arr = np.asarray(point_map, dtype=float)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("point_map must have shape (H, W, 3)")
+    quad = [np.array(c, dtype=float) for c in corners]
+    if len(quad) != 4:
+        raise ValueError("corners must contain exactly four (x, y) points")
+
+    def quad_point(t, u):
+        top = quad[0] * (1 - t) + quad[1] * t
+        bottom = quad[3] * (1 - t) + quad[2] * t
+        return top * (1 - u) + bottom * u
+
+    grid = []
+    steps = np.linspace(inset, 1.0 - inset, 21)
+    for t in steps:
+        for u in steps:
+            point = _bilinear_sample(arr, quad_point(t, u))
+            if np.all(np.isfinite(point)):
+                grid.append(point)
+    origin, normal, residual_std = _robust_plane_fit(np.array(grid))
+
+    corner_points = [_bilinear_sample(arr, c) for c in quad]
+    axis_a = corner_points[1] - corner_points[0]
+    axis_a = axis_a - normal * float(np.dot(axis_a, normal))
+    axis_a = axis_a / float(np.linalg.norm(axis_a))
+    axis_b = np.cross(normal, axis_a)
+    if float(np.dot(axis_b, corner_points[2] - corner_points[1])) < 0:
+        axis_b = -axis_b
+
+    raw_edges = [
+        span_from_point_map(arr, quad[i], quad[(i + 1) % 4]) for i in range(4)
+    ]
+    raw_span_a = (raw_edges[0] + raw_edges[2]) / 2.0
+    raw_span_b = (raw_edges[1] + raw_edges[3]) / 2.0
+    tol = tol_frac * (raw_span_a + raw_span_b) / 2.0
+
+    centroid = np.mean(quad, axis=0)
+    expanded = [centroid + (c - centroid) * (1.0 + expand) for c in quad]
+    ys, xs = np.mgrid[0 : arr.shape[0], 0 : arr.shape[1]]
+    flat_x = xs.ravel().astype(float)
+    flat_y = ys.ravel().astype(float)
+    sides = []
+    for i in range(4):
+        a = expanded[i]
+        edge = expanded[(i + 1) % 4] - a
+        sides.append(edge[0] * (flat_y - a[1]) - edge[1] * (flat_x - a[0]))
+    side_stack = np.stack(sides)
+    inside = (side_stack >= 0).all(axis=0) | (side_stack <= 0).all(axis=0)
+    region = arr.reshape(-1, 3)[inside]
+    region = region[np.all(np.isfinite(region), axis=1)]
+    if len(region) < 50:
+        raise ValueError("too few point-map points inside the quad outline")
+    on_plane = region[np.abs((region - origin) @ normal) < tol]
+    if len(on_plane) < 50:
+        raise ValueError("too few on-plane points inside the quad outline")
+    proj_a = (on_plane - origin) @ axis_a
+    proj_b = (on_plane - origin) @ axis_b
+    span_a = float(np.quantile(proj_a, 1 - trim) - np.quantile(proj_a, trim))
+    span_b = float(np.quantile(proj_b, 1 - trim) - np.quantile(proj_b, trim))
+    return {
+        "span_a": span_a,
+        "span_b": span_b,
+        "raw_span_a": float(raw_span_a),
+        "raw_span_b": float(raw_span_b),
+        "raw_edges": [float(s) for s in raw_edges],
+        "plane_residual_std": residual_std,
+        "plane_tol": float(tol),
+        "on_plane_points": int(len(on_plane)),
+        "region_points": int(len(region)),
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -276,3 +276,152 @@ def test_real_scene_lidar_capture_macbook_scale(tmp_path):
     rel_first = finite[0] / normaliser
     for got, want in zip(scaled_first, rel_first * scale):
         assert got == pytest.approx(want, rel=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# Iteration 4: rectangle footprint refinement, two frames.
+#
+# The corner chords above are the worst samples of the object: on
+# frame 250 the LiDAR spans are 0.3000 / 0.3193 m for the width
+# (true 0.3127) and 0.1984 / 0.2045 m for the depth (true 0.2212).
+# ruler_measure_rectangle fits the deck plane and measures the
+# footprint of its on-plane points instead.  Frame 120 is a second,
+# independent viewpoint of the same capture and the same ruler (the
+# only other candidate ruler in the capture, an external keyboard,
+# is visible in both frames but its model cannot be identified
+# confidently enough to look up -- several near-identical 96-percent
+# boards differ in depth by more than a centimetre -- so it is
+# checked and not used).
+# ---------------------------------------------------------------------------
+
+FRAME_INDEX_120 = 120  # 1-based, matches poses.json order
+CORNERS_RGB_120 = {
+    "hinge_left": (450, 1025),
+    "hinge_right": (510, 425),
+    "front_left": (872, 940),
+    "front_right": (735, 355),
+}
+
+
+def _refined_scene(frame_index, corners_rgb, tmp_path):
+    poses = json.load(open(os.path.join(CAPTURE_DIR, "poses.json")))
+    entry = poses[frame_index - 1]
+    depth = np.fromfile(
+        os.path.join(CAPTURE_DIR, "depth", entry["base"] + ".depth"),
+        dtype="<f4",
+    ).reshape(192, 256)
+    intr = entry["intrinsics"]
+    fx = intr["fx"] * 256 / 1920
+    fy = intr["fy"] * 192 / 1440
+    cx = intr["cx"] * 256 / 1920
+    cy = intr["cy"] * 192 / 1440
+    metric_map = _median_point_map(depth, fx, fy, cx, cy)
+    finite = metric_map[np.all(np.isfinite(metric_map), axis=-1)]
+    lo, hi = finite.min(axis=0), finite.max(axis=0)
+    normaliser = float(np.linalg.norm(hi - lo))
+    relative_map = metric_map / normaliser
+    map_path = tmp_path / "relative_point_map.npy"
+    np.save(map_path, relative_map)
+    corners = {
+        k: [round(x / 7.5), round(y / 7.5)]
+        for k, (x, y) in corners_rgb.items()
+    }
+    quad = [corners["hinge_left"], corners["hinge_right"],
+            corners["front_right"], corners["front_left"]]
+    store = tmp_path / "store"
+
+    async def plan(session):
+        out = {}
+        rect = await _call(session, "ruler_measure_rectangle", {
+            "point_map_path": str(map_path), "corners": quad,
+        })
+        out["rect"] = rect
+        page = await _call(session, "ruler_fetch_page", {
+            "url": WIKIPEDIA_URL, "max_chars": 400000,
+        })
+        for dimension, target in (("width", PAGE_WIDTH_14IN),
+                                  ("depth", PAGE_DEPTH_14IN)):
+            ext = await _call(session, "ruler_extract_dimensions", {
+                "text": page["text"], "url": WIKIPEDIA_URL,
+                "dimension": dimension,
+            })
+            chosen = [
+                m["value_m"] for m in ext["mentions"]
+                if abs(m["value_m"] - target) / target < 0.006
+            ]
+            out[f"{dimension}_chosen"] = chosen
+            for value in chosen:
+                await _call(session, "ruler_record_evidence", {
+                    "object_name": "MacBook Pro 14-inch (real scene)",
+                    "dimension": dimension, "value_m": value,
+                    "source_url": WIKIPEDIA_URL,
+                    "note": "live MCP workflow, refined real-scene proof "
+                            "(iteration 4)",
+                })
+        observations = [
+            {"name": "laptop width (rectangle footprint)",
+             "object": "MacBook Pro 14-inch (real scene)",
+             "dimension": "width",
+             "relative_span": rect["span_a"],
+             "span_rel_uncertainty": 0.02},
+            {"name": "laptop depth (rectangle footprint)",
+             "object": "MacBook Pro 14-inch (real scene)",
+             "dimension": "depth",
+             "relative_span": rect["span_b"],
+             "span_rel_uncertainty": 0.02},
+        ]
+        out["solve"] = await _call(session, "ruler_solve_scale", {
+            "observations": observations,
+        })
+        return out
+
+    try:
+        out = _run_session(store, plan)
+    except Exception as exc:
+        pytest.skip(f"live MCP workflow unavailable: {exc}")
+    if not out["width_chosen"] or not out["depth_chosen"]:
+        pytest.skip("live MacBook Pro page did not yield the 14-inch values")
+    out["normaliser"] = normaliser
+    return out
+
+
+@pytest.mark.skipif(
+    not os.path.isdir(CAPTURE_DIR),
+    reason="real LiDAR capture not present on this machine",
+)
+def test_real_scene_frame250_rectangle_refined_scale(tmp_path):
+    out = _refined_scene(FRAME_INDEX, CORNERS_RGB, tmp_path)
+    rect, solve = out["rect"], out["solve"]
+    assert solve["verdict"] == "accepted", solve["reasons"]
+    # The iteration-3 baseline on this frame was +4.38 percent; the
+    # brief for iteration 4 sets the target at within 2 percent.
+    assert solve["scale_m_per_unit"] == pytest.approx(
+        out["normaliser"], rel=0.02)
+    assert len(solve["leave_one_out"]) == 2
+    # Refined spans against the looked-up true sizes, and against
+    # the raw chord means the rectangle result reports alongside.
+    assert rect["span_a"] * out["normaliser"] == pytest.approx(
+        PAGE_WIDTH_14IN, rel=0.025)
+    assert rect["span_b"] * out["normaliser"] == pytest.approx(
+        PAGE_DEPTH_14IN, rel=0.025)
+    raw_b_err = abs(rect["raw_span_b"] * out["normaliser"]
+                    / PAGE_DEPTH_14IN - 1)
+    refined_b_err = abs(rect["span_b"] * out["normaliser"]
+                        / PAGE_DEPTH_14IN - 1)
+    assert refined_b_err < raw_b_err / 3
+
+
+@pytest.mark.skipif(
+    not os.path.isdir(CAPTURE_DIR),
+    reason="real LiDAR capture not present on this machine",
+)
+def test_real_scene_frame120_rectangle_refined_scale(tmp_path):
+    out = _refined_scene(FRAME_INDEX_120, CORNERS_RGB_120, tmp_path)
+    rect, solve = out["rect"], out["solve"]
+    assert solve["verdict"] == "accepted", solve["reasons"]
+    assert solve["scale_m_per_unit"] == pytest.approx(
+        out["normaliser"], rel=0.025)
+    assert rect["span_a"] * out["normaliser"] == pytest.approx(
+        PAGE_WIDTH_14IN, rel=0.035)
+    assert rect["span_b"] * out["normaliser"] == pytest.approx(
+        PAGE_DEPTH_14IN, rel=0.035)

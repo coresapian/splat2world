@@ -270,6 +270,14 @@ the manual-prompt path above remains the candidate step.
 
 - One global scale per scene. The module cannot fix geometry that is
   wrong by different amounts in different places.
+- Rectangle footprint spans assume a planar ruler whose four
+  corners can be supplied, and a point map whose interior
+  samples of the ruler's surface are clean. A neighbouring
+  surface coplanar with the ruler inside the expanded outline
+  would inflate the footprint; the outline is the only guard,
+  so corners should hug the object. Single-span chords remain
+  the fallback for non-rectangular rulers, with the accuracy
+  the iteration-3 example shows.
 - Ruler measurement input is supplied, or computed from two endpoints
   on a point/depth map. **Automatic detection and segmentation of
   rulers in images is not implemented** — the candidate step above is
@@ -349,6 +357,15 @@ two independent sources at medium confidence or better; and a
 real-scene end-to-end test (below) that runs only when its capture
 is present on the machine.
 
+Iteration 4 adds: synthetic rectangle tests (a raycast tilted
+rectangle whose boundary pixels are blended toward the
+background, where the footprint spans must recover the true
+size within 4 percent while the corner chords err by more
+than twice as much); an MCP round-trip for
+`ruler_measure_rectangle`; and two refined real-scene tests
+(frames 250 and 120, below) asserting the solved scale within
+2 and 2.5 percent of the capture's reference.
+
 ## Example run: a real scene (iteration 3)
 
 Scene: frame 250 of a real LiDAR capture held outside the
@@ -409,3 +426,76 @@ the pooled route asserts only what its sources support. The demo sets behind the
 other sets) and 196 for the distilled model (KITTI 49, DIODE 20,
 ETH3D 28).
 
+
+## Endpoint refinement: rectangle footprint spans (iteration 4)
+
+Iteration 3 named the dominant error on the real scene: the depth
+endpoints sit inboard of the true edges on the 256 x 192 depth map.
+Iteration 4 measured exactly where the error lives, on frame 250:
+
+- The laptop deck's interior is planar to 0.9 mm (residual standard
+  deviation of a plane fit over the quad interior). The corner
+  points are not: in the fitted plane's coordinates, every corner
+  is displaced inward along the depth axis by 5 to 20 mm, and the
+  front-right corner is also displaced 18 mm outward along the
+  width axis. A boundary pixel's depth mixes the deck with the
+  surface behind it; the unprojected point slides along its ray,
+  which on this geometry is mostly the depth direction. No depth
+  source change helps: raw sceneDepth, median-filtered sceneDepth,
+  and ARKit's smoothed depth (raw and filtered) all give the same
+  spans within 0.3 percentage points -- the bias is in the corner
+  positions, not the filtering.
+- Walking a single edge outward to find its exit (edge-line
+  deviation plus discontinuity, with sub-pixel interpolation of
+  the exit) was implemented, measured, and **rejected**. At a
+  deviation tolerance of 3 percent of the span it changed the four
+  frame-250 spans from (-4.0, +2.2, -10.3, -7.6) percent to
+  (-3.5, -4.6, -4.2, -33.7) percent: the front width chord got
+  worse (its samples are not collinear with the chord), the left
+  depth chord collapsed (its samples run over the laptop stand,
+  not the deck), and the right depth chord's improvement swung
+  with the tolerance (+0.2 percent at 5 percent tolerance,
+  -6.8 percent at 2 percent) because beyond the hinge the screen
+  recedes gradually -- there is no discontinuity to find. A
+  per-span band footprint (plane fit seeded along one edge,
+  extent over a band around it) was also measured and rejected:
+  the open band admits coplanar neighbouring surfaces along the
+  axis and inflated spans by +30 to +59 percent.
+
+What ships instead is `rectangle_spans_from_point_map` (library)
+and `ruler_measure_rectangle` (MCP tool): given a rectangular
+planar ruler's four corners in perimeter order, fit its surface
+plane from the quad interior, take every point inside the
+(expanded) quad outline that lies on that plane, and measure the
+extents of those points along the two in-plane edge axes.
+Boundary pixels displaced off the plane are excluded by
+construction, and the extent is carried by hundreds of clean
+interior points reaching the object's last clean row on each
+side. Defaults (outline expansion 0.12, plane tolerance 2.5
+percent of the mean raw span, extent trim 0.1 percent) sit in the
+middle of the measured parameter plateau: across tolerance
+2--3 percent and trim 0--0.2 percent both spans stayed within
+about +/-2 percent of the true sizes on frame 250.
+
+Measured results, same capture, live lookups as in iteration 3:
+
+| Frame | Method | Width (true 0.3126 m) | Depth (true 0.2212 m) | Solved scale vs reference |
+| --- | --- | --- | --- | --- |
+| 250 | corner chords (iteration 3) | 0.3000 / 0.3193 m | 0.1984 / 0.2045 m | 1.4651 vs 1.4036 (**+4.38%**) |
+| 250 | rectangle footprint | 0.3126 m (-0.0%) | 0.2214 m (+0.1%) | 1.4034 vs 1.4036 (**-0.02%**) |
+| 120 | corner chords | mean 0.3351 m (+7.2%) | mean 0.2149 m (-2.9%) | 1.4301 vs 1.3750 (**+4.01%**) |
+| 120 | rectangle footprint | 0.3193 m (+2.2%) | 0.2171 m (-1.9%) | 1.3735 vs 1.3750 (**-0.11%**) |
+
+Frame 120 is a second viewpoint of the same capture, corners
+picked independently; its raw solve also shows the solver's
+outlier rejection discarding the hinge-width ruler. The refined
+leave-one-out tables are tight: frame 250's two footprint rulers
+move the scale by -0.05 and +0.05 percent when removed; frame
+120's by +2.01 and -1.97 percent. The only other candidate ruler
+in the capture, an external keyboard visible in both frames, was
+checked and not used: several near-identical 96-percent boards
+with the same layout differ in depth by more than a centimetre,
+so its model -- and therefore its size -- cannot be identified
+from the frames with the confidence a ruler requires. No other
+capture exists in the local capture store, so no second-capture
+proof is claimed.
