@@ -211,6 +211,161 @@ standard-sizes guide) at medium confidence, median unchanged at
 survey below records why, and the can test in the suite documents
 the shortfall where it asserts.
 
+## The packaged scale command (iteration 15)
+
+Everything above was reachable as an MCP server for an agent, or as
+a library a developer imports in a test. The packaged command is
+the front door for a user who has just finished a reconstruction:
+one command takes the reconstruction output plus a ruler
+specification and produces the scale report (and, only when the
+verdict is accepted, the scaled PLY). It follows the repository's
+own pattern for post-reconstruction tools — a module entry point
+registered as its own console script in `pyproject.toml`, the way
+`splat2world-validate` is `validate:main` and `splat2world-rulers`
+is this module's `main` — with argparse in, a JSON report and a
+short human-readable summary out, and exit status 0 accepted /
+2 rejected / 1 error, the codes the rulers CLI already uses.
+
+```bash
+splat2world-scale rulers.json --out-dir scale-out
+```
+
+The output folder receives `scale-report.json` (the full record:
+measurements with their diagnostics, every lookup's distribution
+and sources, the solve with its leave-one-out table, and the input
+file's SHA-256 from before and after the run), `scale-report.txt`
+(the short summary), the evidence store the `source_url` route
+recorded into, and — only on an accepted verdict — the scaled PLY.
+A rejected verdict writes the report and no scaled file. The
+original is never modified.
+
+### Input kinds
+
+The specification's `input.kind` names what the corners mean:
+
+- `point_map`: a `.npy` point map (H x W x 3); corners are pixels.
+- `ply_points`: a PLY scene measured directly on its vertices with
+  the point-cloud polygon footprint; corners are (x, y, z) points.
+- `mesh_render`: a PLY mesh plus the COLMAP sparse model of its run
+  (`sparse_dir`) and one `frame` name; a point map is rendered from
+  the mesh through that frame's camera and the corners are pixels
+  in the rendered map. This is the route for the pipeline's own
+  output layout (`output/geometry/high_quality_mesh.ply` plus the
+  run's undistorted sparse model). With `shrink_ladder: true` the
+  outline is retried shrunk toward its centroid in 0.01 steps when
+  a corner sample lands in a mesh hole.
+
+### Ruler specification format
+
+```json
+{
+  "scene": "lidar desk, 98-frame pipeline run",
+  "input": {
+    "kind": "mesh_render",
+    "path": "/path/to/run/output/geometry/high_quality_mesh.ply",
+    "sparse_dir": "/path/to/run/work/scene_undistorted/sparse/0",
+    "frame": "frame_000246.jpg",
+    "shrink_ladder": true
+  },
+  "reference_m_per_unit": 0.0114823,
+  "rulers": [
+    {
+      "name": "MacBook Pro 14-inch",
+      "object": "MacBook Pro 14-inch (lidar pipeline)",
+      "outline": "rectangle",
+      "corners": [[460, 990], [402, 412], [789, 301], [894, 942]],
+      "measurements": [
+        {"dimension": "width", "span": "a", "span_rel_uncertainty": 0.05,
+         "lookup": {"source_url": "https://en.wikipedia.org/wiki/MacBook_Pro_(Apple_silicon)",
+                    "target_m": 0.3127}},
+        {"dimension": "depth", "span": "b", "span_rel_uncertainty": 0.06,
+         "lookup": {"source_url": "https://en.wikipedia.org/wiki/MacBook_Pro_(Apple_silicon)",
+                    "target_m": 0.2212}}
+      ]
+    },
+    {
+      "name": "MacBook Pro 14-inch",
+      "object": "MacBook Pro 14-inch (lidar pipeline)",
+      "outline": "polygon",
+      "corners": [[460, 990], [402, 412], [789, 301], [894, 942]],
+      "measurements": [
+        {"dimension": "width", "edges": [[0, 1], [2, 3]],
+         "span_rel_uncertainty": 0.06,
+         "lookup": {"source_url": "https://en.wikipedia.org/wiki/MacBook_Pro_(Apple_silicon)",
+                    "target_m": 0.3127}},
+        {"dimension": "depth", "edges": [[1, 2], [3, 0]],
+         "span_rel_uncertainty": 0.08,
+         "lookup": {"source_url": "https://en.wikipedia.org/wiki/MacBook_Pro_(Apple_silicon)",
+                    "target_m": 0.2212}}
+      ]
+    }
+  ]
+}
+```
+
+Per ruler: `name`, an optional `object` (the evidence-store name
+for the `source_url` route), `outline` (`rectangle` for a
+four-corner point-map outline, `polygon` for any planar outline;
+the default is rectangle for four corners, polygon otherwise), the
+`corners` in perimeter order, and one entry per dimension in
+`measurements`. A rectangle measurement names its span as `"a"`
+(first edge) or `"b"` (adjacent edge); a polygon measurement names
+`edges`, the outline edges whose spans are averaged. Each
+measurement carries a `span_rel_uncertainty` and one lookup route:
+
+- `{"query": ...}` — the pooled web lookup (the `lookup` machinery
+  of the CLI route, with its cache; `--offline` and `--refresh` on
+  the command apply to this route).
+- `{"source_url": ..., "target_m": ...}` — the agent route from
+  the MCP workflow, packaged: fetch the named page, extract its
+  dimension mentions, record the ones at the stated target value
+  as evidence, and build the distribution from that evidence.
+  `target_m` is the exact model variant's size, chosen by reading
+  the page — the same judgement the agent makes when it records
+  evidence by hand. `target_tol` sets the relative selection band
+  (0.006 by default). Without `target_m`, every mention of the
+  dimension kind is recorded, which yields the mixture
+  distribution for a multi-variant page.
+- `{"known_size_m": ...}` — a supplied size with `known_sigma_log`
+  and `known_source`; no lookup. The documented offline route.
+
+`reference_m_per_unit` is optional and reporting-only: when a
+scene carries an independent metric reference, the report states
+the solved scale's error against it. The solver never sees it.
+
+**Where the corners come from.** There is no automatic corner
+picking. The corners are picked by a person, or by an agent, in a
+rendered view of the scene — for `mesh_render`, a render of the
+mesh from the named frame (the tests pick them from the rendered
+depth and the frame photograph) — and written into the
+specification as pixel coordinates in perimeter order. Automatic
+ruler detection remains unimplemented (see Limits), so this manual
+step is the honest current workflow, stated here rather than
+glossed over.
+
+### Proof on a real pipeline output
+
+The command was run as installed (`splat2world-scale`) on the
+lidar-desk-rulers pipeline output — the 98-frame TSDF mesh of
+iteration 6 — with the specification above. It reproduced the
+iteration-6 outcome: the same rectangle spans (27.0382 and
+20.0408 units) and polygon span means (26.4058 and 21.2009), the
+same outline shrink (0.02) and suspect-outline flag, an accepted
+verdict at 0.0113113 m per unit (iteration 6: 0.0113323, a
+0.19 percent difference, inside the case's spread) with posterior
+standard deviation 0.0353 in log space (iteration 6: 0.0355), and
+an error of -1.49 percent against the trajectory reference of
+0.0114823 m per unit (iteration 6: -1.31 percent). The small
+difference comes from the size distributions: the packaged
+evidence route's medians are 0.311787 m (width) and 0.221 m
+(depth), against the hand-driven MCP flow's 0.312674 m and
+0.221117 m. The scaled mesh was written next to the report with
+all 300,657 vertices; the original's hash verified unchanged. A
+gated test in `tests/test_accidental_rulers_workflow.py` runs the
+same command entry point on the same output and asserts this
+reproduction.
+
+
 ## Cache, offline mode, and the fallback catalog
 
 Lookups are cached on disk (query + dimension → distribution, sources,

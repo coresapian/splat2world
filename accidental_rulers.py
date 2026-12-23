@@ -37,6 +37,7 @@ its failures are recorded, never hidden.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -49,6 +50,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from html import unescape as _html_unescape
+from pathlib import Path
 
 import numpy as np
 
@@ -72,6 +74,14 @@ __all__ = [
     "span_from_depth",
     "rectangle_spans_from_point_map",
     "scale_ply",
+    "load_ply_mesh",
+    "read_colmap_cameras",
+    "read_colmap_images",
+    "render_mesh_point_map",
+    "load_ruler_spec",
+    "run_scale_workflow",
+    "format_scale_summary",
+    "scale_main",
     "CATALOG",
     "main",
 ]
@@ -3956,6 +3966,791 @@ def automatic_detection_status() -> dict:
 # ---------------------------------------------------------------------------
 # Command-line interface
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Packaged scale workflow (iteration 15)
+#
+# Until this iteration the module was reachable two ways: as an MCP
+# server an agent drives tool by tool, or as a library a developer
+# imports inside a test.  A splat2world user who had just finished a
+# reconstruction had no packaged way to run the scale workflow on
+# their output.  This section is that front door, and it follows the
+# repository's own pattern for post-reconstruction tools: a module
+# ``main``-style entry point registered as its own console script in
+# pyproject (``splat2world-scale``, the way ``splat2world-validate``
+# is ``validate:main`` and ``splat2world-rulers`` is this module's
+# ``main``), argparse in, a JSON report plus a short human-readable
+# summary out, exit code 0 accepted / 2 rejected / 1 error -- the
+# codes the existing rulers CLI already uses.
+#
+# The command takes a ruler specification (JSON): the reconstruction
+# output, and per ruler the object's outline corners and the
+# dimensions to use.  Three input kinds cover the outputs the
+# pipeline and this module produce:
+#
+# - ``point_map``: a .npy (H, W, 3) point map; corners are pixels.
+# - ``ply_points``: a PLY scene measured directly on its vertices
+#   with the point-cloud polygon footprint; corners are (x, y, z).
+# - ``mesh_render``: a PLY mesh plus the COLMAP sparse model of its
+#   run and one frame name; a point map is rendered from the mesh
+#   through that frame's camera (the iteration-6 route), and the
+#   corners are pixels in the rendered map.  ``shrink_ladder`` in
+#   the input retries the outline shrunk toward its centroid in
+#   0.01 steps when a corner sample lands in a mesh hole, exactly
+#   the ladder the iteration-6 test climbs by hand.
+#
+# Each measurement names its span (rectangle ``a`` / ``b``, or the
+# polygon ``edges`` whose spans are averaged) and one live lookup
+# route, all of them the module's existing machinery:
+#
+# - ``{"query": ...}``: the pooled web lookup (:func:`lookup_size`).
+# - ``{"source_url": ..., "target_m": ...}``: the agent route from
+#   the MCP workflow -- fetch the named page, extract its dimension
+#   mentions, record the ones at the stated target value (the exact
+#   model variant, chosen by reading the page; ``target_tol`` is the
+#   relative selection band, 0.006 by default, the iteration-6
+#   band) as evidence in the output folder, and build the
+#   distribution from that evidence.  Without ``target_m`` every
+#   mention of the dimension kind is recorded, which yields the
+#   mixture distribution for a multi-variant page.
+# - ``{"known_size_m": ...}``: a supplied size, no lookup -- the
+#   documented offline route the solver already supports.
+#
+# The solve is the module's gated solver with its leave-one-out
+# report, run at the footprint tools' default estimator policy.
+# Only an accepted verdict writes the scaled PLY (into the output
+# folder, never over the original; the report carries the original's
+# SHA-256 from before and after the run).  A rejected verdict
+# writes the report and no scaled file.
+# ---------------------------------------------------------------------------
+
+
+def load_ply_mesh(path: str):
+    """Load a PLY file's vertices (N, 3) and triangle faces (M, 3).
+
+    Supports ascii and binary (little- or big-endian) PLY with a
+    scalar-property vertex element and a face element carrying one
+    list property -- the layouts Open3D and this repository's
+    pipeline write.  Other elements are skipped (binary: only when
+    their layout is scalar or a single list property, which is what
+    the walk below can size).
+    """
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    header_end = raw.find(b"end_header")
+    if header_end < 0:
+        raise ValueError("not a PLY file (no end_header)")
+    header = raw[:header_end].decode("ascii", errors="strict")
+    body_start = header_end + len(b"end_header")
+    if raw[body_start:body_start + 1] == b"\r":
+        body_start += 1
+    if raw[body_start:body_start + 1] == b"\n":
+        body_start += 1
+    body = raw[body_start:]
+
+    fmt = None
+    elements: list[dict] = []
+    current = None
+    for line in header.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "format":
+            fmt = parts[1]
+        elif parts[0] == "element":
+            current = {"name": parts[1], "count": int(parts[2]),
+                       "props": []}
+            elements.append(current)
+        elif parts[0] == "property" and current is not None:
+            current["props"].append(parts[1:])
+    if fmt is None:
+        raise ValueError("PLY header has no format line")
+
+    def scalar_dtype(props, endian):
+        return np.dtype([(p[1], endian + _PLY_TYPES[p[0]][0])
+                         for p in props if p[0] != "list"])
+
+    verts = None
+    faces = None
+    if fmt == "ascii":
+        lines = iter(body.decode("ascii").splitlines())
+        for element in elements:
+            scalar = [p for p in element["props"] if p[0] != "list"]
+            lists = [p for p in element["props"] if p[0] == "list"]
+            names = [p[1] for p in scalar]
+            rows = []
+            for _ in range(element["count"]):
+                values = next(lines).split()
+                row = {}
+                pos = 0
+                for p in scalar:
+                    row[p[1]] = float(values[pos])
+                    pos += 1
+                for p in lists:
+                    count = int(float(values[pos]))
+                    pos += 1
+                    row[p[2]] = [int(float(v))
+                                 for v in values[pos:pos + count]]
+                    pos += count
+                rows.append(row)
+            if element["name"] == "vertex":
+                verts = np.array([[r["x"], r["y"], r["z"]] for r in rows],
+                                 dtype=float)
+            elif element["name"] == "face" and rows and lists:
+                key = lists[0][2]
+                faces = np.array([r[key] for r in rows
+                                  if len(r[key]) == 3], dtype=int)
+                _ = names
+        if verts is None:
+            raise ValueError("PLY has no vertex element")
+        return verts, (faces if faces is not None
+                       else np.zeros((0, 3), dtype=int))
+
+    if fmt not in ("binary_little_endian", "binary_big_endian"):
+        raise ValueError(f"unsupported PLY format {fmt!r}")
+    endian = "<" if fmt == "binary_little_endian" else ">"
+    offset = 0
+    for element in elements:
+        scalar = [p for p in element["props"] if p[0] != "list"]
+        lists = [p for p in element["props"] if p[0] == "list"]
+        if not lists:
+            dtype = scalar_dtype(element["props"], endian)
+            n_bytes = element["count"] * dtype.itemsize
+            if element["name"] == "vertex":
+                arr = np.frombuffer(body[offset:offset + n_bytes],
+                                    dtype=dtype)
+                verts = np.stack([arr["x"], arr["y"], arr["z"]],
+                                 axis=1).astype(float)
+            offset += n_bytes
+            continue
+        if len(lists) > 1 or len(scalar) > 0:
+            raise ValueError(
+                f"PLY element {element['name']!r} layout is not supported")
+        count_t, index_t = lists[0][1], lists[0][2]
+        count_fmt = endian + _PLY_TYPES[count_t][0]
+        count_size = struct.calcsize(count_fmt)
+        index_size = struct.calcsize(endian + _PLY_TYPES[index_t][0])
+        found = []
+        for _ in range(element["count"]):
+            (c,) = struct.unpack_from(count_fmt, body, offset)
+            offset += count_size
+            idx = struct.unpack_from(
+                endian + _PLY_TYPES[index_t][0] * c, body, offset)
+            offset += index_size * c
+            if element["name"] == "face" and c == 3:
+                found.append(idx)
+        if element["name"] == "face":
+            faces = np.array(found, dtype=int)
+    if verts is None:
+        raise ValueError("PLY has no vertex element")
+    return verts, (faces if faces is not None
+                   else np.zeros((0, 3), dtype=int))
+
+
+_COLMAP_MODEL_PARAMS = {0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8}
+
+
+def read_colmap_cameras(path: str) -> dict:
+    """Read a COLMAP ``cameras.bin``: {id: (model, width, height, params)}."""
+    items = {}
+    with open(path, "rb") as fh:
+        (count,) = struct.unpack("<Q", fh.read(8))
+        for _ in range(count):
+            cam_id, model, w, h = struct.unpack("<iiQQ", fh.read(24))
+            n_params = _COLMAP_MODEL_PARAMS[model]
+            params = struct.unpack("<" + "d" * n_params,
+                                   fh.read(8 * n_params))
+            items[cam_id] = (model, w, h, params)
+    return items
+
+
+def read_colmap_images(path: str) -> dict:
+    """Read a COLMAP ``images.bin``: {name: (qvec, tvec, camera_id)}."""
+    items = {}
+    with open(path, "rb") as fh:
+        (count,) = struct.unpack("<Q", fh.read(8))
+        for _ in range(count):
+            struct.unpack("<i", fh.read(4))
+            qvec = np.array(struct.unpack("<4d", fh.read(32)))
+            tvec = np.array(struct.unpack("<3d", fh.read(24)))
+            (cam_id,) = struct.unpack("<i", fh.read(4))
+            name = b""
+            while True:
+                ch = fh.read(1)
+                if ch == b"\x00":
+                    break
+                name += ch
+            (n_points,) = struct.unpack("<Q", fh.read(8))
+            fh.read(24 * n_points)
+            items[name.decode()] = (qvec, tvec, cam_id)
+    return items
+
+
+def _qvec2rotmat(qvec) -> np.ndarray:
+    qw, qx, qy, qz = (float(v) for v in qvec)
+    return np.array([
+        [1 - 2 * qy * qy - 2 * qz * qz, 2 * qx * qy - 2 * qz * qw,
+         2 * qx * qz + 2 * qy * qw],
+        [2 * qx * qy + 2 * qz * qw, 1 - 2 * qx * qx - 2 * qz * qz,
+         2 * qy * qz - 2 * qx * qw],
+        [2 * qx * qz - 2 * qy * qw, 2 * qy * qz + 2 * qx * qw,
+         1 - 2 * qx * qx - 2 * qy * qy]])
+
+
+def _camera_fx_fy_cx_cy(model: int, params) -> tuple[float, float, float, float]:
+    if model == 1:  # PINHOLE
+        return (float(params[0]), float(params[1]),
+                float(params[2]), float(params[3]))
+    if model in (0, 2):  # SIMPLE_PINHOLE / SIMPLE_RADIAL: f, cx, cy, ...
+        f = float(params[0])
+        return f, f, float(params[1]), float(params[2])
+    return (float(params[0]), float(params[1]),
+            float(params[2]), float(params[3]))
+
+
+def render_point_map_from_mesh(verts, faces, qvec, tvec, model, params,
+                               width: int, height: int) -> np.ndarray:
+    """Z-buffer render of a mesh from a COLMAP camera, back-projected.
+
+    The same renderer the pipeline-PLY and lidar-pipeline tests use
+    (test files in this suite are self-contained, so it is proven
+    there and packaged here): every pixel carries the world-space
+    point of the nearest triangle along its ray, or NaN where no
+    triangle covers the pixel.
+    """
+    fx, fy, cx, cy = _camera_fx_fy_cx_cy(model, params)
+    rot = _qvec2rotmat(qvec)
+    tvec = np.asarray(tvec, dtype=float)
+    cam_verts = (rot @ np.asarray(verts, dtype=float).T).T + tvec
+    tris = cam_verts[np.asarray(faces)]
+    zbuf = np.full((height, width), np.inf)
+    for start in range(0, len(tris), 20000):
+        chunk = tris[start:start + 20000]
+        chunk = chunk[(chunk[:, :, 2] > 0.1).all(axis=1)]
+        if len(chunk) == 0:
+            continue
+        with np.errstate(divide="ignore", invalid="ignore"):
+            px = fx * chunk[:, :, 0] / chunk[:, :, 2] + cx
+            py = fy * chunk[:, :, 1] / chunk[:, :, 2] + cy
+        umin = np.maximum(np.floor(px.min(axis=1)).astype(int), 0)
+        umax = np.minimum(np.ceil(px.max(axis=1)).astype(int), width - 1)
+        vmin = np.maximum(np.floor(py.min(axis=1)).astype(int), 0)
+        vmax = np.minimum(np.ceil(py.max(axis=1)).astype(int), height - 1)
+        for i in range(len(chunk)):
+            if umax[i] < umin[i] or vmax[i] < vmin[i]:
+                continue
+            us = np.arange(umin[i], umax[i] + 1)
+            vs = np.arange(vmin[i], vmax[i] + 1)
+            if len(us) * len(vs) > 60000:
+                continue
+            uu, vv = np.meshgrid(us, vs)
+            x = (uu - cx) / fx
+            y = (vv - cy) / fy
+            a, b, c = chunk[i]
+            d = b - a
+            e = c - a
+            mat_a = np.stack([d[0] - d[2] * x, e[0] - e[2] * x], axis=-1)
+            mat_b = np.stack([d[1] - d[2] * y, e[1] - e[2] * y], axis=-1)
+            rhs1 = a[2] * x - a[0]
+            rhs2 = a[2] * y - a[1]
+            det = mat_a[..., 0] * mat_b[..., 1] - mat_a[..., 1] * mat_b[..., 0]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                s_ = (rhs1 * mat_b[..., 1] - rhs2 * mat_a[..., 1]) / det
+                r_ = (mat_a[..., 0] * rhs2 - mat_b[..., 0] * rhs1) / det
+                depth = a[2] + s_ * d[2] + r_ * e[2]
+            hit = ((s_ >= -0.01) & (r_ >= -0.01) & (s_ + r_ <= 1.01)
+                   & (depth > 0.1))
+            sub = zbuf[vmin[i]:vmax[i] + 1, umin[i]:umax[i] + 1]
+            upd = hit & (depth < sub)
+            sub[upd] = depth[upd]
+            zbuf[vmin[i]:vmax[i] + 1, umin[i]:umax[i] + 1] = sub
+    ys, xs = np.mgrid[0:height, 0:width]
+    dirs = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.ones_like(xs, dtype=float)], axis=-1)
+    cam_points = dirs * np.where(np.isfinite(zbuf), zbuf,
+                                 np.nan)[..., None]
+    flat = cam_points.reshape(-1, 3)
+    ok = np.all(np.isfinite(flat), axis=1)
+    world = np.full_like(flat, np.nan)
+    world[ok] = flat[ok] @ rot.T - rot.T @ tvec
+    return world.reshape(height, width, 3)
+
+
+def render_mesh_point_map(ply_path: str, sparse_dir: str, frame: str):
+    """Render a point map of a PLY mesh through one COLMAP frame.
+
+    Returns ``(point_map, info)`` where ``info`` carries the frame,
+    the image size and the fraction of pixels the mesh covers.
+    """
+    cameras = read_colmap_cameras(os.path.join(sparse_dir, "cameras.bin"))
+    images = read_colmap_images(os.path.join(sparse_dir, "images.bin"))
+    if frame not in images:
+        raise ValueError(
+            f"frame {frame!r} is not in the COLMAP model at {sparse_dir}")
+    qvec, tvec, cam_id = images[frame]
+    model, width, height, params = cameras[cam_id]
+    verts, faces = load_ply_mesh(ply_path)
+    if len(faces) == 0:
+        raise ValueError(
+            f"{ply_path} has no faces; a mesh is required for mesh_render "
+            "(use ply_points for a point-cloud PLY)")
+    point_map = render_point_map_from_mesh(
+        verts, faces, qvec, tvec, model, params, int(width), int(height))
+    finite = np.all(np.isfinite(point_map), axis=2)
+    info = {
+        "frame": frame,
+        "width": int(width),
+        "height": int(height),
+        "coverage": float(finite.mean()),
+        "mesh_vertices": int(len(verts)),
+        "mesh_faces": int(len(faces)),
+    }
+    return point_map, info
+
+
+def load_ruler_spec(path: str) -> dict:
+    """Load and minimally validate a ruler specification (JSON).
+
+    YAML files are accepted only when PyYAML is importable; JSON is
+    the documented format and needs nothing beyond the standard
+    library.
+    """
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    if path.lower().endswith((".yaml", ".yml")):
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ValueError(
+                "YAML ruler specifications need PyYAML, which is not "
+                "installed here; write the specification as JSON"
+            ) from exc
+        spec = yaml.safe_load(text)
+    else:
+        spec = json.loads(text)
+    if not isinstance(spec, dict):
+        raise ValueError("ruler specification must be a JSON object")
+    inp = spec.get("input")
+    if not isinstance(inp, dict) or "kind" not in inp or "path" not in inp:
+        raise ValueError(
+            "ruler specification needs an \"input\" object with "
+            "\"kind\" and \"path\"")
+    if inp["kind"] not in ("point_map", "ply_points", "mesh_render"):
+        raise ValueError(
+            f"input kind {inp['kind']!r} is not one of point_map, "
+            "ply_points, mesh_render")
+    if inp["kind"] == "mesh_render" and (
+            "sparse_dir" not in inp or "frame" not in inp):
+        raise ValueError(
+            "mesh_render input needs \"sparse_dir\" and \"frame\"")
+    rulers = spec.get("rulers")
+    if not isinstance(rulers, list) or not rulers:
+        raise ValueError("ruler specification needs a non-empty \"rulers\" list")
+    for ruler in rulers:
+        if "name" not in ruler or "corners" not in ruler:
+            raise ValueError("every ruler needs \"name\" and \"corners\"")
+        if not ruler.get("measurements"):
+            raise ValueError(
+                f"ruler {ruler['name']!r} needs a non-empty "
+                "\"measurements\" list")
+    return spec
+
+
+def _jsonable(value):
+    """Recursively convert numpy scalars/arrays to plain JSON values."""
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _jsonable(value.tolist())
+    if isinstance(value, (np.floating, np.integer)):
+        return value.item()
+    if isinstance(value, (np.bool_,)):
+        return bool(value)
+    return value
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _workflow_measure(spec_input, ruler, point_map, points):
+    """Measure one ruler's outline; returns (measurement, edges, shrink).
+
+    ``edges`` is the resolved edge list the measurement's ``spans``
+    align with (empty for the rectangle route, whose spans are the
+    named ``span_a`` / ``span_b``).
+    """
+    corners = ruler["corners"]
+    outline = ruler.get("outline") or (
+        "rectangle" if len(corners) == 4 else "polygon")
+    kind = spec_input["kind"]
+
+    def measure(corners_now):
+        if outline == "rectangle":
+            if kind == "ply_points":
+                raise ValueError(
+                    "the rectangle route measures point maps; on a PLY "
+                    "point cloud use outline \"polygon\" (a rectangle is "
+                    "a four-corner polygon)")
+            return rectangle_spans_from_point_map(point_map, corners_now), []
+        edges = _resolve_edges(ruler.get("edges"), len(corners_now))
+        if kind == "ply_points":
+            return (polygon_spans_from_points(points, corners_now,
+                                              edges=edges), edges)
+        return (polygon_spans_from_point_map(point_map, corners_now,
+                                             edges=edges), edges)
+
+    if spec_input.get("shrink_ladder") and kind != "ply_points":
+        base = np.array(corners, dtype=float)
+        centroid = base.mean(axis=0)
+        last_exc: Exception | None = None
+        for step in range(0, 11):
+            shrink = step / 100.0
+            trial = base + (centroid - base) * shrink
+            if all(float(c).is_integer() for c in np.ravel(base)):
+                trial = np.round(trial).astype(int)
+            try:
+                measurement, edges = measure(trial.tolist())
+                return measurement, edges, shrink
+            except Exception as exc:  # a corner in a hole: shrink and retry
+                last_exc = exc
+        raise ValueError(
+            f"outline measurement failed at every shrink step "
+            f"(last error: {last_exc})")
+    measurement, edges = measure(corners)
+    return measurement, edges, 0.0
+
+
+def _workflow_span(measurement, edges, meas_spec) -> float:
+    """Resolve one measurement's relative span from a footprint result."""
+    if "span" in meas_spec:
+        key = {"a": "span_a", "b": "span_b"}.get(meas_spec["span"])
+        if key is None or key not in measurement:
+            raise ValueError(
+                f"span {meas_spec['span']!r} is not available on this "
+                "measurement (rectangle spans are \"a\" and \"b\")")
+        return float(measurement[key])
+    wanted = [tuple(int(v) for v in pair)
+              for pair in meas_spec.get("edges", [])]
+    if not wanted:
+        raise ValueError(
+            "a polygon measurement must name its span as \"edges\" "
+            "(the outline edges whose spans are averaged)")
+    by_edge = {tuple(edge): float(span)
+               for edge, span in zip(edges, measurement["spans"])}
+    missing = [pair for pair in wanted if pair not in by_edge]
+    if missing:
+        raise ValueError(
+            f"edges {missing} were not measured; the ruler's \"edges\" "
+            "must cover every edge a measurement names")
+    return float(np.mean([by_edge[pair] for pair in wanted]))
+
+
+def _workflow_lookup(meas_spec, ruler, dimension, evidence_store,
+                     cache_dir, offline, refresh):
+    """Resolve one measurement's size; returns (observation, status, dist).
+
+    The three routes are the module's existing machinery (see the
+    section header).  A failed lookup returns the observation without
+    a size, so the solver records the ruler as unusable with its
+    reason -- the behaviour the rulers CLI already has.
+    """
+    lookup = meas_spec.get("lookup", {})
+    obs = RulerObservation(
+        name=f"{ruler['name']} {dimension}",
+        query=lookup.get("query", ruler.get("object", ruler["name"])),
+        dimension=dimension,
+        relative_span=float(meas_spec["_span"]),
+        span_rel_uncertainty=float(meas_spec.get("span_rel_uncertainty", 0.0)),
+    )
+    if "known_size_m" in lookup:
+        obs.known_size_m = float(lookup["known_size_m"])
+        obs.known_sigma_log = float(lookup.get("known_sigma_log", 0.01))
+        obs.known_source = lookup.get("known_source", "")
+        return obs, "supplied (no lookup)", obs.effective_size()
+    if "source_url" in lookup:
+        url = lookup["source_url"]
+        object_name = ruler.get("object", ruler["name"])
+        try:
+            page = fetch_page(url, max_chars=int(
+                lookup.get("max_chars", 400000)))
+            mentions = [m for m in extract_dimensions(page["text"], url)
+                        if m.kind == dimension]
+            if "target_m" in lookup:
+                target = float(lookup["target_m"])
+                tol = float(lookup.get("target_tol", 0.006))
+                chosen = [m.value_m for m in mentions
+                          if abs(m.value_m - target) / target <= tol]
+                if not chosen:
+                    raise LookupFailure(
+                        f"no {dimension} mention within {tol:.1%} of "
+                        f"{target} m on {url}")
+            else:
+                chosen = [m.value_m for m in mentions]
+                if not chosen:
+                    raise LookupFailure(
+                        f"no {dimension} mention found on {url}")
+            for value in sorted(set(chosen)):
+                record_evidence(
+                    evidence_store, object_name, dimension, value, url,
+                    note="recorded by splat2world-scale from the "
+                         "specification's source_url route")
+            dist = distribution_from_evidence(
+                evidence_store, object_name, dimension)
+        except Exception as exc:  # network and extraction failures are
+            # per-ruler lookup failures, never a run failure -- the
+            # module's backends are best-effort by the same design.
+            return obs, f"failed: {exc}", None
+        obs.size = dist
+        return obs, "evidence (live page)", dist
+    query = lookup.get("query")
+    if not query:
+        raise ValueError(
+            "a measurement's lookup must name a \"query\", a "
+            "\"source_url\", or a \"known_size_m\"")
+    cache = _load_cache(cache_dir or default_cache_dir())
+    key = f"{query.strip().lower()}|{dimension}"
+    was_cached = key in cache
+    try:
+        dist = lookup_size(query, dimension, cache_dir=cache_dir,
+                           offline=offline, refresh=refresh)
+    except LookupFailure as exc:
+        return obs, f"failed: {exc}", None
+    obs.size = dist
+    status = "cache" if was_cached and not refresh else "web"
+    if dist.source_type == "catalog_fallback":
+        status = "catalog_fallback"
+    return obs, status, dist
+
+
+def run_scale_workflow(spec: dict, out_dir, *, cache_dir: str | None = None,
+                       offline: bool = False, refresh: bool = False) -> dict:
+    """Run the packaged scale workflow for one ruler specification.
+
+    Writes ``scale-report.json`` and ``scale-report.txt`` into
+    ``out_dir`` and, only on an accepted verdict, the scaled PLY
+    beside them.  Returns the report dict (the JSON file's content).
+    """
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    inp = spec["input"]
+    kind = inp["kind"]
+    input_path = inp["path"]
+    input_hash_before = _sha256_file(input_path)
+
+    point_map = None
+    points = None
+    render_info = None
+    if kind == "point_map":
+        point_map = np.load(input_path)
+    elif kind == "ply_points":
+        points = load_ply_points(input_path)
+    else:  # mesh_render
+        point_map, render_info = render_mesh_point_map(
+            input_path, inp["sparse_dir"], inp["frame"])
+
+    evidence_store = str(out / "evidence")
+    options = spec.get("options", {})
+    observations: list[RulerObservation] = []
+    measurement_rows = []
+    lookup_rows: dict[str, dict] = {}
+    for ruler in spec["rulers"]:
+        measurement, edges, shrink = _workflow_measure(
+            inp, ruler, point_map, points)
+        measurement_rows.append({
+            "ruler": ruler["name"],
+            "outline": ruler.get("outline") or (
+                "rectangle" if len(ruler["corners"]) == 4 else "polygon"),
+            "shrink": shrink,
+            "edges": [list(e) for e in edges],
+            "measurement": _jsonable(measurement),
+        })
+        for meas_spec in ruler["measurements"]:
+            meas = dict(meas_spec)
+            meas["_span"] = _workflow_span(measurement, edges, meas_spec)
+            obs, status, dist = _workflow_lookup(
+                meas, ruler, meas_spec["dimension"], evidence_store,
+                cache_dir, offline, refresh)
+            observations.append(obs)
+            lookup_rows[obs.name] = {
+                "status": status,
+                "route": ("known" if "known_size_m" in meas_spec.get("lookup", {})
+                          else "source_url" if "source_url" in meas_spec.get("lookup", {})
+                          else "query"),
+                "distribution": _jsonable(dist.to_dict()) if dist else None,
+            }
+
+    result = solve_scale(
+        observations,
+        accept_std_log=float(options.get("accept_std_log", 0.05)),
+        outlier_z=float(options.get("outlier_z", 3.0)),
+        min_rulers=int(options.get("min_rulers", 2)),
+    )
+    report: dict = {
+        "scene": spec.get("scene", ""),
+        "input": {
+            "kind": kind,
+            "path": input_path,
+            "sha256_before": input_hash_before,
+            "render": render_info,
+        },
+        "verdict": "accepted" if result.accepted else "rejected",
+        **result.to_dict(),
+        "measurements": measurement_rows,
+        "lookups": lookup_rows,
+    }
+    reference = spec.get("reference_m_per_unit")
+    if reference:
+        report["reference_m_per_unit"] = float(reference)
+        report["error_vs_reference"] = (
+            result.scale_m_per_unit / float(reference) - 1.0
+            if result.accepted and result.scale_m_per_unit else None)
+
+    scale_target = None
+    if kind in ("ply_points", "mesh_render"):
+        scale_target = input_path
+    elif spec.get("scale_ply"):
+        scale_target = spec["scale_ply"]
+    if scale_target is not None:
+        if not result.accepted:
+            report["scaled_ply"] = "not written: scale was rejected"
+        else:
+            scaled_path = out / (Path(scale_target).stem + "_scaled.ply")
+            count = scale_ply(scale_target, str(scaled_path),
+                              result.scale_m_per_unit)
+            report["scaled_ply"] = {
+                "input": scale_target,
+                "output": str(scaled_path),
+                "vertices_scaled": count,
+            }
+    report["input"]["sha256_after"] = _sha256_file(input_path)
+    report["input"]["unchanged"] = (
+        report["input"]["sha256_after"] == input_hash_before)
+
+    text = json.dumps(_jsonable(report), indent=2)
+    (out / "scale-report.json").write_text(text + "\n", encoding="utf-8")
+    (out / "scale-report.txt").write_text(
+        format_scale_summary(report) + "\n", encoding="utf-8")
+    return report
+
+
+def format_scale_summary(report: dict) -> str:
+    """A short human-readable summary of a scale workflow report."""
+    lines = []
+    lines.append(f"Scene: {report.get('scene') or '(unnamed)'}")
+    inp = report.get("input", {})
+    lines.append(f"Input: {inp.get('kind')} {inp.get('path')}")
+    if inp.get("render"):
+        r = inp["render"]
+        lines.append(
+            f"Rendered point map: frame {r['frame']}, "
+            f"{r['width']} x {r['height']}, coverage {r['coverage']:.1%}")
+    lines.append(f"Verdict: {report['verdict']}")
+    if report.get("scale_m_per_unit"):
+        lines.append(
+            f"Scale: {report['scale_m_per_unit']:.6g} m per unit "
+            f"(posterior std {report.get('posterior_std_log'):.4f} in "
+            "log space)")
+    else:
+        lines.append("Scale: withheld (rejected)")
+    for reason in report.get("reasons", []):
+        lines.append(f"Reason: {reason}")
+    lines.append("Rulers used:")
+    for row in report.get("rulers_used", []):
+        lines.append(
+            f"  {row['name']}: span {row['relative_span']:.6g} units, "
+            f"size {row['size_median_m']:.6g} m, implied scale "
+            f"{row['implied_scale']:.6g}, residual "
+            f"{row['residual_sigma']:+.2f} sigma")
+    for row in report.get("rulers_rejected", []):
+        lines.append(f"  rejected: {row['name']} -- {row['reason']}")
+    if report.get("leave_one_out"):
+        lines.append("Leave-one-out:")
+        for row in report["leave_one_out"]:
+            lines.append(
+                f"  without {row['removed_ruler']}: scale "
+                f"{row['scale_without_m_per_unit']:.6g} "
+                f"({row['change_percent']:+.2f} percent)")
+    for row in report.get("measurements", []):
+        m = row["measurement"]
+        flags = []
+        if m.get("suspect_outline"):
+            flags.append("suspect outline")
+        if m.get("low_coverage_support"):
+            flags.append("low coverage support")
+        if m.get("estimator"):
+            flags.append(f"estimator {m['estimator']}")
+        suffix = f" [{'; '.join(flags)}]" if flags else ""
+        lines.append(
+            f"Measurement {row['ruler']} ({row['outline']}, shrink "
+            f"{row['shrink']:.2f}): plane residual ratio "
+            f"{m.get('plane_residual_rel')}{suffix}")
+    if report.get("reference_m_per_unit"):
+        err = report.get("error_vs_reference")
+        lines.append(
+            f"Reference: {report['reference_m_per_unit']:.6g} m per unit; "
+            f"error {err:+.2%}" if err is not None else
+            f"Reference: {report['reference_m_per_unit']:.6g} m per unit "
+            "(no accepted scale to compare)")
+    scaled = report.get("scaled_ply")
+    if isinstance(scaled, dict):
+        lines.append(
+            f"Scaled PLY: {scaled['output']} "
+            f"({scaled['vertices_scaled']} vertices)")
+    elif scaled:
+        lines.append(f"Scaled PLY: {scaled}")
+    lines.append(
+        f"Input unchanged: {report.get('input', {}).get('unchanged')}")
+    return "\n".join(lines)
+
+
+def scale_main(argv=None) -> int:
+    """``splat2world-scale``: the packaged accidental-rulers workflow.
+
+    Follows the repository's post-reconstruction tool pattern (see
+    ``validate:main``): argparse, one clear error line instead of a
+    traceback for expected failures, exit 0 accepted / 2 rejected /
+    1 error.
+    """
+    parser = argparse.ArgumentParser(
+        prog="splat2world-scale",
+        description=(
+            "Metric scale for a finished reconstruction from "
+            "accidental rulers: measure ruler outlines on the "
+            "output, look their real sizes up on the free web, "
+            "solve the gated scale, and write a scale report (and, "
+            "only when accepted, a scaled PLY)."),
+    )
+    parser.add_argument("spec", help="ruler specification JSON file")
+    parser.add_argument("--out-dir", required=True, type=Path,
+                        help="folder for scale-report.json, "
+                             "scale-report.txt and the scaled PLY")
+    parser.add_argument("--cache-dir", default=None,
+                        help="lookup cache folder (query route)")
+    parser.add_argument("--offline", action="store_true",
+                        help="serve query-route lookups from the cache only")
+    parser.add_argument("--refresh", action="store_true",
+                        help="ignore cached query-route lookups")
+    args = parser.parse_args(argv)
+    try:
+        spec = load_ruler_spec(args.spec)
+        report = run_scale_workflow(
+            spec, args.out_dir, cache_dir=args.cache_dir,
+            offline=args.offline, refresh=args.refresh)
+    except (OSError, ValueError, KeyError, LookupFailure) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(format_scale_summary(report))
+    return 0 if report["verdict"] == "accepted" else 2
+
+
 
 
 def _observation_from_dict(data: dict) -> RulerObservation:
