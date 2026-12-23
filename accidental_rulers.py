@@ -1826,19 +1826,21 @@ def _warp_analysis(fit_samples, origin, normal, basis_u, basis_v,
 
 
 def _warp_aware_spans(region, origin, normal, basis_u, basis_v,
-                      outline2d, coeffs, tol, trim, edges):
+                      outline2d, coeffs, tol, trim, edges,
+                      gate_expand=WARP_GATE_EXPAND):
     """Spans of ``region`` points measured through a fitted warp.
 
     Keeps the points within ``tol`` of the fitted quadratic
     surface, flattens them to their in-plane coordinates, gates
-    them to the outline expanded by WARP_GATE_EXPAND in those
-    coordinates, and returns ``(spans, kept_count)`` with the
-    trimmed extents, or ``(None, 0)`` when too few points survive.
-    With ``edges`` given, each span is the extent along that
-    outline edge's in-plane direction (the polygon definition);
-    with ``edges=None`` the two spans are the extents along the
-    two basis axes themselves (the rectangle definition, matching
-    its planar spans).
+    them to the outline expanded by ``gate_expand`` in those
+    coordinates, and returns ``(spans, kept_count, proj)`` with
+    the trimmed extents and the gated flattened points (the
+    edge-line estimator's input), or ``(None, 0, None)`` when
+    too few points survive.  With ``edges`` given, each span is
+    the extent along that outline edge's in-plane direction
+    (the polygon definition); with ``edges=None`` the two spans
+    are the extents along the two basis axes themselves (the
+    rectangle definition, matching its planar spans).
     """
     rel = region - origin
     uv_all = np.stack([rel @ basis_u, rel @ basis_v], axis=1)
@@ -1846,15 +1848,15 @@ def _warp_aware_spans(region, origin, normal, basis_u, basis_v,
     on_surf = np.abs(w_all - _surface_value(coeffs, uv_all)) < tol
     proj = uv_all[on_surf]
     centroid = _polygon_centroid_2d(outline2d)
-    gate = centroid + (outline2d - centroid) * (1.0 + WARP_GATE_EXPAND)
+    gate = centroid + (outline2d - centroid) * (1.0 + gate_expand)
     proj = proj[_points_in_polygon(proj[:, 0], proj[:, 1], gate)]
     if len(proj) < 50:
-        return None, 0
+        return None, 0, None
     if edges is None:
         spans = [float(np.quantile(proj[:, k], 1.0 - trim)
                        - np.quantile(proj[:, k], trim))
                  for k in range(2)]
-        return spans, int(len(proj))
+        return spans, int(len(proj)), proj
     spans = []
     for i, j in edges:
         axis = outline2d[j] - outline2d[i]
@@ -1864,7 +1866,7 @@ def _warp_aware_spans(region, origin, normal, basis_u, basis_v,
         vals = proj @ (axis / length)
         spans.append(float(np.quantile(vals, 1.0 - trim)
                            - np.quantile(vals, trim)))
-    return spans, int(len(proj))
+    return spans, int(len(proj)), proj
 
 
 def rectangle_spans_from_point_map(
@@ -1876,6 +1878,7 @@ def rectangle_spans_from_point_map(
     trim: float = 0.001,
     inset: float = 0.10,
     warp_aware: bool | None = None,
+    estimator: str | None = None,
 ) -> dict:
     """Measure both spans of a rectangular planar ruler on a point map.
 
@@ -1930,6 +1933,20 @@ def rectangle_spans_from_point_map(
     the planar ones kept under ``spans_planar`` and ``warp_mode``
     set to "warp-aware".  ``warp_aware=True`` forces that mode,
     ``False`` pins the planar measurement.
+
+    Two span estimators are computed from the selected points
+    (iteration 9): the trimmed projection extents above, and the
+    edge-line estimator (:func:`_edge_line_spans`), which fits
+    each edge's position from the boundary band of the selected
+    points and takes extents over the fitted corners, so the
+    extents no longer depend on the picked corners or on the
+    outline gate's extremes.  Both are reported
+    (``span_a_trimmed`` / ``span_a_edge_line`` and the B pair);
+    ``estimator`` names the one ``span_a`` / ``span_b`` came
+    from.  The default policy reports the edge-line spans in
+    warp-aware mode (where the gate clips the trimmed extents)
+    and the trimmed spans in planar mode; ``estimator`` set to
+    "edge-line" or "trimmed" overrides the policy.
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -2002,20 +2019,45 @@ def rectangle_spans_from_point_map(
     warp_mode = "planar"
     spans_planar = None
     used_points = int(len(on_plane))
+    trimmed_a, trimmed_b = span_a, span_b
+    active_proj = np.stack([proj_a, proj_b], axis=1)
+    edge_proj = active_proj
     if warp_coeffs is not None and (
             warp_aware is True
             or (warp_aware is None and warp_info["suspect_warp"])):
-        warp_spans, warp_count = _warp_aware_spans(
+        warp_spans, warp_count, warp_proj = _warp_aware_spans(
             region, origin, normal, axis_a, axis_b, outline_uv,
             warp_coeffs, tol, trim, None)
         if warp_spans is not None:
             spans_planar = [span_a, span_b]
-            span_a, span_b = warp_spans
+            trimmed_a, trimmed_b = warp_spans
+            active_proj = warp_proj
             used_points = warp_count
             warp_mode = "warp-aware"
+            _el_spans, _el_count, edge_proj_wide = _warp_aware_spans(
+                region, origin, normal, axis_a, axis_b, outline_uv,
+                warp_coeffs, tol, trim, None,
+                gate_expand=EDGE_LINE_GATE_EXPAND)
+            if edge_proj_wide is not None:
+                edge_proj = edge_proj_wide
+    edge_line = _edge_line_spans(
+        edge_proj, outline_uv, [(1.0, 0.0), (0.0, 1.0)])
+    (span_a, span_b), estimator_name = _pick_estimator_spans(
+        estimator, warp_mode, [trimmed_a, trimmed_b], edge_line)
     result = {
         "span_a": span_a,
         "span_b": span_b,
+        "span_a_trimmed": float(trimmed_a),
+        "span_b_trimmed": float(trimmed_b),
+        "span_a_edge_line": (float(edge_line["spans"][0])
+                             if edge_line is not None else None),
+        "span_b_edge_line": (float(edge_line["spans"][1])
+                             if edge_line is not None else None),
+        "estimator": estimator_name,
+        "edge_line_corners": (edge_line["corners"].tolist()
+                              if edge_line is not None else None),
+        "edge_line_fits": (edge_line["edge_fits"]
+                           if edge_line is not None else None),
         **diagnostic,
         **warp_info,
         "warp_mode": warp_mode,
@@ -2109,11 +2151,329 @@ def _resolve_edges(edges, n):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Edge-line extent estimation (iteration 9)
+#
+# The footprint spans above are trimmed projection extents: the
+# extreme footprint points set them, after the 0.1 percent trim.
+# In warp-aware mode those points first pass the in-plane outline
+# gate (the outline expanded by WARP_GATE_EXPAND about its
+# centroid), and iteration 8 measured what that costs on the
+# full-run pipeline mesh: the gate's outline is built from corner
+# samples that sit inboard of the true edges, so the gate -- a
+# scaled copy of a slightly wrong quad -- cuts the footprint
+# extents short of the true edges, and the warp-aware solve
+# carries a consistent +9.6 percent bias against the trajectory
+# reference even though its four rulers agree with each other.
+# The planar LiDAR cases do not suffer from this (their corner
+# samples are not measurably inboard, and their trimmed extents
+# are exact to -0.02 / -0.11 percent); the gate is the accused
+# party, not the trimmed estimator itself.
+#
+# _edge_line_spans removes the extents' dependence on the picked
+# corners.  The supplied outline still defines the region, the
+# plane / surface fit, and which points belong to the ruler; but
+# each edge's *position* is fitted from the footprint points near
+# that edge, and the corners become intersections of the fitted
+# edge lines.  A span is then the extent of the fitted corners
+# along the requested edge's direction -- for a rectangle, exactly
+# the distance between the two opposite edge lines along that
+# axis.  Because the fit uses boundary points along the whole
+# edge, most of which sit well inside any reasonable gate, the
+# fitted line extrapolates the edge's position to the corners
+# the gate clipped.
+#
+# Estimator policy (measured in iteration 9, see
+# ACCIDENTAL_RULERS.md): the edge-line spans are the reported
+# spans in warp-aware mode, where the gate is in play; in planar
+# mode the trimmed extents stay the reported spans (they are the
+# validated exact ones on the LiDAR maps, and the planar point
+# set has no gate -- its known failure, foreign on-plane points
+# beyond an edge, poisons an edge's boundary band at least as
+# directly as it poisons the extents).  In warp-aware mode the
+# edge-line fit is computed on the surface-selected points
+# gated at EDGE_LINE_GATE_EXPAND (0.5), wider than the trimmed
+# extents' WARP_GATE_EXPAND (0.25): at 0.25 the near-edge band
+# itself is deleted along much of the real mesh's front and
+# hinge edges, and no estimator can recover points that are
+# not there; the line fit, unlike the trimmed extent, is not
+# set by the global extremes the wider gate admits.  Both
+# estimators' spans are always reported: ``spans_trimmed`` and
+# ``spans_edge_line`` (``span_a_trimmed`` / ``span_a_edge_line``
+# and the B pair on the rectangle route), with ``estimator``
+# naming the one the reported spans came from.
+# ``estimator="edge-line"`` or ``"trimmed"`` on any measurement
+# call overrides the policy.
+# ---------------------------------------------------------------------------
+
+EDGE_LINE_SLICES = 14
+EDGE_LINE_MIN_SLICES = 5
+EDGE_LINE_MIN_POINTS = 30
+EDGE_LINE_MAX_SLOPE = 0.5
+# In warp-aware mode the trimmed extents are computed on the
+# WARP_GATE_EXPAND gate, but the edge-line estimator is fitted
+# on a wider-gated copy of the same surface-selected points:
+# at the 0.25 gate the near-edge band itself is deleted along
+# much of the full-run mesh's front and hinge edges (measured:
+# the edge-line depth span came out *shorter* than the clipped
+# trimmed one), while the line fit -- unlike the trimmed
+# extent -- localises each edge from its band and is not set
+# by the global extremes the wider gate admits.  0.5 is the
+# width at which the full-run mesh's trimmed depth extent
+# crosses its true value; the estimator's own gate is set
+# there, and the synthetic saddle's through-hole points
+# (0.36 of the depth beyond the front edge) stay outside it.
+EDGE_LINE_GATE_EXPAND = 0.5
+
+
+def _edge_line_spans(proj, outline2d, span_axes):
+    """Estimate footprint spans from fitted edge lines.
+
+    ``proj`` is the (N, 2) array of selected footprint points in
+    the measurement plane's coordinates (the same point set the
+    trimmed extents are computed from, already flattened in
+    warp-aware mode); ``outline2d`` the (n, 2) outline in the
+    same coordinates; ``span_axes`` the directions the spans are
+    measured along (the outline edges' directions on the
+    polygon routes, matching those routes' span definition; the
+    fitted plane's basis axes on the rectangle route, matching
+    its spans -- the outline's own edge directions cannot be
+    used there, because displaced corner samples skew them
+    against the basis and the width leaks into the depth extent
+    at first order in the skew angle, measured on the frame-120
+    LiDAR case: outline-corner extent 0.222 along the side
+    edge's direction against a true depth of 0.161).  Returns a
+    dict with ``spans`` (one per axis), ``corners`` (the fitted
+    corners as an (n, 2) array) and ``edge_fits``
+    (per-outline-edge diagnostics), or ``None`` when any
+    outline edge cannot be fitted -- the estimator is
+    all-or-nothing, because every span is an extent over all
+    fitted corners, and a silently substituted outline corner
+    would reintroduce exactly the corner dependence this
+    estimator removes.
+
+    Formulation.  For each outline edge, take the footprint
+    points in the slab along the edge (their coordinate along
+    the edge within the edge's extent, widened slightly),
+    restrict to the band near the edge (the top quartile of the
+    signed distances across the edge within the slab), and
+    slice the band into ``EDGE_LINE_SLICES`` bins over the
+    central 90 percent of the band's own extent along the edge.
+    In each bin, estimate the edge's position across the edge
+    from the outermost points: samples of a surface that ends
+    at a boundary under-report the boundary, the largest by
+    about one top gap, so the estimate is the largest signed
+    distance plus half the gap to the second largest -- the
+    midpoint of the interval the boundary must lie in for a
+    regular sampling lattice, and within half a top gap of the
+    boundary for uniform random samples.  Fit a robust straight
+    line to the per-bin estimates along the edge (a symmetric
+    MAD-trimmed round, then asymmetric envelope rounds --
+    below).  Adjacent fitted lines intersect at the fitted
+    corners.
+
+    The line fit is deliberately asymmetric after its first
+    round: a gate (or any outline-based selection) that cuts
+    into the footprint truncates the affected bins' estimates
+    *below* the true edge line, never above it, so the final
+    rounds refit on the bins with the largest residuals -- the
+    least truncated ones -- rather than averaging cut and
+    uncut bins into a line that sits inside the object
+    (measured on the full-run pipeline mesh: the symmetric fit
+    put the fitted front and hinge lines at a 15.9-unit depth
+    extent, where the true span is 19.0 units and the
+    widest-gated trimmed extent reaches 19.6).  Foreign points
+    beyond an edge bias bins the other way, and the same
+    selection prefers them; that is the accepted trade in
+    warp-aware mode, where the surface selection has already
+    removed most foreign points, and it is why the trimmed
+    extents -- which make the opposite trade -- stay the
+    reported spans in planar mode.
+
+    The bins are anchored to the band points' own extent along
+    the edge, not to the outline's: the outline's corner samples
+    can sit a measurable distance from the footprint in the
+    measurement plane (iteration 4's displaced corner
+    projections), which shifts an outline edge's line and slab
+    but not its direction, and the fitted offset absorbs the
+    shift.  Points are *not* assigned to their nearest outline
+    edge -- under a displaced outline that assignment starves
+    the short edges (measured on the contaminated synthetic
+    rectangle: one edge received 98 of 5,848 points and the
+    estimator had to decline).  A fitted edge whose slope
+    against the outline direction exceeds
+    ``EDGE_LINE_MAX_SLOPE`` is not an edge line at all -- the
+    fit has tracked a different surface -- and the estimator
+    declines rather than report it.
+
+    Failure assumptions, stated plainly: the object's edges are
+    straight in the measurement plane (a curved or chamfered
+    edge is fitted as its chord); the footprint points reach
+    the true edge along most of each edge's central length (an
+    edge occluded or missing along most of its length leaves
+    too few usable bins and the estimator declines, returning
+    None); foreign points lying on the fitted surface just
+    beyond an edge, if dense along the whole edge, would pull
+    that edge's line outward -- the outline and the surface
+    selection are the only defences, as everywhere in the
+    footprint method, and sparse foreign points are trimmed by
+    the robust fit.
+    """
+    proj = np.asarray(proj, dtype=float)
+    outline = np.asarray(outline2d, dtype=float)
+    n = len(outline)
+    if len(proj) < EDGE_LINE_MIN_POINTS or n < 3:
+        return None
+    centroid = _polygon_centroid_2d(outline)
+    lines = []
+    edge_fits = []
+    for e in range(n):
+        a = outline[e]
+        b = outline[(e + 1) % n]
+        ab = b - a
+        length = float(np.linalg.norm(ab))
+        if length <= 0:
+            return None
+        d = ab / length
+        nrm = np.array([d[1], -d[0]])
+        if float(nrm @ (0.5 * (a + b) - centroid)) < 0:
+            nrm = -nrm
+        t = (proj - a) @ d
+        s = (proj - a) @ nrm
+        keep = (t >= -0.05 * length) & (t <= 1.05 * length)
+        t, s = t[keep], s[keep]
+        if len(t) < EDGE_LINE_MIN_POINTS:
+            return None
+        band = s >= float(np.quantile(s, 0.75))
+        t_b, s_b = t[band], s[band]
+        if len(t_b) < EDGE_LINE_MIN_POINTS:
+            return None
+        t_lo = float(np.quantile(t_b, 0.02))
+        t_hi = float(np.quantile(t_b, 0.98))
+        if t_hi - t_lo < 0.3 * length:
+            return None
+        mid = 0.5 * (t_lo + t_hi)
+        half = 0.45 * (t_hi - t_lo)
+        bounds = np.linspace(mid - half, mid + half,
+                             EDGE_LINE_SLICES + 1)
+        est_t, est_s = [], []
+        for k in range(EDGE_LINE_SLICES):
+            lo_b, hi_b = bounds[k], bounds[k + 1]
+            if k == EDGE_LINE_SLICES - 1:
+                m = (t_b >= lo_b) & (t_b <= hi_b)
+            else:
+                m = (t_b >= lo_b) & (t_b < hi_b)
+            ss = np.sort(s_b[m])[::-1]
+            if len(ss) < 3:
+                continue
+            est_t.append(0.5 * (lo_b + hi_b))
+            est_s.append(float(ss[0] + 0.5 * (ss[0] - ss[1])))
+        if len(est_t) < EDGE_LINE_MIN_SLICES:
+            return None
+        est_t = np.array(est_t)
+        est_s = np.array(est_s)
+        # Round 1: symmetric fit with a MAD trim, which removes
+        # wild bins in both directions.  Rounds 2-3: refit on the
+        # bins with the largest residuals -- gate-truncated bins
+        # sit below the true edge line, so the least-truncated
+        # bins are the top ones (see the docstring).
+        alpha = beta = 0.0
+        tt_, ss_ = est_t, est_s
+        design = np.stack([np.ones_like(tt_), tt_], axis=1)
+        sol, *_ = np.linalg.lstsq(design, ss_, rcond=None)
+        alpha, beta = float(sol[0]), float(sol[1])
+        resid = ss_ - (alpha + beta * tt_)
+        mad = (float(np.median(np.abs(resid - np.median(resid))))
+               * 1.4826)
+        keep_r = np.abs(resid) < max(3.0 * mad, 1e-12)
+        if (int(keep_r.sum()) >= EDGE_LINE_MIN_SLICES
+                and not bool(keep_r.all())):
+            tt_, ss_ = tt_[keep_r], ss_[keep_r]
+        for _ in range(2):
+            design = np.stack([np.ones_like(tt_), tt_], axis=1)
+            sol, *_ = np.linalg.lstsq(design, ss_, rcond=None)
+            alpha, beta = float(sol[0]), float(sol[1])
+            resid_all = est_s - (alpha + beta * est_t)
+            keep_n = max(EDGE_LINE_MIN_SLICES,
+                         int(np.ceil(0.55 * len(est_t))))
+            order = np.argsort(resid_all)[::-1][:keep_n]
+            new_t, new_s = est_t[order], est_s[order]
+            if len(new_t) == len(tt_) and bool(
+                    (np.sort(new_t) == np.sort(tt_)).all()):
+                tt_, ss_ = new_t, new_s
+                break
+            tt_, ss_ = new_t, new_s
+        if abs(beta) > EDGE_LINE_MAX_SLOPE:
+            return None
+        direction = d + beta * nrm
+        line_n = np.array([direction[1], -direction[0]])
+        if float(line_n @ nrm) < 0:
+            line_n = -line_n
+        line_k = float(line_n @ (a + alpha * nrm))
+        lines.append((line_n, line_k))
+        edge_fits.append({
+            "edge": [int(e), int((e + 1) % n)],
+            "offset": alpha,
+            "slope": beta,
+            "slices_used": int(len(tt_)),
+            "points": int(len(t)),
+        })
+    corners_fit = []
+    for i in range(n):
+        m1, k1 = lines[i - 1]
+        m2, k2 = lines[i]
+        mat = np.stack([m1, m2])
+        det = float(np.linalg.det(mat))
+        scale = float(np.linalg.norm(m1) * np.linalg.norm(m2))
+        if scale <= 0 or abs(det) < 1e-6 * scale:
+            return None
+        corners_fit.append(np.linalg.solve(mat, np.array([k1, k2])))
+    corners_fit = np.array(corners_fit)
+    spans = []
+    for axis in span_axes:
+        axis = np.asarray(axis, dtype=float)
+        norm = float(np.linalg.norm(axis))
+        if norm <= 0:
+            return None
+        vals = corners_fit @ (axis / norm)
+        spans.append(float(vals.max() - vals.min()))
+    return {"spans": spans, "corners": corners_fit,
+            "edge_fits": edge_fits}
+
+
+def _pick_estimator_spans(estimator, warp_mode, trimmed, edge_line):
+    """Choose the reported spans between the two estimators.
+
+    Returns ``(spans, estimator_name)``.  An explicit
+    ``estimator`` ("edge-line" or "trimmed") wins; the default
+    policy (``None``) reports the edge-line spans in warp-aware
+    mode -- where the outline gate clips the trimmed extents
+    (iteration 8's +9.6 percent bias) -- and the trimmed spans
+    in planar mode, where they are the validated ones.  When
+    the edge-line estimator declines (returns None), the
+    trimmed spans are reported either way.
+    """
+    if estimator is not None and estimator not in ("edge-line",
+                                                   "trimmed"):
+        raise ValueError(
+            f"unknown estimator {estimator!r}: "
+            "expected 'edge-line' or 'trimmed'")
+    if estimator == "trimmed":
+        return trimmed, "trimmed"
+    if estimator == "edge-line":
+        if edge_line is not None:
+            return edge_line["spans"], "edge-line"
+        return trimmed, "trimmed"
+    if warp_mode == "warp-aware" and edge_line is not None:
+        return edge_line["spans"], "edge-line"
+    return trimmed, "trimmed"
+
+
 def _footprint_core(region_points, outline2d, origin, normal, basis_u,
                     basis_v, *, tol, trim, expand, edges,
                     pre_filtered=False, residual_std=None,
                     fit_distances=None, fit_samples=None,
-                    warp_aware=None):
+                    warp_aware=None, estimator=None):
     """Shared footprint measurement on candidate points.
 
     Keeps the points that lie within ``tol`` of the fitted plane and
@@ -2167,19 +2527,42 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
     warp_mode = "planar"
     spans_planar = None
     used_points = int(len(proj))
+    trimmed = spans
+    active_proj = proj
+    edge_proj = proj
     if warp_coeffs is not None and (
             warp_aware is True
             or (warp_aware is None and warp_info["suspect_warp"])):
-        warp_spans, warp_count = _warp_aware_spans(
+        warp_spans, warp_count, warp_proj = _warp_aware_spans(
             region, origin, normal, basis_u, basis_v, outline2d,
             warp_coeffs, tol, trim, edges)
         if warp_spans is not None:
             spans_planar = spans
-            spans = warp_spans
+            trimmed = warp_spans
+            active_proj = warp_proj
             used_points = warp_count
             warp_mode = "warp-aware"
+            _el_spans, _el_count, edge_proj_wide = _warp_aware_spans(
+                region, origin, normal, basis_u, basis_v, outline2d,
+                warp_coeffs, tol, trim, edges,
+                gate_expand=EDGE_LINE_GATE_EXPAND)
+            if edge_proj_wide is not None:
+                edge_proj = edge_proj_wide
+    edge_line = _edge_line_spans(
+        edge_proj, outline2d,
+        [outline2d[j] - outline2d[i] for i, j in edges])
+    spans, estimator_name = _pick_estimator_spans(
+        estimator, warp_mode, trimmed, edge_line)
     result = {
         "spans": spans,
+        "spans_trimmed": trimmed,
+        "spans_edge_line": (edge_line["spans"]
+                            if edge_line is not None else None),
+        "estimator": estimator_name,
+        "edge_line_corners": (edge_line["corners"].tolist()
+                              if edge_line is not None else None),
+        "edge_line_fits": (edge_line["edge_fits"]
+                           if edge_line is not None else None),
         "edges": [list(e) for e in edges],
         "span_a": spans[0],
         "span_b": spans[1] if len(spans) > 1 else None,
@@ -2207,6 +2590,7 @@ def polygon_spans_from_point_map(
     inset: float = 0.10,
     edges=None,
     warp_aware: bool | None = None,
+    estimator: str | None = None,
 ) -> dict:
     """Measure per-edge spans of a planar polygonal ruler on a point map.
 
@@ -2220,7 +2604,12 @@ def polygon_spans_from_point_map(
 
     Returns the footprint core's dict plus ``raw_edges`` (the
     corner-to-corner chord lengths, for comparison) and
-    ``plane_residual_std``.
+    ``plane_residual_std``.  The core's dict carries both span
+    estimators (``spans_trimmed`` and ``spans_edge_line``) and
+    ``estimator``, the one the reported ``spans`` came from --
+    see :func:`_edge_line_spans` for the policy; the
+    ``estimator`` argument ("edge-line" or "trimmed") overrides
+    it.
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -2283,7 +2672,8 @@ def polygon_spans_from_point_map(
                              expand=expand, edges=edge_list,
                              pre_filtered=True, residual_std=residual_std,
                              fit_distances=fit_distances,
-                             fit_samples=samples, warp_aware=warp_aware)
+                             fit_samples=samples, warp_aware=warp_aware,
+                             estimator=estimator)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
     return result
@@ -2299,6 +2689,7 @@ def polygon_spans_from_points(
     fit_radius_frac: float = 0.30,
     edges=None,
     warp_aware: bool | None = None,
+    estimator: str | None = None,
 ) -> dict:
     """Measure per-edge spans of a planar polygonal ruler in a point cloud.
 
@@ -2314,7 +2705,9 @@ def polygon_spans_from_points(
 
     Returns the footprint core's dict plus ``raw_edges`` (the
     corner-to-corner chord lengths, for comparison) and
-    ``plane_residual_std``.
+    ``plane_residual_std``.  Both span estimators are reported
+    (``spans_trimmed`` / ``spans_edge_line`` / ``estimator``),
+    as in :func:`polygon_spans_from_point_map`.
     """
     pts = np.asarray(points, dtype=float)
     if pts.ndim != 2 or pts.shape[1] != 3:
@@ -2369,7 +2762,8 @@ def polygon_spans_from_points(
                              basis_v, tol=tol, trim=trim, expand=expand,
                              edges=edge_list, residual_std=residual_std,
                              fit_distances=fit_distances,
-                             fit_samples=fit_set, warp_aware=warp_aware)
+                             fit_samples=fit_set, warp_aware=warp_aware,
+                             estimator=estimator)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
     return result

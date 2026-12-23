@@ -411,6 +411,18 @@ pipeline case measuring the full-run mesh in the default auto
 mode, asserting the warp-aware outcome described in the final
 section.
 
+Iteration 9 adds: unit tests for the edge-line span estimator
+-- reported alongside the trimmed extents in planar mode,
+default (and overridable) in warp-aware mode, declining
+cleanly (reported spans fall back to the trimmed extents)
+when an edge's fitted line fails its sanity guard, and
+recovering a known rectangle's extents from an outline whose
+corners are displaced well inboard -- and estimator
+assertions in the full-run warp-aware pipeline case, whose
+accepted scale moves from +9.6 percent (trimmed extents) to
+-3.0 percent (edge-line spans) against the trajectory
+reference.
+
 ## Example run: a real scene (iteration 3)
 
 Scene: frame 250 of a real LiDAR capture held outside the
@@ -910,3 +922,133 @@ What the warp-aware mode buys is a measurement whose rulers
 agree with each other on a warped reconstruction, and a
 diagnostic that says *why* a deck like this one should not be
 read as planar.
+
+## Edge-line span estimation (iteration 9)
+
+Iteration 8 named its own bias: the warp-aware spans are
+trimmed projection extents of the points that survive an
+in-plane outline gate, and on the full-run mesh the gate
+clips both spans against an outline whose corner samples sit
+inboard of the true edges -- a consistent +9.6 percent bias
+in the accepted scale. Iteration 9 adds a second estimator
+whose extents do not come from the gate's surviving extremes
+at all: each edge's position is fitted as a line, and the
+spans are extents over the intersections of adjacent fitted
+lines, so the picked corners stop being inputs to the extent.
+
+Formulation. For each outline edge, the selected points in a
+slab around the edge (along-edge coordinate within a small
+margin of the edge's own segment) are binned along the edge;
+the band is the slab's top quartile of signed distances
+toward the edge. Each bin contributes one edge estimate: the
+midpoint between its outermost point and its second-outermost
+(the midpoint corrects the one-sided bias of a maximum over
+discrete samples). A first fit is a symmetric (total least
+squares) line through the bin estimates, MAD-trimmed; two
+envelope rounds then refit on the bins whose estimates sit in
+the top part of the residual range, because gate-truncated
+bins sit *below* the true line and drag a symmetric fit
+inside with them. The estimate declines -- all-or-nothing,
+never a partial set of spans -- when an edge has too few
+usable bins, when a fitted line's slope against its outline
+direction exceeds 0.5 (the fit is tracking something else),
+or when adjacent fitted lines are near-parallel. Corners are
+the fitted lines' intersections; a span is the fitted
+corners' extent along the span axis the route already uses
+(the fitted plane's basis axes for the rectangle route, the
+outline edge directions for the polygon route -- the same
+definitions the trimmed extents use, so the two estimators
+are comparable field by field). In warp-aware mode the fit
+runs on a second, wider-gated copy of the surface-selected
+points (outline expanded by 0.5 instead of 0.25): the
+envelope rounds can absorb only bounded truncation, so the
+fit is given more of the band to work with; the trimmed
+extents keep the 0.25 gate. The estimator's assumptions,
+stated plainly: the true edge is straight in the measurement
+coordinates; some bins along each edge are untruncated; and
+points beyond the true edge are rare. The second and third
+assumptions both fail in measured cases below, and the
+estimator's behaviour there is part of the record.
+
+Why the gate is only half the story. Sweeping the warp gate
+on the full-run mesh (trimmed extents throughout): at gate
+0.25 the implied-scale centre is +10.8 percent against the
+trajectory reference; at 0.5 it is +3.5 percent; at 0.8 it is
+-3.3 percent, as foreign points take over. The depth span
+crosses its reference-implied value (about 19.0 units) near
+gate 0.5. The width span, about 25.4 units, barely moves at
+any gate width -- its shortfall is not gate-caused; it is a
+property of flattening this twisted deck's points onto the
+fitted plane, and neither estimator removes it. The
+edge-line result below should be read with that split in
+mind: the depth recovery is the gate fix working; the width
+carries a remaining, separately-caused bias.
+
+The comparison (percent errors are span errors against the
+known size unless a case is stated in implied scales; in
+planar cases the trimmed spans are the reported ones and the
+edge-line spans ride alongside):
+
+| case | trimmed extents | edge-line |
+| --- | --- | --- |
+| synthetic clean rectangle | -0.1 / +0.6 | +1.3 / +1.9 |
+| synthetic contaminated rectangle | -2.3 / -3.1 | -1.2 / -2.1 |
+| synthetic saddle, warp-aware | -2.4 / -3.4 | -2.0 / -2.5 |
+| LiDAR frame 250 (planar) | -0.04 / +0.07 | +1.0 / +1.1 |
+| LiDAR frame 120 (planar) | +2.1 / -1.9 | +9.8 / +8.3 |
+| 98-frame mesh (planar), implied centre / spread | -2.4 percent / 1.14 | -8.4 percent / 1.28 |
+| full-run mesh (warp-aware), implied centre / spread | +10.8 percent / 1.11 | -3.5 percent / 1.09 |
+| full-run mesh, accepted solve | +9.6 percent | -3.0 percent |
+
+On the target case the edge-line spans (rectangle 27.16 /
+20.65 units; polygon 28.13 / 20.65 / 25.62 / 19.17) keep all
+four rulers retained, tighten the implied-scale spread
+slightly (max/min 1.086 against the trimmed 1.106), and move
+the accepted scale from +9.6 to -3.0 percent against the
+trajectory reference -- inside the 5 percent the iteration
+aimed for. The two depth rulers now imply the lowest scales
+(0.0107-0.0111 metres per unit) and the widths the highest
+(0.0115-0.0116); the residual -3 percent is their average,
+with the width side carrying the unexplained flattening
+shortfall described above.
+
+Policy: the edge-line spans are the reported estimator in
+warp-aware mode only. In planar mode the trimmed extents are
+exact on the validated point-map cases (the LiDAR frames
+solve to -0.02 and -0.11 percent) and make the safer trade
+there: they are set by the bulk of the points, while an
+edge-line fit is set by the outermost band, which on planar
+maps is exactly where neighbouring surfaces and beyond-edge
+points live -- frame 120 has genuine deck points beyond its
+outline's front edge (the outline is misregistered there, not
+the points foreign), and its edge-line spans err +9.8 / +8.3
+percent against the trimmed +2.1 / -1.9. The 98-frame mesh's
+lumpy deck makes the same point (spread 1.28 against 1.14).
+The envelope rounds also carry a small positive bias, about
+1-2 percent, on untruncated data -- visible in the clean
+synthetic cases, where the trimmed extents are better. Both
+estimators are always computed and reported (`spans_trimmed`
+/ `spans_edge_line`, `span_a_trimmed` / `span_a_edge_line`
+and the `edge_line` counterparts, with `estimator` naming
+the reported one and `edge_line_corners` / `edge_line_fits`
+carrying the fit detail); the `estimator` parameter on the
+library functions and the three MCP measure tools overrides
+the policy, and when the edge-line fit declines the reported
+spans fall back to the trimmed extents.
+
+Shortfalls, plainly. The estimator declines on the
+contaminated octagon (a short diagonal edge's fit exceeds
+the slope guard) and on the full-run mesh's planar point
+set; in both cases the trimmed spans are reported, which is
+the designed behaviour, but the estimator is not a universal
+replacement. On a synthetic gate analogue where the gate
+deletes an entire edge band (outline shifted so one side's
+points are cut wholesale), the edge-line spans recover
+nothing the trimmed extents lose (width -8.7 percent for
+both): the fit needs surviving untruncated bins along each
+edge. The L-shape's left-edge axis extent errs +7.3 percent
+edge-line against -2.4 trimmed. And the full-run width
+shortfall -- about 5 percent at every gate width -- is
+untouched by either estimator; its cause sits in the
+flattening projection, not the extent rule, and it is now
+the largest single term in that case's error budget.

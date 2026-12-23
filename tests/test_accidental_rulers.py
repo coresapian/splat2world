@@ -902,6 +902,130 @@ def test_warp_aware_forced_on_clean_map_matches_planar():
     assert forced["span_b"] == pytest.approx(planar["span_b"], rel=0.02)
 
 
+# ---------------------------------------------------------------------------
+# Edge-line extent estimation (iteration 9)
+#
+# A second span estimator alongside the trimmed projection
+# extents: each outline edge's position is fitted from the
+# boundary band of the selected footprint points (per-bin
+# midpoint estimates along the edge, a MAD-trimmed fit, then
+# envelope rounds that refit on the least-truncated bins), the
+# corners become intersections of the fitted lines, and a span
+# is the fitted corners' extent along the span axis.  It exists
+# because the warp-aware trimmed extents are set by points that
+# survive the in-plane outline gate, and on the full-run
+# pipeline mesh that gate truncates both spans (iteration 8's
+# +9.6 percent bias).  Policy, from the iteration-9 comparison
+# (ACCIDENTAL_RULERS.md): edge-line is the reported estimator
+# in warp-aware mode only; in planar mode the trimmed extents
+# stay reported and the edge-line spans ride alongside.
+# ---------------------------------------------------------------------------
+
+
+def test_edge_line_spans_reported_alongside_planar():
+    # Planar mode: the trimmed extents stay the reported spans
+    # and the edge-line spans are reported alongside.  On the
+    # clean and contaminated maps both estimators land within
+    # their measured tolerances of the truth (the edge-line
+    # envelope rounds carry a small positive bias, ~1-2 percent,
+    # on untruncated data).
+    for contaminate, tol in ((False, 0.025), (True, 0.04)):
+        point_map, corners, width, depth = _synthetic_rectangle_map(
+            contaminate)
+        result = ar.rectangle_spans_from_point_map(point_map, corners)
+        assert result["estimator"] == "trimmed"
+        assert result["span_a"] == result["span_a_trimmed"]
+        assert result["span_b"] == result["span_b_trimmed"]
+        assert result["span_a_edge_line"] == pytest.approx(width, rel=tol)
+        assert result["span_b_edge_line"] == pytest.approx(depth, rel=tol)
+        assert result["edge_line_corners"] is not None
+        assert len(result["edge_line_fits"]) == 4
+
+
+def test_edge_line_estimator_override():
+    point_map, corners, width, depth = _synthetic_rectangle_map(False)
+    forced = ar.rectangle_spans_from_point_map(
+        point_map, corners, estimator="edge-line")
+    assert forced["estimator"] == "edge-line"
+    assert forced["span_a"] == forced["span_a_edge_line"]
+    assert forced["span_b"] == forced["span_b_edge_line"]
+    with pytest.raises(ValueError):
+        ar.rectangle_spans_from_point_map(
+            point_map, corners, estimator="bogus")
+
+
+def test_edge_line_is_default_in_warp_aware_mode():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    auto = ar.rectangle_spans_from_point_map(point_map, corners)
+    assert auto["warp_mode"] == "warp-aware"
+    assert auto["estimator"] == "edge-line"
+    assert auto["span_a"] == auto["span_a_edge_line"]
+    assert auto["span_b"] == auto["span_b_edge_line"]
+    assert auto["span_a"] == pytest.approx(width, rel=0.05)
+    assert auto["span_b"] == pytest.approx(depth, rel=0.05)
+    # The trimmed warp-aware spans stay available, and pinning
+    # the estimator reports them instead.
+    pinned = ar.rectangle_spans_from_point_map(
+        point_map, corners, estimator="trimmed")
+    assert pinned["estimator"] == "trimmed"
+    assert pinned["warp_mode"] == "warp-aware"
+    assert pinned["span_b"] == pinned["span_b_trimmed"]
+    assert pinned["spans_planar"] == auto["spans_planar"]
+
+
+def test_edge_line_polygon_fields_octagon_and_l_shape():
+    point_map, corners = _synthetic_polygon_map(OCTAGON, False)
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    assert result["estimator"] == "trimmed"
+    assert result["spans"] == result["spans_trimmed"]
+    assert result["spans_edge_line"][0] == pytest.approx(0.40, rel=0.025)
+    assert result["spans_edge_line"][2] == pytest.approx(0.26, rel=0.025)
+    point_map, corners = _synthetic_polygon_map(L_SHAPE, True)
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    # The bottom edge's axis extent is recovered well; the left
+    # edge's axis extent is the estimator's weak span on this
+    # shape (measured +7 percent, against the trimmed -2.4) --
+    # pinned loose so a further regression shows, not hidden.
+    assert result["spans_edge_line"][0] == pytest.approx(0.30, rel=0.04)
+    assert result["spans_edge_line"][5] == pytest.approx(0.30, rel=0.09)
+
+
+def test_edge_line_declines_cleanly_on_contaminated_octagon():
+    # The contaminated octagon's short diagonal edges fit lines
+    # whose slope against the outline direction exceeds the
+    # sanity guard, so the estimator declines (spans_edge_line
+    # is None) and the reported spans fall back to the trimmed
+    # extents instead of shipping a tracked-wrong-surface line.
+    point_map, corners = _synthetic_polygon_map(OCTAGON, True)
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    assert result["spans_edge_line"] is None
+    assert result["edge_line_corners"] is None
+    assert result["estimator"] == "trimmed"
+    assert result["spans"] == result["spans_trimmed"]
+
+
+def test_edge_line_spans_do_not_depend_on_corners():
+    # The estimator's reason to exist, directly: on a dense grid
+    # over a known rectangle, with two outline corners displaced
+    # well inboard (a bad pick), the fitted edge lines still
+    # recover the true extents, where the outline corners' own
+    # extent is off by percent.
+    gx, gy = np.meshgrid(np.linspace(-0.20, 0.20, 161),
+                         np.linspace(-0.13, 0.13, 105))
+    pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    outline = np.array([[-0.20, -0.13], [0.20, -0.13],
+                        [0.20, 0.13], [-0.20, 0.13]])
+    outline[1] = outline[1] * 0.94
+    outline[2] = outline[2] * 0.78
+    result = ar._edge_line_spans(pts, outline, [(1.0, 0.0), (0.0, 1.0)])
+    assert result is not None
+    assert result["spans"][0] == pytest.approx(0.40, rel=0.015)
+    assert result["spans"][1] == pytest.approx(0.26, rel=0.015)
+    corner_extent = outline[:, 0].max() - outline[:, 0].min()
+    assert abs(corner_extent / 0.40 - 1) > 2 * abs(
+        result["spans"][0] / 0.40 - 1)
+
+
 def test_load_ply_points_roundtrip(tmp_path):
     verts = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0],
                       [-0.5, 0.25, 100.0], [7.0, -8.0, 9.0]])
