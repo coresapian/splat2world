@@ -48,6 +48,14 @@ Data locations default to the local mirror of the run outputs and
 the capture store; every path can be overridden by environment
 variable.  The test skips -- never fakes -- when the capture, the
 pipeline output, or the live web is unavailable.
+
+Iteration 7 adds a second case below: the same capture run through
+the orchestrator with the full frame set (all 490 frames) and the
+documented full-run training count (30,000 iterations).  More
+reconstruction effort did not make the laptop more measurable --
+the full run's deck is coherently twisted where the 98-frame deck
+is merely lumpy -- and the case records that outcome with the same
+protocol rather than replacing this one.
 """
 
 import asyncio
@@ -473,5 +481,229 @@ def test_pipeline_lidar_capture_macbook_scale(tmp_path):
         "error_vs_reference": scale / reference - 1.0,
     }
     (tmp_path / "lidar_pipeline_scale_report.json").write_text(
+        json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Iteration 7: the full-frame, full-iteration run of the same capture.
+# ---------------------------------------------------------------------------
+
+FULL_PLY = (
+    "/Volumes/Work-Code/NonCode/data/splat2world-run/"
+    "lidar-desk-rulers-full/output/geometry/high_quality_mesh.ply"
+)
+FULL_SPARSE = (
+    "/Volumes/Work-Code/NonCode/data/splat2world-run/"
+    "lidar-desk-rulers-full/work/scene_undistorted/sparse/0"
+)
+FULL_OBJECT_NAME = "MacBook Pro 14-inch (lidar pipeline, full run)"
+# Laptop base corners in the full run's rendered point map
+# (1938 x 1447, its undistorted camera), picked by an agent viewing
+# the rendered depth and the frame photograph, same perimeter order
+# as the 98-frame case: hinge edge first (the width), then the
+# front edge (the depth).  The first picks overshot the deck onto
+# the desk mat at the back and front edges; these hug the deck as
+# rendered, which the footprint method requires (its documentation
+# names the outline as the only guard against a coplanar
+# neighbouring surface).
+FULL_QUAD = [[458, 988], [420, 470], [752, 338], [872, 898]]
+
+
+def test_pipeline_lidar_capture_macbook_scale_full_run(tmp_path):
+    """The stronger reconstruction of the same capture (iteration 7).
+
+    All 490 frames of the capture and 30,000 training iterations
+    (the documented full-run count), orchestrator as-is, otherwise
+    the identical protocol to the 98-frame case.  The run finished
+    with exit code 0 in 27,077 seconds -- the COLMAP mapper took
+    25,218 of them, against 471 for 98 frames -- registered all
+    490 images, and produced a mesh of 918,143 vertices and
+    1,616,236 faces (against 300,657 / 531,868).
+
+    The stronger mesh is the *less* measurable one.  Its outline
+    needs no shrink (the back-edge corner patches are over 90
+    percent valid, where the 98-frame mesh's hinge corner patch was
+    entirely invalid), and its plane residual ratio is the same
+    0.06, but the deck is coherently twisted: signed distances to
+    the fitted plane run from -3.5 to +2.3 units across the depth
+    axis with the gradient flipping sign along the width (a saddle,
+    sampled on a grid over the outline), where the 98-frame deck's
+    lumpiness has no such structure.  The footprint therefore
+    over-measures both depth spans by about a third (implied scales
+    0.00834 / 0.00815 against the width rulers' 0.01126 / 0.01208),
+    the four implied scales spread over +-20 percent (98-frame:
+    +-7), and the solver reaches its accepted scale -- 0.011579
+    metres per unit, -0.52 percent against this model's trajectory
+    reference of 0.011639 -- only by rejecting both depth rulers as
+    outliers (+4.73 and +4.16 sigma).  The trajectory reference's
+    own cross-check spread is also wider here (trimmed similarity
+    alignment 0.01208 against the median's 0.01164, about 4
+    percent, against 1.5 percent for the 98-frame model), so the
+    tolerance stays at the 98-frame case's 10 percent: five times
+    the frames and four times the iterations bought a denser mesh
+    and a weaker claim, and reconstruction effort is not the
+    limiting factor for this capture.  The assertions below pin
+    exactly that outcome -- acceptance on the two width rulers,
+    both depth rulers rejected by name -- so a future reconstruction
+    that untwists the deck visibly changes this test.
+    """
+    ply_path = os.environ.get(
+        "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
+    sparse_dir = os.environ.get(
+        "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_SPARSE", FULL_SPARSE)
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(ply_path) or not os.path.exists(
+            os.path.join(sparse_dir, "cameras.bin")):
+        pytest.skip("full-run pipeline output not present on this machine")
+
+    with open(ply_path, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).hexdigest()
+
+    reference, n_frames = _trajectory_reference(sparse_dir, CAPTURE_DIR)
+    # Sanity band covering both trajectory estimates for this model
+    # (median pairwise 0.01164, trimmed similarity alignment 0.01208).
+    assert 0.0110 < reference < 0.0125
+    assert n_frames == 490
+
+    cameras = _read_cameras(os.path.join(sparse_dir, "cameras.bin"))
+    images = _read_images(os.path.join(sparse_dir, "images.bin"))
+    qvec, tvec, cam_id = images[FRAME_NAME]
+    _, width, height, params = cameras[cam_id]
+    verts, faces = _load_mesh(ply_path)
+    point_map = _render_point_map(verts, faces, qvec, tvec, params,
+                                  width, height)
+    map_path = tmp_path / "pipeline_full_point_map.npy"
+    np.save(map_path, point_map)
+    store = tmp_path / "store"
+
+    async def plan(session):
+        out = {}
+        quad0 = np.array(FULL_QUAD, dtype=float)
+        centroid = quad0.mean(axis=0)
+        rect = None
+        for step in range(0, 11):
+            shrink = step / 100.0
+            quad = (quad0 + (centroid - quad0) * shrink)
+            quad = np.round(quad).astype(int).tolist()
+            try:
+                rect = await _call(session, "ruler_measure_rectangle", {
+                    "point_map_path": str(map_path), "corners": quad,
+                })
+            except Exception:
+                continue
+            out["shrink"] = shrink
+            out["quad"] = quad
+            break
+        if rect is None:
+            out["rect"] = None
+            return out
+        out["rect"] = rect
+        out["poly"] = await _call(session, "ruler_measure_polygon", {
+            "point_map_path": str(map_path), "corners": out["quad"],
+        })
+        page = await _call(session, "ruler_fetch_page", {
+            "url": WIKIPEDIA_URL, "max_chars": 400000,
+        })
+        for dimension, target in (("width", PAGE_WIDTH_14IN),
+                                  ("depth", PAGE_DEPTH_14IN)):
+            ext = await _call(session, "ruler_extract_dimensions", {
+                "text": page["text"], "url": WIKIPEDIA_URL,
+                "dimension": dimension,
+            })
+            chosen = [
+                m["value_m"] for m in ext["mentions"]
+                if abs(m["value_m"] - target) / target < 0.006
+            ]
+            out[f"{dimension}_chosen"] = chosen
+            for value in chosen:
+                await _call(session, "ruler_record_evidence", {
+                    "object_name": FULL_OBJECT_NAME,
+                    "dimension": dimension, "value_m": value,
+                    "source_url": WIKIPEDIA_URL,
+                    "note": "live MCP workflow, full-run pipeline "
+                            "reconstruction of the LiDAR capture "
+                            "(iteration 7)",
+                })
+        poly = out["poly"]["spans"]
+        observations = [
+            {"name": "laptop width (rectangle footprint)",
+             "object": FULL_OBJECT_NAME, "dimension": "width",
+             "relative_span": rect["span_a"],
+             "span_rel_uncertainty": 0.05},
+            {"name": "laptop depth (rectangle footprint)",
+             "object": FULL_OBJECT_NAME, "dimension": "depth",
+             "relative_span": rect["span_b"],
+             "span_rel_uncertainty": 0.06},
+            {"name": "laptop width (polygon footprint)",
+             "object": FULL_OBJECT_NAME, "dimension": "width",
+             "relative_span": float(np.mean([poly[0], poly[2]])),
+             "span_rel_uncertainty": 0.06},
+            {"name": "laptop depth (polygon footprint)",
+             "object": FULL_OBJECT_NAME, "dimension": "depth",
+             "relative_span": float(np.mean([poly[1], poly[3]])),
+             "span_rel_uncertainty": 0.08},
+        ]
+        out["observations"] = observations
+        out["solve"] = await _call(session, "ruler_solve_scale", {
+            "observations": observations,
+        })
+        return out
+
+    try:
+        out = _run_session(store, plan)
+    except Exception as exc:
+        pytest.skip(f"live MCP workflow unavailable: {exc}")
+    if out.get("rect") is None:
+        raise AssertionError("rectangle tool failed at every shrink step")
+    if not out["width_chosen"] or not out["depth_chosen"]:
+        pytest.skip("live MacBook Pro page did not yield the 14-inch values")
+
+    rect, poly = out["rect"], out["poly"]
+    # No shrink needed: unlike the 98-frame mesh, this outline's
+    # corner patches are valid as recorded.
+    assert out["shrink"] == 0.0
+    # The diagnostic flags this deck too (residual ratio 0.060, the
+    # same reading as the 98-frame mesh); asserted, not hidden.
+    assert rect["suspect_outline"] is True, rect
+
+    solve = out["solve"]
+    assert solve["verdict"] == "accepted", solve["reasons"]
+    # The twisted deck's two depth rulers are rejected as outliers;
+    # the accepted scale rests on the two width rulers alone.
+    rejected_names = {r["name"] for r in solve["rulers_rejected"]}
+    assert rejected_names == {
+        "laptop depth (rectangle footprint)",
+        "laptop depth (polygon footprint)",
+    }, solve["rulers_rejected"]
+    assert len(solve["leave_one_out"]) == 2
+    scale = solve["scale_m_per_unit"]
+    # Same 10 percent tolerance as the 98-frame case: the stronger
+    # run widened the implied-scale spread (+-20 percent against
+    # +-7), so nothing tighter is justified.
+    assert scale == pytest.approx(reference, rel=0.10)
+
+    scaled_path = tmp_path / "pipeline_full_mesh_scaled.ply"
+    count = ar.scale_ply(ply_path, str(scaled_path), scale)
+    assert count == len(verts)
+    with open(ply_path, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == original_hash
+
+    report = {
+        "scene_ply": ply_path,
+        "frame": FRAME_NAME,
+        "matched_trajectory_frames": n_frames,
+        "trajectory_reference_m_per_unit": reference,
+        "outline_shrink": out["shrink"],
+        "rectangle_spans_units": [rect["span_a"], rect["span_b"]],
+        "polygon_spans_units": poly["spans"],
+        "rectangle_plane_residual_rel": rect["plane_residual_rel"],
+        "looked_up_width_m": PAGE_WIDTH_14IN,
+        "looked_up_depth_m": PAGE_DEPTH_14IN,
+        "solve": solve,
+        "error_vs_reference": scale / reference - 1.0,
+    }
+    (tmp_path / "lidar_pipeline_full_scale_report.json").write_text(
         json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
