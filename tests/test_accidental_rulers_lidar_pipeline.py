@@ -68,6 +68,18 @@ re-measured through its fitted quadratic surface.  The full-run
 case from iteration 7 is pinned to the planar measurement
 (warp_aware=False) so its recorded outcome stands; the new case
 asserts what the warp-aware measurement does to the same mesh.
+
+Iteration 9 adds an edge-line span estimator: in warp-aware
+mode the reported spans are fitted edge lines (each edge's
+position fitted from the boundary band of the selected points,
+extents over the fitted corners) rather than the trimmed
+projection extents, which removes most of the outline gate's
+bias on the full-run case (accepted scale +9.6 percent against
+the trajectory reference with the trimmed extents, -3.0
+percent with the edge-line spans; both recorded in the
+warp-aware case below).  In planar mode the trimmed extents
+stay the reported spans, with the edge-line spans reported
+alongside.
 """
 
 import asyncio
@@ -776,6 +788,22 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     a consistent bias for the planar mode's inconsistent one).
     Both outcomes stay on record: this case does not replace the
     planar one.
+
+    Iteration 9: in warp-aware mode the reported spans are now
+    the edge-line estimator's -- each edge's position fitted
+    from the boundary band of the surface-selected points
+    (gated wider, at 0.5, for the fit), extents taken over the
+    fitted corners -- instead of the trimmed extents above.
+    The trimmed numbers stand as the iteration-8 record; the
+    edge-line spans are width 27.16 / depth 20.65 (rectangle)
+    and 28.13 / 20.65 / 25.62 / 19.17 (polygon), the four
+    implied scales tighten to 0.0107-0.0116 (max/min 1.086,
+    against the trimmed 1.106), and the accepted scale is
+    0.01129 metres per unit, -3.0 percent against the
+    trajectory reference -- the gate bias the trimmed extents
+    carried is largely removed, at the cost of the depth
+    rulers now pulling the centre slightly low instead of
+    high.  All four rulers are still retained.
     """
     ply_path = os.environ.get(
         "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
@@ -894,9 +922,21 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     assert rect["suspect_warp"] is True, rect
     assert rect["warp_mode"] == "warp-aware"
     assert poly["warp_mode"] == "warp-aware"
+    # Iteration 9: in warp-aware mode the reported spans are the
+    # edge-line estimator's (each edge's position fitted from the
+    # boundary band of the surface-selected points, extents over
+    # the fitted corners), not the trimmed extents.
+    assert rect["estimator"] == "edge-line", rect["estimator"]
+    assert poly["estimator"] == "edge-line", poly["estimator"]
     # The planar spans stay on record in the same results, and
-    # the planar depth over-measurement is visible in them.
-    assert rect["spans_planar"][1] > rect["span_b"] * 1.3
+    # the planar depth over-measurement is visible in them.  The
+    # factor was 1.57 against the iteration-8 trimmed warp span
+    # (26.52 / 16.88); against the edge-line span (20.65) it is
+    # 1.28, because the edge-line depth span recovered toward
+    # the truth -- the threshold is 1.2 so the assertion still
+    # pins a large planar over-measurement without re-encoding
+    # the superseded span.
+    assert rect["spans_planar"][1] > rect["span_b"] * 1.2
     assert poly["spans_planar"][1] > poly["spans"][1] * 1.3
     # The four implied scales, which spread over +-20 percent in
     # the planar case, now agree to within 15 percent end to end.
@@ -935,8 +975,16 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
         "trajectory_reference_m_per_unit": reference,
         "outline_shrink": out["shrink"],
         "rectangle_spans_units": [rect["span_a"], rect["span_b"]],
+        "rectangle_spans_trimmed_units": [rect["span_a_trimmed"],
+                                          rect["span_b_trimmed"]],
+        "rectangle_spans_edge_line_units": [
+            rect["span_a_edge_line"], rect["span_b_edge_line"]],
+        "rectangle_estimator": rect["estimator"],
         "rectangle_spans_planar_units": rect["spans_planar"],
         "polygon_spans_units": poly["spans"],
+        "polygon_spans_trimmed_units": poly["spans_trimmed"],
+        "polygon_spans_edge_line_units": poly["spans_edge_line"],
+        "polygon_estimator": poly["estimator"],
         "polygon_spans_planar_units": poly["spans_planar"],
         "rectangle_warp_rel": rect["warp_rel"],
         "rectangle_warp_residual_reduction":
