@@ -84,6 +84,7 @@ def test_mcp_server_lists_tools(tmp_path):
         "ruler_measure_polygon_ply",
         "ruler_propose_queries",
         "ruler_detect",
+        "ruler_auto_solve",
     ):
         assert expected in names
 

@@ -57,6 +57,11 @@ Tools
   the result.
 - ``ruler_propose_queries(labels)`` -- the manual-prompt candidate
   path: turn object labels seen in a scene into lookup queries.
+- ``ruler_auto_solve(image_path, point_map_path, objects)`` --
+  the closed loop: detect rulers in an image, measure every
+  candidate box on a point map in its own principal-axis frame,
+  arbitrate between candidates by implied-scale agreement, and
+  solve -- no hand-picked corners anywhere.
 - ``ruler_detect(image_path, prompts)`` -- the optional local
   detector (GroundingDINO in a separate environment, configured by
   the ACCIDENTAL_RULERS_DETECT_DIR environment variable): returns a
@@ -452,10 +457,12 @@ def ruler_detect(image_path: str, prompts: list[str]) -> dict:
     ruler_propose_queries output, so a detection flows straight
     into the lookup workflow.
 
-    A box is an approximate starting outline ONLY: its corners are
-    not the object's corners in perspective, so corners must still
-    be picked on the object itself before the footprint tools
-    measure.  Measured accuracy on real capture frames (IoU 0.81 to
+    A box is an approximate outline ONLY: its corners are not the
+    object's corners in perspective.  Either pick corners on the
+    object itself before the footprint tools measure, or feed the
+    boxes to ruler_auto_solve, which measures in each box's own
+    principal-axis frame and arbitrates between candidates.
+    Measured accuracy on real capture frames (IoU 0.81 to
     0.94 against hand-picked outlines for the scene laptop and
     keyboard) is recorded in ACCIDENTAL_RULERS.md.  When the
     detector environment is not configured or fails its load check,
@@ -463,6 +470,56 @@ def ruler_detect(image_path: str, prompts: list[str]) -> dict:
     never fabricated.
     """
     return ar.detect_rulers(image_path, prompts)
+
+
+@server.tool()
+def ruler_auto_solve(
+    image_path: str,
+    point_map_path: str,
+    objects: list[dict],
+) -> dict:
+    """Detect rulers in an image and solve the scale automatically.
+
+    The closed loop (iteration 17): ruler_detect's boxes for
+    ``image_path`` are measured on the point map at
+    ``point_map_path`` and arbitrated between, with no hand-picked
+    corners anywhere.  ``objects`` names, per prompt label, the
+    dimensions to solve from and the lookup route for each::
+
+        {"label": "laptop", "object": "MacBook Pro 14-inch",
+         "dimensions": [
+             {"dimension": "width", "extent": "long",
+              "lookup": {"query": "MacBook Pro 14-inch width"}},
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"source_url": "https://...",
+                         "target_m": 0.2212}}]}
+
+    ``extent`` is "long" or "short": which of the box
+    measurement's two principal-axis extents the dimension is
+    (a laptop's width is its long extent, its depth the short
+    one).  Lookups take the workflow's three routes (query,
+    source_url with optional target_m, known_size_m).  Each
+    candidate box is measured in its own principal-axis frame
+    (box footprint: plane fit from the box centre, on-plane
+    cluster, edge-line extents) and must pass a quality gate
+    (no suspect outline, edge-line spans present, coverage
+    support at least 0.35 where computed); candidates are then
+    arbitrated by implied-scale agreement -- between an object's
+    own dimensions first, then against the scale the
+    already-selected objects imply.  The report carries every
+    candidate's measurement, gate reasons and selection outcome,
+    plus the gated solver's verdict; an object with no usable
+    candidate contributes no observations and says why.  When
+    the detector environment is not configured, returns
+    ``available: False`` with the reason.
+    """
+    point_map = np.load(point_map_path)
+    detections = ar.detect_rulers(
+        image_path, [obj["label"] for obj in objects])
+    report = ar.auto_solve_rulers(
+        point_map, detections, objects,
+        cache_dir=STORE_DIR, evidence_store=_store())
+    return ar._jsonable(report)
 
 
 def main() -> None:

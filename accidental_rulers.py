@@ -75,6 +75,8 @@ __all__ = [
     "detection_environment",
     "detection_check",
     "detect_rulers",
+    "box_spans_from_point_map",
+    "auto_solve_rulers",
     "span_from_point_map",
     "span_from_depth",
     "rectangle_spans_from_point_map",
@@ -4019,6 +4021,8 @@ class DetectionFailure(Exception):
 
 
 _detection_check_cache: dict = {}
+_detection_check_failures: dict = {}
+DETECTION_CHECK_NEGATIVE_TTL_S = 60.0
 
 
 def detection_environment() -> str | None:
@@ -4062,8 +4066,12 @@ def detection_check() -> dict:
     Runs the runner's check mode in the detector environment, which
     imports PyTorch and Transformers there and loads the model
     weights; a verified result therefore means the load path ran,
-    not merely that files exist.  The result is cached per
-    environment directory for the life of the process.
+    not merely that files exist.  A verified result is cached per
+    environment directory for the life of the process.  A failed
+    result is cached only briefly (DETECTION_CHECK_NEGATIVE_TTL_S):
+    an MCP server started before the detector environment existed
+    must recover once the environment appears, not stay blind for
+    its whole life (iteration 17).
     """
     env_dir = detection_environment()
     if env_dir is None:
@@ -4072,22 +4080,36 @@ def detection_check() -> dict:
                           f"{DETECTION_ENV_VAR} to the detector "
                           "environment directory (see "
                           "ACCIDENTAL_RULERS.md, Ruler candidates)"}
-    if env_dir not in _detection_check_cache:
-        try:
-            out = _run_detection_runner(["--check"], timeout=900)
-            _detection_check_cache[env_dir] = {
-                "configured": True,
-                "verified": bool(out and out.get("ok")),
-                "environment": env_dir,
-                **(out or {}),
-            }
-        except Exception as exc:  # subprocess, timeout, JSON, runner
-            _detection_check_cache[env_dir] = {
-                "configured": True, "verified": False,
-                "environment": env_dir,
-                "reason": f"detector check failed: {exc}",
-            }
-    return _detection_check_cache[env_dir]
+    if env_dir in _detection_check_cache:
+        return _detection_check_cache[env_dir]
+    failed = _detection_check_failures.get(env_dir)
+    if (failed is not None
+            and time.monotonic() - failed[0]
+            < DETECTION_CHECK_NEGATIVE_TTL_S):
+        return failed[1]
+    try:
+        out = _run_detection_runner(["--check"], timeout=900)
+        result = {
+            "configured": True,
+            "verified": bool(out and out.get("ok")),
+            "environment": env_dir,
+            **(out or {}),
+        }
+        if not result["verified"]:
+            result.setdefault(
+                "reason", "detector check ran but did not verify")
+    except Exception as exc:  # subprocess, timeout, JSON, runner
+        result = {
+            "configured": True, "verified": False,
+            "environment": env_dir,
+            "reason": f"detector check failed: {exc}",
+        }
+    if result["verified"]:
+        _detection_check_cache[env_dir] = result
+        _detection_check_failures.pop(env_dir, None)
+    else:
+        _detection_check_failures[env_dir] = (time.monotonic(), result)
+    return result
 
 
 def detect_rulers(image_path, prompts, threshold: float = DETECTION_THRESHOLD) -> dict:
@@ -4131,11 +4153,566 @@ def detect_rulers(image_path, prompts, threshold: float = DETECTION_THRESHOLD) -
         "image_size": out.get("image_size"),
         "load_s": out.get("load_s"),
         "detections": detections,
-        "note": "boxes are approximate starting outlines only; their "
-                "corners are not the object's corners in perspective "
-                "-- pick corners on the object itself before "
-                "measuring with the footprint tools",
+        "note": "boxes are approximate outlines only; their "
+                "corners are not the object's corners in perspective. "
+                "Either pick corners on the object itself before "
+                "measuring with the footprint tools, or feed the "
+                "boxes to auto_solve_rulers, which measures in each "
+                "box's own principal-axis frame and arbitrates "
+                "between candidate boxes (see its docstring)",
     }
+
+
+# ---------------------------------------------------------------------------
+# Box footprint spans and the automatic detection-to-solve path
+# (iteration 17)
+#
+# Iteration 16 wired the optional local detector (detect_rulers):
+# it returns axis-aligned bounding boxes per prompt, and the docs
+# were explicit that a box is only a starting outline -- its
+# corners are not the object's corners in perspective, and the top
+# scoring box is not reliably the right object (on the real
+# capture frames the laptop prompt's top box can sit on the
+# keyboard).  This section closes the loop from detection to
+# solve, with no hand-picked corner anywhere:
+#
+# * box_spans_from_point_map measures a planar ruler from a
+#   detector box.  The box's own axes are meaningless (the object
+#   sits rotated inside it), so the measurement works in the
+#   object's own frame: fit the surface plane from grid samples
+#   in the box's centre (the detector box is centred on its
+#   object, so the centre samples are the object's), select the
+#   region points on that plane, keep the largest dense cluster
+#   of them in the plane's principal-axis frame (sparse stray
+#   points off the object -- desk points pulled toward the
+#   object's plane by the depth filter near its edges -- form
+#   small or isolated clusters and drop out), refit the plane on
+#   the cluster, reselect, and read the extents along the
+#   principal axes: the trimmed quantile ranges, and the
+#   edge-line estimator's spans over the cluster's outline,
+#   which are the reported ones (on the real frames the
+#   edge-line spans beat the trimmed extents on three of the
+#   four laptop spans; both are always reported).  The longer
+#   extent is span_long, the shorter span_short; which physical
+#   dimension each is belongs to the caller (a laptop's width is
+#   its long extent and its depth the short one).
+#
+# * auto_solve_rulers takes a detect_rulers result plus, per
+#   object, the dimensions to use and their lookup routes (the
+#   packaged workflow's three routes), measures every candidate
+#   box, and arbitrates between candidates with the workflow's
+#   own evidence, under a selection rule stated here in full:
+#
+#   1. A candidate is usable only when its measurement succeeds,
+#      is not flagged suspect_outline, has edge-line spans, and
+#      -- where coverage spans were computed -- rests on at
+#      least AUTO_MIN_COVERAGE_SUPPORT coverage support on both
+#      axes.  (On the real frames this gate is what separates
+#      the laptop's true box, support 0.72 to 0.83, from the
+#      keyboard-region box the laptop prompt also returns,
+#      support 0.23 to 0.30, whose two implied scales happen to
+#      agree with each other at the wrong scale -- internal
+#      agreement alone does not separate them, measured.)
+#   2. Objects with two or more dimensions on distinct extents
+#      are selected first: the usable candidate whose implied
+#      scales (looked-up median over measured extent) agree
+#      most tightly in log space wins.
+#   3. Remaining objects (typically one usable dimension, for
+#      example a keyboard whose long axis leaves the frame) are
+#      scored against the scale the already-selected objects
+#      imply: the candidate whose implied scale sits closest
+#      to it wins.  A box claimed by one object cannot serve
+#      another.  With no selected object to anchor to, the
+#      detector score is the last-resort order, and the report
+#      says so.
+#   4. An object with no usable candidate contributes no
+#      observations; the report carries every candidate's
+#      diagnostics and gate reasons instead of dropping it
+#      silently.
+#
+#   The selected candidates' spans then go through the module's
+#   gated solver exactly as the hand-picked path does.
+#
+# Measured on the real capture (see ACCIDENTAL_RULERS.md,
+# iteration 17): the automatic path selects the laptop's true
+# box on both proof frames and solves within about a percent of
+# the sensor reference with no manual corner anywhere.  The
+# keyboard's box is gated out on both frames, honestly: the
+# board's top sits only about 15 to 20 mm above the desk, within
+# the on-plane selection tolerance at this depth resolution, and
+# the board is truncated by the frame edge, so the box's
+# on-plane set merges board and desk into one band whose short
+# extent (0.147 to 0.165 relative units) is not the board's
+# depth (0.096 to 0.098).  The tight hand-picked outline remains
+# the route for that object.
+# ---------------------------------------------------------------------------
+
+AUTO_MIN_COVERAGE_SUPPORT = 0.35
+AUTO_SPAN_REL_UNCERTAINTY = 0.03
+
+
+def _box_region(arr, quad, expand):
+    """Point-map points (and their pixel coords) inside a quad."""
+    quad = [np.array(c, dtype=float) for c in quad]
+    centroid = np.mean(quad, axis=0)
+    expanded = [centroid + (c - centroid) * (1.0 + expand) for c in quad]
+    ys, xs = np.mgrid[0 : arr.shape[0], 0 : arr.shape[1]]
+    flat_x = xs.ravel().astype(float)
+    flat_y = ys.ravel().astype(float)
+    sides = []
+    for i in range(4):
+        a = expanded[i]
+        edge = expanded[(i + 1) % 4] - a
+        sides.append(edge[0] * (flat_y - a[1]) - edge[1] * (flat_x - a[0]))
+    side_stack = np.stack(sides)
+    inside = (side_stack >= 0).all(axis=0) | (side_stack <= 0).all(axis=0)
+    points = arr.reshape(-1, 3)[inside]
+    coords = np.stack([flat_x[inside], flat_y[inside]], axis=1)
+    finite = np.all(np.isfinite(points), axis=1)
+    return points[finite], coords[finite]
+
+
+def _box_plane_fit(arr, quad, inset):
+    """Robust plane fit from bilinear grid samples inside a quad."""
+    quad = [np.array(c, dtype=float) for c in quad]
+
+    def quad_point(t, u):
+        top = quad[0] * (1 - t) + quad[1] * t
+        bottom = quad[3] * (1 - t) + quad[2] * t
+        return top * (1 - u) + bottom * u
+
+    grid = []
+    steps = np.linspace(inset, 1.0 - inset, 15)
+    for t in steps:
+        for u in steps:
+            point = _bilinear_sample(arr, quad_point(t, u))
+            if np.all(np.isfinite(point)):
+                grid.append(point)
+    if len(grid) < 10:
+        raise ValueError("too few finite samples inside the box outline")
+    origin, normal, residual_std = _robust_plane_fit(np.array(grid))
+    return np.array(grid), origin, normal, residual_std
+
+
+def _pca_projections(points, origin, normal):
+    """Project points onto the plane's principal axes (long first)."""
+    ref = (np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9
+           else np.array([0.0, 1.0, 0.0]))
+    basis_u = ref - normal * float(np.dot(ref, normal))
+    basis_u = basis_u / float(np.linalg.norm(basis_u))
+    basis_v = np.cross(normal, basis_u)
+    proj = np.stack([(points - origin) @ basis_u,
+                     (points - origin) @ basis_v], axis=1)
+    cov = np.cov(proj.T)
+    _evals, evecs = np.linalg.eigh(cov)
+    order = np.argsort(_evals)[::-1]
+    return proj @ evecs[:, order]
+
+
+def _largest_dense_cluster(rot, cells=48, min_count=2):
+    """Boolean mask of the largest dense cluster in a 2D point set.
+
+    The points are binned on a ``cells`` x ``cells`` grid over
+    their own extent; cells holding at least ``min_count`` points
+    are occupied, and the connected component (4-connectivity)
+    holding the most points wins.  The winning cells are then
+    dilated by one cell before the mask is taken, so genuine
+    boundary points in sparse edge cells are not clipped (the
+    undilated mask measurably shrank the extents by about a cell
+    width, roughly 2 percent, on the real capture's laptop).
+    """
+    from collections import deque
+
+    lo = rot.min(axis=0)
+    hi = rot.max(axis=0)
+    span = np.maximum(hi - lo, 1e-9)
+    idx = np.minimum(((rot - lo) / span * cells).astype(int), cells - 1)
+    grid = np.zeros((cells, cells), dtype=int)
+    np.add.at(grid, (idx[:, 0], idx[:, 1]), 1)
+    occupied = grid >= min_count
+    seen = np.zeros_like(occupied)
+    best = None
+    for i in range(cells):
+        for j in range(cells):
+            if not occupied[i, j] or seen[i, j]:
+                continue
+            queue = deque([(i, j)])
+            seen[i, j] = True
+            component = []
+            while queue:
+                a, b = queue.popleft()
+                component.append((a, b))
+                for da, db in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    na, nb = a + da, b + db
+                    if (0 <= na < cells and 0 <= nb < cells
+                            and occupied[na, nb] and not seen[na, nb]):
+                        seen[na, nb] = True
+                        queue.append((na, nb))
+            total = sum(int(grid[a, b]) for a, b in component)
+            if best is None or total > best[0]:
+                best = (total, component)
+    if best is None:
+        return np.ones(len(rot), dtype=bool)
+    keep_cells = set()
+    for a, b in best[1]:
+        for da in (-1, 0, 1):
+            for db in (-1, 0, 1):
+                keep_cells.add((a + da, b + db))
+    return np.array([(int(a), int(b)) in keep_cells for a, b in idx])
+
+
+def box_spans_from_point_map(point_map, box, *, expand=0.05,
+                             fit_inset=0.30, trim=0.001) -> dict:
+    """Measure a planar ruler's two extents from a detector box.
+
+    ``box`` is (x0, y0, x1, y1) in point-map pixel coordinates --
+    an axis-aligned bounding box around the object, as a detector
+    returns one (converted from image coordinates by the caller).
+    The box need only contain the object roughly centred; its
+    corners and axes are not used as the object's.  The method
+    (see the section header): plane fit from the box's centre
+    samples, on-plane selection over the box region, largest
+    dense cluster in the principal-axis frame, plane refit on
+    the cluster, reselection, then extents along the principal
+    axes.  ``span_long`` / ``span_short`` are the edge-line
+    estimator's spans when it runs (the measured primary on the
+    real capture), else the trimmed extents; every estimator's
+    spans are reported, with the coverage-supported spans and
+    their support fractions, the hollow / wrong-plane diagnostic
+    for the fitted plane, and the point counts.
+    """
+    arr = np.asarray(point_map, dtype=float)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("point_map must have shape (H, W, 3)")
+    height, width = arr.shape[0], arr.shape[1]
+    x0, y0, x1, y1 = (float(v) for v in box)
+    x0 = min(max(x0, 0.0), width - 1.0)
+    x1 = min(max(x1, 0.0), width - 1.0)
+    y0 = min(max(y0, 0.0), height - 1.0)
+    y1 = min(max(y1, 0.0), height - 1.0)
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("box must satisfy x0 < x1 and y0 < y1 inside "
+                         "the point map")
+    quad = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+    grid, origin, normal, residual_std = _box_plane_fit(arr, quad, fit_inset)
+    region, _coords = _box_region(arr, quad, expand)
+    if len(region) < 100:
+        raise ValueError("too few point-map points inside the box outline")
+    raw = [span_from_point_map(arr, quad[i], quad[(i + 1) % 4])
+           for i in range(4)]
+    mean_raw = float(np.mean(raw))
+    kept = None
+    on_plane = None
+    tol = 0.0
+    for round_ in range(2):
+        tol = max(4.0 * residual_std, 0.002 * mean_raw)
+        on_plane = region[np.abs((region - origin) @ normal) < tol]
+        if len(on_plane) < 100:
+            raise ValueError(
+                f"too few on-plane points inside the box outline "
+                f"({len(on_plane)})")
+        rot = _pca_projections(on_plane, origin, normal)
+        kept = on_plane[_largest_dense_cluster(rot)]
+        if round_ == 0:
+            origin, normal, residual_std = _robust_plane_fit(kept)
+    rot = _pca_projections(kept, origin, normal)
+    ext_trim = [float(np.quantile(rot[:, i], 1 - trim)
+                      - np.quantile(rot[:, i], trim)) for i in range(2)]
+    lo = np.quantile(rot, trim, axis=0)
+    hi = np.quantile(rot, 1 - trim, axis=0)
+    outline = np.array([[lo[0], lo[1]], [hi[0], lo[1]],
+                        [hi[0], hi[1]], [lo[0], hi[1]]])
+    edge_line = _edge_line_spans(rot, outline, [(1.0, 0.0), (0.0, 1.0)],
+                                 coverage=True)
+    axes = []
+    for i in range(2):
+        record = {"trimmed": ext_trim[i], "edge_line": None,
+                  "coverage": None, "coverage_support": None}
+        if edge_line is not None:
+            record["edge_line"] = float(edge_line["spans"][i])
+            coverage = edge_line.get("coverage")
+            if coverage is not None:
+                record["coverage"] = coverage[i]["span"]
+                record["coverage_support"] = coverage[i]["support"]
+        axes.append(record)
+    axes.sort(key=lambda r: r["trimmed"], reverse=True)
+    long_axis, short_axis = axes
+    if edge_line is not None:
+        span_long, span_short = long_axis["edge_line"], short_axis["edge_line"]
+        estimator = "edge-line"
+    else:
+        span_long, span_short = long_axis["trimmed"], short_axis["trimmed"]
+        estimator = "trimmed"
+    coverage_list = None
+    if edge_line is not None and edge_line.get("coverage") is not None:
+        by_trim = sorted(range(2), key=lambda i: ext_trim[i], reverse=True)
+        coverage_list = [edge_line["coverage"][i] for i in by_trim]
+    low_cov, low_cov_reason = _low_coverage_support(coverage_list)
+    fit_distances = np.abs((grid - origin) @ normal)
+    diagnostic = _outline_diagnostic(
+        residual_std, (span_long + span_short) / 2.0, fit_distances, tol)
+    return {
+        "span_long": float(span_long),
+        "span_short": float(span_short),
+        "span_long_trimmed": long_axis["trimmed"],
+        "span_short_trimmed": short_axis["trimmed"],
+        "span_long_edge_line": long_axis["edge_line"],
+        "span_short_edge_line": short_axis["edge_line"],
+        "span_long_coverage": long_axis["coverage"],
+        "span_short_coverage": short_axis["coverage"],
+        "coverage_support_long": long_axis["coverage_support"],
+        "coverage_support_short": short_axis["coverage_support"],
+        "low_coverage_support": low_cov,
+        "low_coverage_support_reason": low_cov_reason,
+        "estimator": estimator,
+        **diagnostic,
+        "plane_residual_std": float(residual_std),
+        "plane_tol": float(tol),
+        "on_plane_points": int(len(on_plane)),
+        "cluster_points": int(len(kept)),
+        "region_points": int(len(region)),
+        "box": [x0, y0, x1, y1],
+    }
+
+
+def auto_solve_rulers(point_map, detections, objects, *,
+                      cache_dir: str | None = None,
+                      evidence_store: str | None = None,
+                      offline: bool = False, refresh: bool = False,
+                      span_rel_uncertainty: float = AUTO_SPAN_REL_UNCERTAINTY,
+                      solve_options: dict | None = None) -> dict:
+    """Run detection-to-solve with no hand-picked corners.
+
+    ``detections`` is a :func:`detect_rulers` result (its boxes
+    are in image pixels; they are converted into the point map's
+    pixel frame from the result's ``image_size``).  ``objects``
+    names, per detected label, the dimensions to solve from and
+    the lookup route for each, in the packaged workflow's form::
+
+        {"label": "laptop", "object": "MacBook Pro 14-inch",
+         "dimensions": [
+             {"dimension": "width", "extent": "long",
+              "lookup": {"query": "..."}},
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"source_url": ..., "target_m": ...}}]}
+
+    ``extent`` is "long" or "short" -- which of the box
+    measurement's two extents the dimension corresponds to (the
+    caller's knowledge of the object: a laptop's width is its
+    long extent).  Candidate arbitration follows the selection
+    rule in the section header; the report carries every
+    candidate's measurement, gate reasons, implied scales and
+    the selection outcome, the observations built from the
+    selected candidates, and the gated solver's verdict.
+    """
+    arr = np.asarray(point_map, dtype=float)
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError("point_map must have shape (H, W, 3)")
+    if not detections or not detections.get("available"):
+        reason = (detections or {}).get(
+            "reason", "detector unavailable")
+        return {"available": False, "reason": reason, "objects": [],
+                "observations": [], "solve": None, "verdict": "rejected"}
+    image_size = detections.get("image_size") or [arr.shape[1], arr.shape[0]]
+    scale_x = arr.shape[1] / float(image_size[0])
+    scale_y = arr.shape[0] / float(image_size[1])
+    store = evidence_store or os.path.join(
+        cache_dir or default_cache_dir(), "evidence")
+    by_label = {entry["label"]: entry
+                for entry in detections.get("detections", [])}
+
+    rows = []
+    for spec in objects:
+        label = spec["label"]
+        name = spec.get("object", label)
+        dims = []
+        lookup_ok = True
+        for dim_spec in spec["dimensions"]:
+            meas = {"_span": 1.0,
+                    "lookup": dim_spec.get("lookup", {}),
+                    "span_rel_uncertainty": float(span_rel_uncertainty)}
+            ruler = {"name": name, "object": name}
+            _obs, status, dist = _workflow_lookup(
+                meas, ruler, dim_spec["dimension"], store,
+                cache_dir, offline, refresh)
+            dims.append({"dimension": dim_spec["dimension"],
+                         "extent": dim_spec["extent"],
+                         "lookup_status": status,
+                         "distribution": dist})
+            if dist is None:
+                lookup_ok = False
+        candidates = []
+        entry = by_label.get(label)
+        if entry is not None:
+            for index, (box_img, score) in enumerate(
+                    zip(entry["boxes_xyxy"], entry["scores"])):
+                box_map = [float(box_img[0]) * scale_x,
+                           float(box_img[1]) * scale_y,
+                           float(box_img[2]) * scale_x,
+                           float(box_img[3]) * scale_y]
+                cand = {"index": index,
+                        "box_image": [float(v) for v in box_img],
+                        "box_map": box_map,
+                        "detector_score": float(score),
+                        "measurement": None, "error": None,
+                        "gate_reasons": [], "implied_scales": {}}
+                try:
+                    cand["measurement"] = box_spans_from_point_map(
+                        arr, box_map)
+                except Exception as exc:  # one bad box must not
+                    # sink the object's other candidates
+                    cand["error"] = str(exc)
+                reasons = []
+                measured = cand["measurement"]
+                if measured is None:
+                    reasons.append(f"measurement failed: {cand['error']}")
+                else:
+                    if measured["suspect_outline"]:
+                        reasons.append(
+                            "suspect outline: "
+                            + str(measured["suspect_reason"]))
+                    if measured["span_long_edge_line"] is None:
+                        reasons.append(
+                            "edge-line estimator unavailable on the "
+                            "box footprint")
+                    supports = [measured["coverage_support_long"],
+                                measured["coverage_support_short"]]
+                    if (all(s is not None for s in supports)
+                            and min(supports) < AUTO_MIN_COVERAGE_SUPPORT):
+                        reasons.append(
+                            f"coverage support {min(supports):.2f} below "
+                            f"the {AUTO_MIN_COVERAGE_SUPPORT} floor")
+                    if measured["low_coverage_support"]:
+                        reasons.append(
+                            "low coverage support: "
+                            + str(measured["low_coverage_support_reason"]))
+                    for dim in dims:
+                        if dim["distribution"] is None:
+                            continue
+                        span = (measured["span_long"]
+                                if dim["extent"] == "long"
+                                else measured["span_short"])
+                        if span and span > 0:
+                            cand["implied_scales"][dim["dimension"]] = (
+                                dim["distribution"].median_m / span)
+                cand["gate_reasons"] = reasons
+                cand["usable"] = not reasons
+                candidates.append(cand)
+        rows.append({"object": name, "label": label,
+                     "dimensions": dims, "candidates": candidates,
+                     "lookup_ok": lookup_ok,
+                     "selected_candidate": None,
+                     "selection_basis": None,
+                     "status": "pending"})
+
+    claimed: set = set()
+    selected_log_scales: list[float] = []
+
+    def _two_extent(row) -> bool:
+        return len({d["extent"] for d in row["dimensions"]}) >= 2
+
+    ordered = sorted(rows, key=lambda r: 0 if _two_extent(r) else 1)
+    for row in ordered:
+        if not row["lookup_ok"]:
+            row["status"] = "lookup failed"
+            continue
+        usable = [
+            cand for cand in row["candidates"]
+            if cand["usable"]
+            and (row["label"], cand["index"]) not in claimed
+            and len(cand["implied_scales"]) == len(row["dimensions"])
+        ]
+        if not usable:
+            row["status"] = "no usable candidate box"
+            continue
+        if _two_extent(row):
+            def score(cand):
+                logs = [math.log(v)
+                        for v in cand["implied_scales"].values()]
+                mean = sum(logs) / len(logs)
+                return sum(abs(v - mean) for v in logs)
+            basis = "implied-scale agreement between the object's " \
+                    "own dimensions"
+        elif selected_log_scales:
+            reference = (sum(selected_log_scales)
+                         / len(selected_log_scales))
+
+            def score(cand):
+                return sum(abs(math.log(v) - reference)
+                           for v in cand["implied_scales"].values())
+            basis = "agreement with the scale implied by the " \
+                    "already-selected objects"
+        else:
+            def score(cand):
+                return -cand["detector_score"]
+            basis = "detector score only (no selected object to " \
+                    "anchor the scale)"
+        best = min(usable, key=score)
+        best["selection_score"] = float(score(best))
+        row["selected_candidate"] = best["index"]
+        row["selection_basis"] = basis
+        row["status"] = "selected"
+        claimed.add((row["label"], best["index"]))
+        selected_log_scales.extend(
+            math.log(v) for v in best["implied_scales"].values())
+
+    observations: list[RulerObservation] = []
+    for row in rows:
+        if row["selected_candidate"] is None:
+            continue
+        cand = next(c for c in row["candidates"]
+                    if c["index"] == row["selected_candidate"])
+        measured = cand["measurement"]
+        for dim in row["dimensions"]:
+            span = (measured["span_long"] if dim["extent"] == "long"
+                    else measured["span_short"])
+            obs = RulerObservation(
+                name=f"{row['object']} {dim['dimension']} (detected box)",
+                query=row["object"],
+                dimension=dim["dimension"],
+                relative_span=float(span),
+                span_rel_uncertainty=float(span_rel_uncertainty),
+            )
+            obs.size = dim["distribution"]
+            observations.append(obs)
+
+    options = {"accept_std_log": 0.05, "outlier_z": 3.0, "min_rulers": 2}
+    if solve_options:
+        options.update(solve_options)
+    result = solve_scale(observations, **options) if observations else None
+    report_rows = []
+    for row in rows:
+        report_rows.append({
+            "object": row["object"],
+            "label": row["label"],
+            "status": row["status"],
+            "selected_candidate": row["selected_candidate"],
+            "selection_basis": row["selection_basis"],
+            "lookups": {
+                dim["dimension"]: {
+                    "extent": dim["extent"],
+                    "status": dim["lookup_status"],
+                    "distribution": (dim["distribution"].to_dict()
+                                     if dim["distribution"] else None),
+                } for dim in row["dimensions"]
+            },
+            "candidates": row["candidates"],
+        })
+    return {
+        "available": True,
+        "image_size": [float(image_size[0]), float(image_size[1])],
+        "objects": report_rows,
+        "observations": [
+            {"name": obs.name, "dimension": obs.dimension,
+             "relative_span": obs.relative_span,
+             "span_rel_uncertainty": obs.span_rel_uncertainty}
+            for obs in observations
+        ],
+        "solve": result.to_dict() if result is not None else None,
+        "verdict": ("accepted" if result is not None and result.accepted
+                    else "rejected"),
+    }
+
 
 
 
@@ -4520,6 +5097,46 @@ def load_ruler_spec(path: str) -> dict:
             "sparse_dir" not in inp or "frame" not in inp):
         raise ValueError(
             "mesh_render input needs \"sparse_dir\" and \"frame\"")
+    if "auto" in spec:
+        # The automatic detection-to-solve specification
+        # (iteration 17): no hand-picked corners anywhere; the
+        # detector's boxes for the named image are measured and
+        # arbitrated by auto_solve_rulers.  Only the input kinds
+        # that carry an image apply -- a point map is paired with
+        # the frame it was built from, a mesh render with its
+        # frame's image; a bare PLY point cloud has no image to
+        # detect on.
+        auto = spec["auto"]
+        if inp["kind"] not in ("point_map", "mesh_render"):
+            raise ValueError(
+                "an \"auto\" specification needs a point_map or "
+                "mesh_render input (a ply_points input has no image "
+                "to detect rulers in)")
+        if not isinstance(auto, dict) or not auto.get("image"):
+            raise ValueError(
+                "an \"auto\" specification needs the frame image "
+                "to detect rulers in (\"image\")")
+        objects = auto.get("objects")
+        if not isinstance(objects, list) or not objects:
+            raise ValueError(
+                "\"auto\" needs a non-empty \"objects\" list")
+        for obj in objects:
+            if "label" not in obj or not obj.get("dimensions"):
+                raise ValueError(
+                    "every auto object needs \"label\" and a "
+                    "non-empty \"dimensions\" list")
+            for dim in obj["dimensions"]:
+                if "dimension" not in dim or dim.get("extent") not in (
+                        "long", "short"):
+                    raise ValueError(
+                        "every auto dimension needs \"dimension\" "
+                        "and \"extent\" (\"long\" or \"short\")")
+                if not isinstance(dim.get("lookup"), dict):
+                    raise ValueError(
+                        "every auto dimension needs a \"lookup\" "
+                        "object (the workflow's query, source_url "
+                        "or known_size_m routes)")
+        return spec
     rulers = spec.get("rulers")
     if not isinstance(rulers, list) or not rulers:
         raise ValueError("ruler specification needs a non-empty \"rulers\" list")
@@ -4657,9 +5274,18 @@ def _workflow_lookup(meas_spec, ruler, dimension, evidence_store,
         try:
             page = fetch_page(url, max_chars=int(
                 lookup.get("max_chars", 400000)))
-            mentions = [m for m in extract_dimensions(page["text"], url)
-                        if m.kind == dimension]
+            mentions = extract_dimensions(page["text"], url)
             if "target_m" in lookup:
+                # The stated target identifies the value, as in the
+                # agent route (iterations 6 and 14): select by the
+                # target band across ALL mentions, not only the
+                # ones the extractor labelled with this dimension
+                # kind -- manufacturer specification pages state
+                # e.g. a keyboard's depth in a combined
+                # height-by-width-by-depth line whose mentions the
+                # extractor does not label "depth" (measured on
+                # the K950 specification page, iteration 17, where
+                # the kind-filtered route found nothing).
                 target = float(lookup["target_m"])
                 tol = float(lookup.get("target_tol", 0.006))
                 chosen = [m.value_m for m in mentions
@@ -4669,7 +5295,8 @@ def _workflow_lookup(meas_spec, ruler, dimension, evidence_store,
                         f"no {dimension} mention within {tol:.1%} of "
                         f"{target} m on {url}")
             else:
-                chosen = [m.value_m for m in mentions]
+                chosen = [m.value_m for m in mentions
+                          if m.kind == dimension]
                 if not chosen:
                     raise LookupFailure(
                         f"no {dimension} mention found on {url}")
@@ -4706,6 +5333,127 @@ def _workflow_lookup(meas_spec, ruler, dimension, evidence_store,
     return obs, status, dist
 
 
+def _run_auto_workflow(spec, out, point_map, render_info,
+                       input_hash_before, cache_dir, offline, refresh):
+    """The automatic branch of the packaged workflow (iteration 17).
+
+    Detects the specification's objects in the named frame image,
+    runs auto_solve_rulers on the loaded (or rendered) point map,
+    and writes the same report shape as the rulers branch: the
+    selected candidates appear as measurement rows (outline
+    "detected box"), the full arbitration record rides along
+    under "auto", and the scaled PLY is written only on an
+    accepted verdict, exactly as there.
+    """
+    inp = spec["input"]
+    kind = inp["kind"]
+    input_path = inp["path"]
+    auto = spec["auto"]
+    detections = detect_rulers(
+        auto["image"], [obj["label"] for obj in auto["objects"]])
+    options = spec.get("options", {})
+    solve_options = {
+        key: options[key]
+        for key in ("accept_std_log", "outlier_z", "min_rulers")
+        if key in options
+    }
+    auto_report = auto_solve_rulers(
+        point_map, detections, auto["objects"], cache_dir=cache_dir,
+        evidence_store=str(out / "evidence"), offline=offline,
+        refresh=refresh, solve_options=solve_options or None)
+    solve = auto_report.get("solve")
+    measurement_rows = []
+    for row in auto_report.get("objects", []):
+        if row["selected_candidate"] is None:
+            continue
+        cand = next(c for c in row["candidates"]
+                    if c["index"] == row["selected_candidate"])
+        measurement_rows.append({
+            "ruler": row["object"],
+            "outline": "detected box",
+            "shrink": 0.0,
+            "edges": [],
+            "measurement": cand["measurement"],
+        })
+    lookup_rows = {}
+    for row in auto_report.get("objects", []):
+        for dimension, info in row["lookups"].items():
+            lookup_rows[f"{row['object']} {dimension}"] = {
+                "status": info["status"],
+                "route": "auto",
+                "distribution": info["distribution"],
+            }
+    report: dict = {
+        "scene": spec.get("scene", ""),
+        "input": {
+            "kind": kind,
+            "path": input_path,
+            "sha256_before": input_hash_before,
+            "render": render_info,
+        },
+        "verdict": auto_report["verdict"],
+        "auto": _jsonable(auto_report),
+        "detection": {
+            "available": bool(detections.get("available")),
+            "image": auto["image"],
+            "reason": detections.get("reason"),
+        },
+        "measurements": measurement_rows,
+        "lookups": lookup_rows,
+    }
+    if solve is not None:
+        for key, value in solve.items():
+            report.setdefault(key, value)
+    else:
+        report.update({
+            "accepted": False,
+            "scale_m_per_unit": None,
+            "reasons": [
+                "no usable ruler observations: "
+                + "; ".join(
+                    f"{row['object']}: {row['status']}"
+                    for row in auto_report.get("objects", []))
+            ],
+            "rulers_used": [],
+            "rulers_rejected": [],
+            "leave_one_out": [],
+        })
+    reference = spec.get("reference_m_per_unit")
+    if reference:
+        report["reference_m_per_unit"] = float(reference)
+        report["error_vs_reference"] = (
+            report["scale_m_per_unit"] / float(reference) - 1.0
+            if report["verdict"] == "accepted"
+            and report.get("scale_m_per_unit") else None)
+
+    scale_target = None
+    if kind == "mesh_render":
+        scale_target = input_path
+    elif spec.get("scale_ply"):
+        scale_target = spec["scale_ply"]
+    if scale_target is not None:
+        if report["verdict"] != "accepted":
+            report["scaled_ply"] = "not written: scale was rejected"
+        else:
+            scaled_path = out / (Path(scale_target).stem + "_scaled.ply")
+            count = scale_ply(scale_target, str(scaled_path),
+                              report["scale_m_per_unit"])
+            report["scaled_ply"] = {
+                "input": scale_target,
+                "output": str(scaled_path),
+                "vertices_scaled": count,
+            }
+    report["input"]["sha256_after"] = _sha256_file(input_path)
+    report["input"]["unchanged"] = (
+        report["input"]["sha256_after"] == input_hash_before)
+
+    text = json.dumps(_jsonable(report), indent=2)
+    (out / "scale-report.json").write_text(text + "\n", encoding="utf-8")
+    (out / "scale-report.txt").write_text(
+        format_scale_summary(report) + "\n", encoding="utf-8")
+    return report
+
+
 def run_scale_workflow(spec: dict, out_dir, *, cache_dir: str | None = None,
                        offline: bool = False, refresh: bool = False) -> dict:
     """Run the packaged scale workflow for one ruler specification.
@@ -4731,6 +5479,11 @@ def run_scale_workflow(spec: dict, out_dir, *, cache_dir: str | None = None,
     else:  # mesh_render
         point_map, render_info = render_mesh_point_map(
             input_path, inp["sparse_dir"], inp["frame"])
+
+    if "auto" in spec:
+        return _run_auto_workflow(
+            spec, out, point_map, render_info, input_hash_before,
+            cache_dir, offline, refresh)
 
     evidence_store = str(out / "evidence")
     options = spec.get("options", {})

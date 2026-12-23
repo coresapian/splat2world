@@ -413,3 +413,55 @@ def test_live_workflow_lidar_pipeline_mesh(tmp_path):
         "error_vs_reference": report["error_vs_reference"],
         "iteration_6_scale": ITERATION_6_SCALE,
     }, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Iteration 17: "auto" specification validation (offline -- these
+# tests only load specifications; the automatic run itself is
+# exercised by the gated tests in
+# tests/test_accidental_rulers_detection.py).
+# ---------------------------------------------------------------------------
+
+
+def _auto_spec(tmp_path, kind="point_map"):
+    return {
+        "scene": "auto spec validation",
+        "input": {"kind": kind, "path": str(tmp_path / "map.npy")},
+        "auto": {
+            "image": str(tmp_path / "frame.jpg"),
+            "objects": [{
+                "label": "laptop",
+                "dimensions": [
+                    {"dimension": "width", "extent": "long",
+                     "lookup": {"known_size_m": 0.3127}},
+                    {"dimension": "depth", "extent": "short",
+                     "lookup": {"known_size_m": 0.2212}},
+                ],
+            }],
+        },
+    }
+
+
+def test_workflow_auto_spec_loads(tmp_path):
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(_auto_spec(tmp_path)),
+                         encoding="utf-8")
+    spec = ar.load_ruler_spec(str(spec_path))
+    assert spec["auto"]["objects"][0]["label"] == "laptop"
+
+
+def test_workflow_auto_spec_rejects_ply_points(tmp_path):
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(_auto_spec(tmp_path, "ply_points")),
+                         encoding="utf-8")
+    with pytest.raises(ValueError, match="point_map or mesh_render"):
+        ar.load_ruler_spec(str(spec_path))
+
+
+def test_workflow_auto_spec_rejects_bad_extent(tmp_path):
+    spec = _auto_spec(tmp_path)
+    spec["auto"]["objects"][0]["dimensions"][0]["extent"] = "diagonal"
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(ValueError, match="extent"):
+        ar.load_ruler_spec(str(spec_path))
