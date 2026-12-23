@@ -1540,3 +1540,99 @@ record (0.019) and the lowest bent one (0.068). The
 pinned full-run test now asserts the flags alongside the
 unchanged iteration-12 spans and supports, and the
 fixtures pin both sides of the threshold.
+
+
+## A second ruler object: the keyboard, identified by measurement (iteration 14)
+
+Iterations 4-5 set the external keyboard in the LiDAR frames
+aside: several near-identical full-size boards share its layout
+and differ in depth by more than a centimetre, so the silhouette
+alone could not name a model, and an unidentified object cannot
+be looked up. Iteration 14 identifies it the way the module
+itself works: measure first, then let the measurements
+constrain the lookup.
+
+### The measurements
+
+On the capture's metric point maps (the sensor is metric, so
+these are direct measurements, not solves), with the module's
+footprint tools:
+
+| span | frame 420 | frame 250 | frame 120 |
+| --- | --- | --- | --- |
+| depth, coverage estimator | 0.13466 | 0.13465 | 0.13435 |
+| depth, trimmed extent | 0.1329 | -- | -- |
+| width, trimmed extents (both long edges) | 0.4313 / 0.4314 | truncated | truncated |
+
+The board's far end leaves the frame in frames 250 and 120, so
+only its depth is measurable there; frame 420 shows the whole
+board. The depth reads agree across the three frames to
+0.3 mm; the width's two independent extents agree to 0.1 mm.
+Measured centre: depth 0.1345 m, width 0.4313 m. The bands used
+for the identification are depth +/- 1.2 percent
+([0.1329, 0.1361] m -- the low edge is the trimmed read, the
+spread between the two estimators) and width +/- 1.5 percent
+([0.4248, 0.4378] m). For scale, the control object on the same
+maps (the laptop, true 312.7 x 221.2 mm) reads within
++0.07 / -1.9 percent on depth and -0.04 / +2.1 percent on width
+with the trimmed estimator, and the coverage construction was
+validated on this capture class in iteration 12.
+
+### The candidates
+
+Manufacturer-stated sizes for the boards matching the visible
+class (full-size with a separate navigation cluster and
+numeric keypad, low-profile keys, multi-device switching; a
+"logi" logo is legible on the frame in frame 420, and three
+dedicated device-switch keys sit right of F12):
+
+| candidate | long axis (mm) | front to back (mm) | source | against the bands |
+| --- | --- | --- | --- | --- |
+| Logitech Signature Slim K950 | 433.8 | 134.8 | Logitech support, specification page | inside both |
+| Logitech MX Mechanical | 433.85 | 131.55 | Logitech specification datasheet | depth below |
+| Logitech MX Keys S | 430.2 | 131.63 | Logitech support, specification page | depth below |
+| Logitech MX Keys | 430.2 | 131.63 | Logitech specification datasheet | depth below |
+| Logitech K375s | 435.5 | 137.5 | retailer listings quoting the manufacturer | depth above (width inside) |
+| Keychron K5 Max | 424 | 119 | Keychron specification, via retailers | both below |
+| Keychron K5 SE | 435 | 120 | Keychron specification, via retailers | depth below |
+| NuPhy Air96 V2 | 373.4 | 132.5 | NuPhy product page | width far below (compressed 96-percent class) |
+| Apple Magic Keyboard with Numeric Keypad | 418.7 | 114.9 | Apple technical specifications | both below |
+| Razer DeathStalker V2 Pro | 437 | 139 | Razer manual | depth above |
+| Corsair K100 Air | 437 | 156 | Corsair manual and specifications | depth above |
+
+### Verdict
+
+Exactly one candidate survives on both spans: the **Logitech
+Signature Slim K950**, 433.8 x 134.8 mm. The visible details
+agree with it (the logo, the three device-switch keys, icon
+keys above the numeric keypad, dual Mac/Windows legends,
+lowercase key legends). The strength of the claim, recorded
+plainly: the K950 sits 0.2 percent from the measured depth
+centre, while the nearest rivals sit 2.2 percent away in
+opposite directions (MX Mechanical below, K375s above), so the
+identification holds for any depth band up to about
++/- 2.1 percent and would fail at +/- 2.5 percent, where the
+question would have stayed open.
+
+### The combined solves
+
+Each proof frame now solves twice in the real-scene suite:
+with the laptop's two footprint spans alone (the iteration-4
+cases, assertions unchanged) and with the keyboard's depth
+span added as a third ruler from an independent object. The
+keyboard's size is looked up live through the MCP tools from
+the manufacturer's specification page, which yields both
+stated values to the extractor. Measured:
+
+| frame | laptop only | laptop + keyboard | posterior std (log) | keyboard leave-one-out |
+| --- | --- | --- | --- | --- |
+| 250 | 1.40307 (-0.04%) | 1.40388 (+0.02%) | 0.0242 -> 0.0185 | -0.06% |
+| 120 | 1.37316 (-0.13%) | 1.37588 (+0.07%) | 0.0265 -> 0.0198 | -0.20% |
+
+(Errors against each frame's bounding-box-diagonal
+normaliser.) The independent object barely moves either scale
+-- the two objects agree -- and tightens the posterior
+standard deviation by about a quarter on both frames, which is
+what a second ruler is for. Frame 420's footprint spans are
+pinned in the suite as the identification evidence; it is not
+a solve frame.
