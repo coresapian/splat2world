@@ -416,6 +416,177 @@ def test_live_workflow_lidar_pipeline_mesh(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Iteration 21: the packaged workflow's automatic mode on the
+# pipeline reconstruction (mesh_render input).  The hand-picked
+# packaged case above accepts at 0.0113113 m per unit (-1.49
+# percent against the trajectory reference).  The automatic
+# path -- detection and outline on the run's real photograph
+# (frame_000246.jpg in the capture store), measurement on the
+# mesh-rendered point map -- was measured this iteration and
+# does NOT reach a scale; the failure stages are the record:
+#
+# * Detection on the photograph returns the laptop's true box
+#   ([389, 291, 881, 1022], IoU 0.95 against the frame-250
+#   hand box) as the laptop prompt's second candidate, and
+#   the external keyboard's box as its first.
+# * Box route, true laptop box: gated out -- the mesh deck
+#   trips the hollow / wrong-plane diagnostic (plane residual
+#   ratio 0.043, the iteration-6 reading of this mesh) and the
+#   edge-line estimator is unavailable on its footprint; its
+#   box spans (37.4 / 37.0 units) are the merged box region,
+#   not the laptop (hand outline: 27.0 / 20.0).  The keyboard
+#   box candidate is gated on coverage support (0.10 against
+#   the 0.35 floor), as on the LiDAR frames.
+# * Colour-outline fallback, true laptop box: the outline is
+#   found but its footprint measurement fails (the plane fit's
+#   SVD does not converge over the mesh's holed, lumpy deck
+#   samples); the keyboard-box outline attempt is truncated at
+#   the frame edge, so its long extent cannot be used.
+# * The keyboard contributes exactly one observation through
+#   its own colour outline (depth span 10.692 units; implied
+#   scale 0.01261, +9.8 percent against the trajectory
+#   reference) -- one ruler short of the solver's minimum, so
+#   the verdict is rejected and no scaled PLY is written.
+#
+# The hand-picked workflow above therefore remains the
+# pipeline route; this case pins the automatic outcome so a
+# future change to any stage has to reckon with it.
+# ---------------------------------------------------------------------------
+
+K950_SUPPORT_URL = (
+    "https://support.logi.com/hc/en-001/articles/"
+    "19189479934999-Specification-K950"
+)
+DETECT_DIR = os.environ.get(
+    "ACCIDENTAL_RULERS_DETECT_DIR",
+    "/Volumes/Work-Code/test-envs/rulers-detect",
+)
+# Hand-picked laptop box for the capture frames around 246
+# (the frame-250 box from the real-scene tests; frame 246's
+# viewpoint is a few frames earlier and its detected true box
+# overlaps this at IoU 0.95).
+LAPTOP_GT_BOX_246 = (403, 294, 877, 1012)
+
+
+def _box_iou(a, b):
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    union = ((a[2] - a[0]) * (a[3] - a[1])
+             + (b[2] - b[0]) * (b[3] - b[1]) - inter)
+    return inter / union if union > 0 else 0.0
+
+
+def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(PIPELINE_PLY) or not os.path.exists(
+            os.path.join(PIPELINE_SPARSE, "cameras.bin")):
+        pytest.skip("lidar-desk pipeline output not present on this machine")
+    if not os.path.isfile(os.path.join(DETECT_DIR, "bin", "python")):
+        pytest.skip("detector environment not present on this machine")
+    monkeypatch.setenv("ACCIDENTAL_RULERS_DETECT_DIR", DETECT_DIR)
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
+
+    with open(PIPELINE_PLY, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).hexdigest()
+    reference = _trajectory_reference(PIPELINE_SPARSE, CAPTURE_DIR)
+    assert 0.0105 < reference < 0.0125
+
+    def lookup(target):
+        return {"source_url": WIKIPEDIA_URL, "target_m": target}
+
+    spec = {
+        "scene": "lidar desk, 98-frame pipeline run (automatic workflow)",
+        "input": {
+            "kind": "mesh_render",
+            "path": PIPELINE_PLY,
+            "sparse_dir": PIPELINE_SPARSE,
+            "frame": FRAME_NAME,
+        },
+        "reference_m_per_unit": reference,
+        "auto": {
+            "image": os.path.join(CAPTURE_DIR, "rgb", FRAME_NAME),
+            "objects": [
+                {"label": "laptop",
+                 "object": "MacBook Pro 14-inch (real scene)",
+                 "dimensions": [
+                     {"dimension": "width", "extent": "long",
+                      "lookup": lookup(0.3127)},
+                     {"dimension": "depth", "extent": "short",
+                      "lookup": lookup(0.2212)},
+                 ]},
+                {"label": "keyboard",
+                 "object": "Logitech Signature Slim K950 (real scene)",
+                 "dimensions": [
+                     {"dimension": "depth", "extent": "short",
+                      "lookup": {"source_url": K950_SUPPORT_URL,
+                                 "target_m": 0.1348}},
+                 ]},
+            ],
+        },
+    }
+    spec_path = tmp_path / "lidar_desk_auto_spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    code = ar.scale_main([str(spec_path), "--out-dir", str(out_dir)])
+    report_path = out_dir / "scale-report.json"
+    if not report_path.exists():
+        pytest.skip(f"packaged workflow could not run here (exit {code})")
+    report = json.loads(report_path.read_text())
+    statuses = [row["status"] for row in report["lookups"].values()]
+    if statuses and all(s.startswith("failed") for s in statuses):
+        pytest.skip(f"live web unavailable for the lookups: {statuses}")
+
+    # The verdict: rejected, no scale, no scaled PLY, and the
+    # original mesh untouched.
+    assert code == 2, report["reasons"]
+    assert report["verdict"] == "rejected"
+    assert report["scale_m_per_unit"] is None
+    assert report["error_vs_reference"] is None
+    assert str(report["scaled_ply"]).startswith("not written")
+    assert report["input"]["unchanged"] is True
+    with open(PIPELINE_PLY, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == original_hash
+
+    auto = report["auto"]
+    rows = {row["label"]: row for row in auto["objects"]}
+
+    laptop = rows["laptop"]
+    assert laptop["status"] == "no usable candidate box"
+    assert laptop["route"] is None
+    assert laptop["outline"]["used_candidate"] is None
+    assert all(attempt.get("reason")
+               for attempt in laptop["outline"]["attempts"])
+    true_box = max(
+        laptop["candidates"],
+        key=lambda c: _box_iou(c["box_image"], LAPTOP_GT_BOX_246))
+    assert _box_iou(true_box["box_image"], LAPTOP_GT_BOX_246) >= 0.7
+    # The mesh's known diagnostic, firing on the true box.
+    assert true_box["measurement"]["suspect_outline"] is True
+    assert any("suspect outline" in reason
+               for reason in true_box["gate_reasons"])
+    assert all(cand["gate_reasons"] for cand in laptop["candidates"])
+
+    keyboard = rows["keyboard"]
+    assert keyboard["route"] == "colour-outline"
+    assert keyboard["outline"]["used_candidate"] is not None
+    assert len(auto["observations"]) == 1
+    obs = auto["observations"][0]
+    assert "K950" in obs["name"] and obs["dimension"] == "depth"
+    median = keyboard["lookups"]["depth"]["distribution"]["median_m"]
+    implied = median / obs["relative_span"]
+    # Measured: implied 0.01261 against the trajectory
+    # reference -- about +10 percent, and on its own it is one
+    # ruler short of a solve either way.
+    assert 0.04 < implied / reference - 1.0 < 0.17
+    assert report["accepted"] is False
+    assert report["rulers_used"] == []
+
+
+# ---------------------------------------------------------------------------
 # Iteration 17: "auto" specification validation (offline -- these
 # tests only load specifications; the automatic run itself is
 # exercised by the gated tests in

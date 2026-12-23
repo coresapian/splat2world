@@ -4296,10 +4296,15 @@ def detect_outline(image_path, box=None, prompt=None) -> dict:
 #   own evidence, under a selection rule stated here in full:
 #
 #   1. A candidate is usable only when its measurement succeeds,
-#      is not flagged suspect_outline, has edge-line spans, and
+#      is not flagged suspect_outline, has edge-line spans,
 #      -- where coverage spans were computed -- rests on at
 #      least AUTO_MIN_COVERAGE_SUPPORT coverage support on both
-#      axes.  (On the real frames this gate is what separates
+#      axes, and -- where it carries two or more dimensions of
+#      its object -- its own dimensions imply scales that agree
+#      within AUTO_MAX_SELF_DISAGREEMENT_LOG in log space
+#      (iteration 21; the colour-outline fallback applies the
+#      same check to its attempts).  (On the real frames the
+#      coverage gate is what separates
 #      the laptop's true box, support 0.72 to 0.83, from the
 #      keyboard-region box the laptop prompt also returns,
 #      support 0.23 to 0.30, whose two implied scales happen to
@@ -4354,6 +4359,45 @@ def detect_outline(image_path, box=None, prompt=None) -> dict:
 
 AUTO_MIN_COVERAGE_SUPPORT = 0.35
 AUTO_SPAN_REL_UNCERTAINTY = 0.03
+# Iteration 21: the self-consistency ceiling for the automatic
+# path.  A candidate (box or colour outline) that carries two or
+# more dimensions of one object implies one scale per dimension;
+# a real measurement of that object implies nearly the same
+# scale from each (the laptop's true boxes on the real capture
+# frames spread 0.01 to 0.03 in log space).  A candidate whose
+# own dimensions imply scales spread wider than this is not a
+# measurement of the named object at all -- on frame 420 of the
+# real capture the detector returns the external keyboard's box
+# for the laptop prompt as well, and that one box's two extents,
+# cross-paired with the two objects' sizes, implied scales
+# spread 0.44 (laptop pairing) and 0.38 (keyboard pairing) in
+# log space, yet agreed with each other closely enough, one
+# extent each, for the solver to accept a scale 39 percent off
+# the sensor reference.  The ceiling sits between the measured
+# honest cases (at most 0.03) and every measured false case (at
+# least 0.21: the frame-420 outline pairing; the box pairings
+# sit at 0.38 and above, the pipeline mesh's merged boxes at
+# 0.31 and above).  It is an additional gate, not a replacement
+# for the coverage gate: measured on frames 250 and 120, the
+# keyboard-region box the laptop prompt also returns there has
+# self-consistent spans at the wrong scale and is separated by
+# coverage support, not by this check.
+AUTO_MAX_SELF_DISAGREEMENT_LOG = 0.20
+
+
+def _implied_scale_spread_log(implied_scales) -> float | None:
+    """Log-space spread of a candidate's own implied scales.
+
+    ``implied_scales`` maps dimension name to the scale that
+    dimension alone implies (looked-up median over measured
+    span).  Returns None when fewer than two dimensions carry
+    an implied scale -- a single-dimension candidate has no
+    internal consistency to check.
+    """
+    logs = [math.log(v) for v in implied_scales.values() if v > 0]
+    if len(logs) < 2:
+        return None
+    return max(logs) - min(logs)
 
 
 def _box_region(arr, quad, expand):
@@ -5125,6 +5169,18 @@ def auto_solve_rulers(point_map, detections, objects, *,
                         if span and span > 0:
                             cand["implied_scales"][dim["dimension"]] = (
                                 dim["distribution"].median_m / span)
+                    spread = _implied_scale_spread_log(
+                        cand["implied_scales"])
+                    cand["implied_scale_spread_log"] = spread
+                    if (spread is not None
+                            and spread > AUTO_MAX_SELF_DISAGREEMENT_LOG):
+                        reasons.append(
+                            f"the candidate's own dimensions disagree: "
+                            f"implied scales spread {spread:.2f} in log "
+                            f"space, above the "
+                            f"{AUTO_MAX_SELF_DISAGREEMENT_LOG} ceiling -- "
+                            f"the box is not a measurement of this "
+                            f"object (iteration 21)")
                 cand["gate_reasons"] = reasons
                 cand["usable"] = not reasons
                 candidates.append(cand)
@@ -5340,6 +5396,22 @@ def auto_solve_rulers(point_map, detections, objects, *,
                     new_obs.append(obs)
                 if blocked is not None or not new_obs:
                     attempt["reason"] = blocked or "no usable dimension"
+                    attempts.append(attempt)
+                    continue
+                spread = _implied_scale_spread_log({
+                    obs.dimension: obs.size.median_m / obs.relative_span
+                    for obs in new_obs
+                    if obs.size is not None and obs.relative_span > 0})
+                attempt["implied_scale_spread_log"] = spread
+                if (spread is not None
+                        and spread > AUTO_MAX_SELF_DISAGREEMENT_LOG):
+                    attempt["reason"] = (
+                        f"the outline's own dimensions disagree: "
+                        f"implied scales spread {spread:.2f} in log "
+                        f"space, above the "
+                        f"{AUTO_MAX_SELF_DISAGREEMENT_LOG} ceiling -- "
+                        f"the outline is not a measurement of this "
+                        f"object (iteration 21)")
                     attempts.append(attempt)
                     continue
                 agreement = 0.0
