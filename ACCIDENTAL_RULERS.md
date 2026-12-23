@@ -338,10 +338,7 @@ picking. The corners are picked by a person, or by an agent, in a
 rendered view of the scene — for `mesh_render`, a render of the
 mesh from the named frame (the tests pick them from the rendered
 depth and the frame photograph) — and written into the
-specification as pixel coordinates in perimeter order. Automatic
-ruler detection remains unimplemented (see Limits), so this manual
-step is the honest current workflow, stated here rather than
-glossed over.
+specification as pixel coordinates in perimeter order. The optional local detector (iteration 16, see Ruler candidates) can propose candidate boxes for a scene, but a box's corners are not the object's corners in perspective, so this picking step remains the honest workflow, stated here rather than glossed over.
 
 ### Proof on a real pipeline output
 
@@ -388,38 +385,90 @@ dimensions), and confirm the residuals in the report are small.
 
 ## Ruler candidates
 
-Automatic detection of rulers in images is **not implemented** (see
-Limits). The implemented candidate step is the manual-prompt path:
-a human, or an agent viewing the scene, supplies the object labels
-visible in it, and the module turns each label into the dimensions
-worth measuring and a ready-made lookup query per dimension —
-`ruler_propose_queries` on the MCP server, or:
+Labels come from three sources: a human, an agent viewing the
+scene, or -- since iteration 16 -- an optional local detector.
+The detector is GroundingDINO (`IDEA-Research/grounding-dino-base`;
+GroundingDINO is released under the Apache License 2.0) run
+locally on CPU through Hugging Face Transformers, exposed as
+`ruler_detect` on the MCP server and `detect_rulers` in the
+library. It returns, per prompt label, the bounding boxes it finds
+and the propose-queries output for each detected label, so a
+detection flows straight into the lookup workflow above.
 
-```bash
-python3 accidental_rulers.py propose "door" "soda can" "IKEA BILLY bookcase"
-```
+The detector stack (PyTorch + Transformers) is heavyweight, so it
+lives in a SEPARATE Python environment that this module's core
+neither imports nor requires: the environment variable
+`ACCIDENTAL_RULERS_DETECT_DIR` names that environment's directory
+(it must contain `bin/python`; the model weights cache lives under
+its `hf-cache/`). The repository ships `detection_runner.py`,
+which that environment's interpreter executes as a subprocess.
+`automatic_detection_status()` reports the route as available only
+when the environment is configured and a check subprocess has
+actually loaded the model there; every test in this repository
+passes with the stack absent. Measured environment on the test
+machine: Python 3.12.16, torch 2.16.0, transformers 5.27.1,
+pillow 13.0.0, numpy 2.5.5; the base weights are a one-time
+download of about 0.9 GB from the Hugging Face hub, cached
+locally, and inference runs entirely on this machine (CPU,
+about 1.05 s per prompt per frame; all six evaluation prompts
+together about 6.5 s per frame; model load from the local cache
+about 1.1 s).
 
-The same command reports the automatic-detection status honestly:
-the repository's detector is WildDet3D / WildTrack3D (see
-`wildtrack3d_adapter.py`), a text-prompted video tracking model that
-needs its own weights and a GPU environment; it is not importable
-from this module's environment, so no detection result is ever
-fabricated here. Proposals assert no sizes — every proposed query
-still goes through search, fetch, confirmation and evidence
-recording like any other ruler.
+Measured evaluation (iteration 16), on frames 250, 120 and 420 of
+the real capture the other proofs use, prompts "laptop" and
+"keyboard" (the scene's known rulers) plus the distractors
+"book", "mug", "phone" and "can", threshold 0.25, scored against
+the bounding boxes of the hand-picked outlines in the real-scene
+tests:
+
+| Frame | Prompt | Best box score | IoU | Corner error |
+| --- | --- | --- | --- | --- |
+| 250 | laptop | 0.269 | 0.935 | 14.0 px |
+| 250 | keyboard | 0.268 | 0.926 | 34.6 px |
+| 120 | laptop | 0.265 | 0.809 | 55.8 px |
+| 120 | keyboard | 0.294 | 0.873 | 46.3 px |
+| 420 | keyboard | 0.320 | 0.923 | 32.1 px |
+
+Frame 420 has no hand-picked laptop outline (the laptop base was
+never picked for that frame), so its laptop box is not scored;
+the box returned for "laptop" there coincides with the keyboard
+region. Distractors mostly return nothing: frames 250 and 120
+return no book, mug, phone or can boxes at all; frame 420 returns
+one "book" box (0.257, on the desk at the left) and two "mug"
+boxes, one of them the keyboard region. Two honest caveats.
+First, scores are low in absolute terms (0.25 to 0.32 at the
+operating threshold), and the top-scoring box is not always the
+right object: for "laptop" on frames 250 and 120 the top box
+(0.287 / 0.311) sits on the keyboard region, and the box matching
+the picked laptop outline is the second one -- consumers must
+treat every returned box as a candidate, not take the first.
+Second, a box is an approximate starting outline only: its
+corners are not the object's corners in perspective, so corners
+are still picked on the object itself before the footprint tools
+measure. Detection proposes; it never measures, and it never
+asserts a size.
+
+The smaller `grounding-dino-tiny` model was measured first and
+rejected on evidence: at the same 0.25 threshold it returns no
+boxes at all on frames 250 and 120 and one whole-image box on
+frame 420 (IoU 0.33); at a 0.05 threshold the true boxes exist
+(best IoU about 0.90) but score 0.15 to 0.25, ranked among dozens
+of whole-image and partial boxes, so no fixed threshold separates
+them. OWLv2 and YOLO-World were not tried: the first route met
+the stated bar (IoU at least 0.7 for both rulers on at least two
+of three frames) at the base model size. The repository's own
+detector, WildDet3D / WildTrack3D (see `wildtrack3d_adapter.py`),
+remains unwired: it needs its own weights and a GPU environment.
 
 Iteration 3 re-checked automatic detection beyond the repository's
-own detector, in every Python environment present on the test
-machine: the repository virtual environment, the system Python, and
-every environment under the machine's test-environment directory
-(only the repository's own exists). The check looked for twelve
-modules: torch, transformers, ultralytics, groundingdino, owlvit,
-open_clip, segment_anything, sam2, mmdet, detectron2, cv2 and PIL.
-None of the detection-capable ones is installed anywhere checked
-(the system Python has PIL only, which cannot detect). The status
-function in the module reports this checked list, so the answer is
-auditable from the code. No new heavyweight dependency was added;
-the manual-prompt path above remains the candidate step.
+own detector, in every Python environment then present on the test
+machine, looking for twelve modules (torch, transformers,
+ultralytics, groundingdino, owlvit, open_clip, segment_anything,
+sam2, mmdet, detectron2, cv2 and PIL): none of the
+detection-capable ones was installed anywhere. That check answered
+"is one installed"; iteration 16 answered the separate question
+"can one run here" by installing one, in its own environment, and
+measuring it as above.
 
 ## Limits
 
@@ -441,9 +490,7 @@ the manual-prompt path above remains the candidate step.
   chords remain the fallback for non-planar rulers, with the
   accuracy the iteration-3 example shows.
 - Ruler measurement input is supplied, or computed from two endpoints
-  on a point/depth map. **Automatic detection and segmentation of
-  rulers in images is not implemented** — the candidate step above is
-  a manual-prompt path, for the reason stated there.
+  on a point/depth map. **Detection is boxes only, and optional.** The local detector (see Ruler candidates) proposes candidate boxes and labels; it does not segment, and its box corners are not measurement corners. Segmentation of rulers in images is not implemented, and without the detector environment the candidate step is the manual-prompt path described there.
 - Search backends are free public endpoints and some are bot-walled
   from some networks at some times; the tools report those failures
   per backend instead of hiding them, and the cache means a size only

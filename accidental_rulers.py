@@ -43,6 +43,7 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
@@ -70,6 +71,10 @@ __all__ = [
     "solve_scale",
     "propose_ruler_queries",
     "automatic_detection_status",
+    "DetectionFailure",
+    "detection_environment",
+    "detection_check",
+    "detect_rulers",
     "span_from_point_map",
     "span_from_depth",
     "rectangle_spans_from_point_map",
@@ -3835,25 +3840,21 @@ def distribution_from_evidence(
 
 
 # ---------------------------------------------------------------------------
-# Ruler candidates: the manual-prompt path (automatic detection status)
+# ---------------------------------------------------------------------------
+# Ruler candidates: labels from a human, an agent, or the detector
 #
-# The repo's object detector is WildDet3D / WildTrack3D (see
-# wildtrack3d_adapter.py): a text-prompted video tracking model that
-# needs its own model weights and a GPU environment.  It is not
-# importable from this module's environment, so automatic ruler
-# detection in images remains unimplemented here -- stated plainly,
-# not stubbed.  Iteration 3 re-checked the wider environment for any
-# other already-installed text-prompted detector (GroundingDINO,
-# Ultralytics, Transformers pipelines, OWL-ViT, OpenCLIP, Segment
-# Anything, SAM 2, MMDetection, Detectron2, OpenCV, PyTorch): none
-# is installed in the repo test environment, and the system Python
-# has Pillow only.  See automatic_detection_status() for the live
-# check and ACCIDENTAL_RULERS.md for the record.  What IS implemented is the manual-prompt path an
-# agent or user actually drives today: supply object labels seen in a
+# The implemented candidate step turns object labels into lookup
+# queries (propose_ruler_queries below): supply labels seen in a
 # scene ("door", "soda can", "IKEA BILLY bookcase") and get back, per
 # label, the dimensions worth measuring and a ready-made lookup query
-# for each.  The agent then runs the normal search -> fetch -> record
-# workflow for those queries.
+# for each.  Labels can come from a human, from an agent viewing the
+# scene, or -- since iteration 16 -- from the optional local
+# text-prompted detector (detect_rulers, further below), which also
+# returns a bounding box per candidate.  The repository's own
+# detector is WildDet3D / WildTrack3D (see wildtrack3d_adapter.py):
+# a text-prompted video tracking model that needs its own weights
+# and a GPU environment; it is not wired into this module, and
+# automatic_detection_status() reports both routes honestly.
 # ---------------------------------------------------------------------------
 
 _RULER_DIMENSION_HINTS: dict[str, list[str]] = {
@@ -3920,10 +3921,14 @@ def propose_ruler_queries(labels: list[str]) -> list[dict]:
 def automatic_detection_status() -> dict:
     """Report whether automatic ruler detection can run here, honestly.
 
-    Checks for the repo's detector stack (WildDet3D, imported lazily
-    by wildtrack3d_adapter.py, and PyTorch).  Detection is reported
-    unavailable unless both are importable; this function never fakes
-    a detection result.
+    Two routes are reported.  The repository's own detector
+    (WildDet3D, imported lazily by wildtrack3d_adapter.py) is not
+    wired into this module.  The optional local detector
+    (GroundingDINO in a separate environment; see detect_rulers) IS
+    wired, and is reported available only when its environment is
+    configured and its check -- actually loading the model in that
+    environment -- has passed.  This function never fakes a
+    detection result.
     """
     import importlib.util
 
@@ -3936,31 +3941,202 @@ def automatic_detection_status() -> dict:
         name: importlib.util.find_spec(name) is not None
         for name in checked
     }
-    wilddet = importable["wilddet3d"]
-    torch = importable["torch"]
-    available = wilddet and torch
+    local = detection_check()
+    available = bool(local.get("verified"))
+    if available:
+        reason = (
+            "local detector verified in its separate environment "
+            f"({local.get('environment')}): model {local.get('model')}, "
+            f"torch {local.get('torch')}, transformers "
+            f"{local.get('transformers')}, model load "
+            f"{local.get('load_s')} s measured in the check subprocess. "
+            "detect_rulers / ruler_detect run it on CPU; boxes are "
+            "starting outlines only (see detect_rulers)"
+        )
+    else:
+        reason = (
+            "local detection unavailable: "
+            + str(local.get("reason", "not configured"))
+            + ".  No text-prompted detection stack is importable from "
+              "this module's own environment either (checked modules "
+              "below); use propose_ruler_queries with labels supplied "
+              "by a human or an agent viewing the scene"
+        )
     return {
         "available": available,
-        "detector": "WildDet3D / WildTrack3D (wildtrack3d_adapter.py)",
-        "wilddet3d_importable": wilddet,
-        "torch_importable": torch,
-        "checked_modules": importable,
-        "reason": (
-            "detector stack importable; detection itself is not wired "
-            "into this module yet"
-            if available
-            else "no text-prompted detection stack is importable from "
-                 "this module's environment: iteration 3 re-checked "
-                 "the repo test environment and the system Python for "
-                 "WildDet3D, PyTorch, GroundingDINO, Ultralytics, "
-                 "Transformers, OWL-ViT, OpenCLIP, Segment Anything, "
-                 "SAM 2, MMDetection, Detectron2 and OpenCV, and none "
-                 "is installed (the system Python has Pillow only).  "
-                 "Automatic detection remains unimplemented; use "
-                 "propose_ruler_queries with labels supplied by a "
-                 "human or an agent viewing the scene"
+        "detector": (
+            f"GroundingDINO ({DETECTION_MODEL_ID}) via Transformers, "
+            "local CPU, separate environment"
+            if available else
+            "none available (WildDet3D is the repository's detector "
+            "and is not wired into this module)"
         ),
+        "local_detection": local,
+        "wilddet3d_importable": importable["wilddet3d"],
+        "torch_importable": importable["torch"],
+        "checked_modules": importable,
+        "reason": reason,
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Optional local detection (iteration 16)
+#
+# A text-prompted open-vocabulary detector can take the candidate
+# step's first half: given an image and label prompts, it returns a
+# bounding box per candidate.  The measured route is GroundingDINO
+# (IDEA-Research/grounding-dino-base, Apache License 2.0) run locally
+# on CPU through Hugging Face Transformers, in a SEPARATE Python
+# environment named by the ACCIDENTAL_RULERS_DETECT_DIR environment
+# variable, because the detector stack (PyTorch + Transformers) is
+# heavyweight and this module's core must import and pass every test
+# without it.  The repository ships detection_runner.py, which that
+# environment's interpreter executes; this module talks to it over a
+# subprocess and JSON.  Measured on the real capture frames (see
+# ACCIDENTAL_RULERS.md for the full table): the base model localises
+# the scene laptop and keyboard at intersection-over-union 0.81 to
+# 0.94 against the hand-picked outlines, at about one second per
+# prompt per frame on CPU.  The tiny model was measured first and is
+# not used: its true boxes score 0.15 to 0.25, below any usable
+# threshold, so at the standard 0.25 threshold it returns nothing.
+#
+# Detection proposes; it never measures.  A bounding box is an
+# approximate starting outline only -- its corners are not the
+# object's corners in perspective -- so the workflow stays: detection
+# (or a human, or an agent viewing the scene) proposes candidates,
+# corners are then picked on the object itself, and the footprint
+# tools measure.
+# ---------------------------------------------------------------------------
+
+DETECTION_MODEL_ID = "IDEA-Research/grounding-dino-base"
+DETECTION_THRESHOLD = 0.25
+DETECTION_ENV_VAR = "ACCIDENTAL_RULERS_DETECT_DIR"
+
+
+class DetectionFailure(Exception):
+    """The optional local detector could not run."""
+
+
+_detection_check_cache: dict = {}
+
+
+def detection_environment() -> str | None:
+    """Directory of the optional detector environment, or None.
+
+    The environment is configured, never assumed: the
+    ACCIDENTAL_RULERS_DETECT_DIR environment variable must name a
+    directory containing bin/python (the detector environment's
+    interpreter) for detection to be offered at all.
+    """
+    path = os.environ.get(DETECTION_ENV_VAR, "").strip()
+    if path and os.path.isfile(os.path.join(path, "bin", "python")):
+        return path
+    return None
+
+
+def _run_detection_runner(args: list[str], timeout: float) -> dict:
+    env_dir = detection_environment()
+    if env_dir is None:
+        raise DetectionFailure(
+            f"detector environment not configured: set {DETECTION_ENV_VAR}")
+    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "detection_runner.py")
+    env = dict(os.environ)
+    hf_home = os.path.join(env_dir, "hf-cache")
+    if os.path.isdir(hf_home):
+        env.setdefault("HF_HOME", hf_home)
+    proc = subprocess.run(
+        [os.path.join(env_dir, "bin", "python"), runner, *args],
+        capture_output=True, text=True, timeout=timeout, env=env)
+    if proc.returncode != 0:
+        raise DetectionFailure(
+            f"detection runner failed ({proc.returncode}): "
+            f"{proc.stderr.strip()[-500:]}")
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def detection_check() -> dict:
+    """Verify the optional detector by actually loading its model.
+
+    Runs the runner's check mode in the detector environment, which
+    imports PyTorch and Transformers there and loads the model
+    weights; a verified result therefore means the load path ran,
+    not merely that files exist.  The result is cached per
+    environment directory for the life of the process.
+    """
+    env_dir = detection_environment()
+    if env_dir is None:
+        return {"configured": False, "verified": False,
+                "reason": "detector environment not configured: set "
+                          f"{DETECTION_ENV_VAR} to the detector "
+                          "environment directory (see "
+                          "ACCIDENTAL_RULERS.md, Ruler candidates)"}
+    if env_dir not in _detection_check_cache:
+        try:
+            out = _run_detection_runner(["--check"], timeout=900)
+            _detection_check_cache[env_dir] = {
+                "configured": True,
+                "verified": bool(out and out.get("ok")),
+                "environment": env_dir,
+                **(out or {}),
+            }
+        except Exception as exc:  # subprocess, timeout, JSON, runner
+            _detection_check_cache[env_dir] = {
+                "configured": True, "verified": False,
+                "environment": env_dir,
+                "reason": f"detector check failed: {exc}",
+            }
+    return _detection_check_cache[env_dir]
+
+
+def detect_rulers(image_path, prompts, threshold: float = DETECTION_THRESHOLD) -> dict:
+    """Detect candidate rulers in an image with the local detector.
+
+    ``prompts`` are plain object labels (\"laptop\", \"keyboard\").
+    Returns, per label, the boxes found (xyxy pixel coordinates in
+    the image), their scores, and -- for labels with at least one
+    box -- the propose_ruler_queries output, so a detection flows
+    straight into the normal lookup workflow.  When the detector
+    environment is not configured or fails its check, returns
+    ``available: False`` with the reason; a detection result is
+    never fabricated.
+    """
+    check = detection_check()
+    if not check.get("verified"):
+        return {"available": False, "image": str(image_path),
+                "reason": check.get("reason", "detector unavailable"),
+                "detections": []}
+    out = _run_detection_runner(
+        ["--image", str(image_path),
+         "--prompts", ",".join(str(p) for p in prompts),
+         "--threshold", str(threshold)],
+        timeout=1800)
+    detections = []
+    for label, entry in (out.get("detections") or {}).items():
+        detections.append({
+            "label": label,
+            "boxes_xyxy": entry["boxes"],
+            "scores": entry["scores"],
+            "infer_s": entry.get("infer_s"),
+            "proposals": (propose_ruler_queries([label])
+                          if entry["boxes"] else []),
+        })
+    return {
+        "available": True,
+        "image": str(image_path),
+        "model": out.get("model"),
+        "device": out.get("device"),
+        "threshold": threshold,
+        "image_size": out.get("image_size"),
+        "load_s": out.get("load_s"),
+        "detections": detections,
+        "note": "boxes are approximate starting outlines only; their "
+                "corners are not the object's corners in perspective "
+                "-- pick corners on the object itself before "
+                "measuring with the footprint tools",
+    }
+
 
 
 # ---------------------------------------------------------------------------

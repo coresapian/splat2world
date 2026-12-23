@@ -356,6 +356,21 @@ def test_propose_ruler_queries_manual_path():
     assert "available" in status and status["reason"]
 
 
+def test_detection_unconfigured_is_honest(monkeypatch):
+    # Without ACCIDENTAL_RULERS_DETECT_DIR the optional local
+    # detector is not configured: status and detect_rulers must say
+    # so plainly and return no detections (never a fabricated box).
+    monkeypatch.delenv("ACCIDENTAL_RULERS_DETECT_DIR", raising=False)
+    assert ar.detection_environment() is None
+    out = ar.detect_rulers("frame.jpg", ["laptop"])
+    assert out["available"] is False
+    assert out["detections"] == []
+    assert "not configured" in out["reason"]
+    status = ar.automatic_detection_status()
+    assert status["available"] is False
+    assert status["local_detection"]["configured"] is False
+
+
 # ---------------------------------------------------------------------------
 # Live web lookup (the point of the module).  Skips -- never fakes -- when
 # the real web is unreachable from this machine.
