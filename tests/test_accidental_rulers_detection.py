@@ -334,3 +334,204 @@ def test_workflow_auto_spec_frame250(tmp_path, monkeypatch):
     assert report["error_vs_reference"] == pytest.approx(0.0, abs=0.015)
     assert report["auto"]["objects"][0]["status"] == "selected"
     assert report["input"]["unchanged"] is True
+
+
+# ---------------------------------------------------------------------------
+# Iteration 18: the keyboard height-band diagnosis.
+#
+# Iteration 17 explained the keyboard's automatic failure as a
+# merged surface: the board's top sits 15 to 20 mm above the
+# desk, comparable to the box route's on-plane tolerance, so the
+# on-plane set merges board and desk into one band.  Iteration 18
+# tested the obvious fix -- select only the raised height band
+# inside the box and measure that -- and measured first whether
+# the heights inside the keyboard's detector boxes separate into
+# bands at this depth resolution at all.  They do not, and the
+# merged-surface explanation is revised (see ACCIDENTAL_RULERS.md,
+# iteration 18):
+#
+# * Relative to the box's own centre-fit plane (which lands on
+#   the board top), the board interior is a tight core (median
+#   absolute deviation sigma 1.6 to 2.0 mm), but the desk ring
+#   just outside the hand-picked board outline has its median
+#   only 4.9 to 5.6 mm below the board top -- 2.8 to 3.1 core
+#   sigmas, not the physical 15 to 20 mm step -- with a spread
+#   (tenth percentile near -30 mm) far wider than the offset.
+#   The desk in this depth data is not a second plane; it is a
+#   broad smear whose upper tail overlaps the board's band, and
+#   55 to 69 percent of the ring falls inside the box route's
+#   on-plane tolerance.  The best single height threshold keeps
+#   81 to 84 percent of the board while rejecting only 61 to
+#   67 percent of the ring.
+# * The board's own top is warped at the several-millimetre
+#   level (iteration 14: the keycap rows read as a coherent
+#   warp), so a thin band around the fitted plane slices a
+#   central strip out of the board instead of its footprint:
+#   a +/-3 mm band reads a short extent of 0.069 relative units
+#   on frame 250 against the true 0.096, and on frame 120 the
+#   banded footprint's coverage support stays below the gate
+#   floor on both frames.
+# * The laptop control shows why the single-plane route
+#   survives there: the deck's core is tighter (sigma 1.4 to
+#   1.6 mm), the deck fills about half its box region against
+#   the board's 0.35, and a -3 mm threshold keeps 98 percent of
+#   the deck.
+#
+# The tests below pin those measured facts on the real frames,
+# so the conclusion is reproducible and a future capture at a
+# better depth resolution can show different numbers and
+# reopen the question.  No banded mode is implemented: the
+# data does not support one.
+# ---------------------------------------------------------------------------
+
+KBD_QUADS_RGB = {
+    250: [(1248, 732), (1012, 922), (1290, 1382), (1766, 1411)],
+    120: [(1273, 775), (1012, 950), (1306, 1390), (1757, 1404)],
+}
+LAP_QUADS_RGB = {
+    250: [(403, 439), (739, 294), (877, 917), (474, 1012)],
+    120: [(510, 425), (735, 355), (872, 940), (450, 1025)],
+}
+TRUE_KBD_SHORT = {250: 0.0960, 120: 0.0980}
+
+
+def _in_quad(coords, quad, scale=1.0):
+    quad = [np.array(p, dtype=float) for p in quad]
+    centroid = np.mean(quad, axis=0)
+    scaled = [centroid + (p - centroid) * scale for p in quad]
+    sides = []
+    for i in range(4):
+        a = scaled[i]
+        edge = scaled[(i + 1) % 4] - a
+        sides.append(edge[0] * (coords[:, 1] - a[1])
+                     - edge[1] * (coords[:, 0] - a[0]))
+    stack = np.stack(sides)
+    return (stack >= 0).all(axis=0) | (stack <= 0).all(axis=0)
+
+
+def _box_height_samples(frame, label, quad_rgb):
+    """Heights (mm) of a detected box's points off its centre-fit
+    plane, split by the hand-picked outline into object interior
+    and the desk ring just outside it (evaluation ground truth
+    only; nothing in the library uses the hand outlines)."""
+    relative_map, normaliser = _relative_map(frame)
+    metric_map = relative_map * normaliser
+    det = ar.detect_rulers(_frame(frame), ["laptop", "keyboard"])
+    entry = {d["label"]: d for d in det["detections"]}[label]
+    box_img = max(entry["boxes_xyxy"],
+                  key=lambda b: _iou(b, GT_BBOX[(frame, label)]))
+    sx, sy = 256 / 1920.0, 192 / 1440.0
+    box = [box_img[0] * sx, box_img[1] * sy,
+           box_img[2] * sx, box_img[3] * sy]
+    quad = [[box[0], box[1]], [box[2], box[1]],
+            [box[2], box[3]], [box[0], box[3]]]
+    _grid, origin, normal, _resid = ar._box_plane_fit(
+        metric_map, quad, 0.30)
+    region, coords = ar._box_region(metric_map, quad, 0.05)
+    heights = (region - origin) @ normal * 1000.0
+    kq = [[x / 7.5, y / 7.5] for x, y in quad_rgb]
+    board = _in_quad(coords, kq, 0.96)
+    ring = _in_quad(coords, kq, 1.18) & ~_in_quad(coords, kq, 1.02)
+    if np.median(heights[ring]) > np.median(heights[board]):
+        heights = -heights  # plane-normal sign is arbitrary
+    return heights, board, ring, relative_map, box, normaliser
+
+
+def _mad_sigma(values):
+    return float(1.4826 * np.median(
+        np.abs(values - np.median(values))))
+
+
+def test_keyboard_height_bands_not_separable():
+    for frame in (250, 120):
+        heights, board, ring, _rel, _box, _n = _box_height_samples(
+            frame, "keyboard", KBD_QUADS_RGB[frame])
+        b, r = heights[board], heights[ring]
+        # The board fills only about a third of its box region.
+        assert board.mean() < 0.42
+        sigma = _mad_sigma(b)
+        assert 1.0 < sigma < 3.0, f"frame {frame}: sigma {sigma:.2f}"
+        # The local desk level sits only a few millimetres below
+        # the board top in the data -- a few core sigmas, not the
+        # physical step -- so the bands overlap.
+        offset = float(np.median(r) - np.median(b))
+        assert -9.0 < offset < -3.0, f"frame {frame}: offset {offset:.1f}"
+        assert abs(offset) / sigma < 4.5
+        # The best height threshold that keeps most of the board
+        # still keeps a large share of the desk ring.
+        best_rejection = 0.0
+        for t in np.arange(-14.0, 2.1, 0.5):
+            if np.mean(b > t) >= 0.78:
+                best_rejection = max(best_rejection, float(np.mean(r <= t)))
+        assert 0.0 < best_rejection < 0.75, (
+            f"frame {frame}: best ring rejection {best_rejection:.2f}")
+
+
+def test_laptop_height_band_control():
+    for frame in (250, 120):
+        heights, deck, _ring, _rel, _box, _n = _box_height_samples(
+            frame, "laptop", LAP_QUADS_RGB[frame])
+        d = heights[deck]
+        # The deck fills about half its box region and its core
+        # is tighter than the keyboard's -- the single-plane
+        # route's on-plane set is dominated by one surface.
+        assert deck.mean() >= 0.42
+        assert _mad_sigma(d) < 2.5
+        mode = float(np.median(d))
+        core = float(np.mean(np.abs(heights - mode) < 3.0))
+        assert core >= 0.55, f"frame {frame}: core fraction {core:.2f}"
+
+
+def _banded_box_measurement(relative_map, box, width_mm, normaliser):
+    """The iteration-18 band experiment, run with the library's
+    own machinery: keep the points within +/- width_mm of the
+    box centre-fit plane's top mode, then the usual plane refit,
+    principal axes, largest dense cluster and edge-line spans."""
+    quad = [[box[0], box[1]], [box[2], box[1]],
+            [box[2], box[3]], [box[0], box[3]]]
+    _grid, origin, normal, _resid = ar._box_plane_fit(
+        relative_map, quad, 0.30)
+    region, _coords = ar._box_region(relative_map, quad, 0.05)
+    dist = (region - origin) @ normal
+    mode = float(np.median(dist[dist > np.percentile(dist, 60)]))
+    width = width_mm / 1000.0 / normaliser
+    band = region[np.abs(dist - mode) <= width]
+    assert len(band) >= 100
+    origin2, normal2, _r2 = ar._robust_plane_fit(band)
+    rot = ar._pca_projections(band, origin2, normal2)
+    kept = band[ar._largest_dense_cluster(rot)]
+    rot = ar._pca_projections(kept, origin2, normal2)
+    lo = np.quantile(rot, 0.001, axis=0)
+    hi = np.quantile(rot, 1 - 0.001, axis=0)
+    outline = np.array([[lo[0], lo[1]], [hi[0], lo[1]],
+                        [hi[0], hi[1]], [lo[0], hi[1]]])
+    edge_line = ar._edge_line_spans(
+        rot, outline, [(1.0, 0.0), (0.0, 1.0)], coverage=True)
+    spans = sorted((float(hi[i] - lo[i]) for i in range(2)),
+                   reverse=True)
+    supports = None
+    if edge_line is not None:
+        spans = sorted((float(s) for s in edge_line["spans"]),
+                       reverse=True)
+        if edge_line.get("coverage") is not None:
+            supports = [c["support"] for c in edge_line["coverage"]]
+    return spans, supports
+
+
+def test_keyboard_height_band_measurement_still_gates_out():
+    for frame in (250, 120):
+        _h, _b, _r, relative_map, box, normaliser = \
+            _box_height_samples(frame, "keyboard", KBD_QUADS_RGB[frame])
+        spans, supports = _banded_box_measurement(
+            relative_map, box, 3.0, normaliser)
+        # Even where a span lands near the truth, the banded
+        # footprint is not coverage-supported: the quality gate
+        # would still refuse the keyboard on both frames.
+        assert supports is not None
+        assert min(supports) < ar.AUTO_MIN_COVERAGE_SUPPORT, (
+            f"frame {frame}: supports {supports}")
+        if frame == 250:
+            # And on frame 250 the band slices a strip out of
+            # the warped board top: the short extent reads far
+            # under the board's true depth extent.
+            assert spans[1] < 0.85 * TRUE_KBD_SHORT[frame], spans

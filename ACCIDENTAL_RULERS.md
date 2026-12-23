@@ -2011,3 +2011,80 @@ real-frame suite in `tests/test_accidental_rulers_detection.py`
 (library on both frames, the MCP tool, and the packaged
 workflow command on frame 250), which skips unless the
 capture and the detector environment are both present.
+
+## The keyboard height-band diagnosis: the bands are not there (iteration 18)
+
+Iteration 17 explained the keyboard's automatic failure as a
+merged surface: the board's top sits 15 to 20 mm above the
+desk, comparable to the box route's on-plane tolerance, so the
+on-plane set merges board and desk. The obvious fix is a
+height-banded box measurement -- select the raised band's
+points inside the box and measure those. Iteration 18 measured
+whether the heights inside the keyboard's detector boxes
+separate into bands at this depth resolution before building
+anything. They do not, and the merged-surface explanation is
+revised.
+
+Method: for the tight detector box on frames 250 and 120 (the
+candidates iteration 17 arbitrates), heights of the box
+region's points were taken relative to the box's own
+centre-fit plane, which lands on the board top. The hand-picked
+board outline from iteration 14 splits the points, for
+evaluation only, into board interior and the desk ring just
+outside the outline. The laptop's boxes are the control.
+
+| Quantity | Keyboard 250 | Keyboard 120 | Laptop 250 | Laptop 120 |
+| --- | --- | --- | --- | --- |
+| Object share of box region | 0.36 | 0.35 | 0.54 | 0.46 |
+| Object core sigma (MAD, mm) | 1.98 | 1.58 | ~1.3 | ~1.1 |
+| Desk-ring median below object top (mm) | 5.6 | 4.9 | -- | -- |
+| Separation in core sigmas | 2.8 | 3.1 | -- | -- |
+| Ring share within about 7 mm of the object top | 0.55 | 0.69 | 0.31 | -- |
+| Best threshold: object recall / ring rejection | 0.81 / 0.61 | 0.84 / 0.67 | 0.98 / 0.72 | -- |
+
+What the data shows instead of two bands:
+
+- The desk near the board is not a second plane. Its ring
+  median sits only about 5 mm below the board top in the
+  depth data -- not the physical 15 to 20 mm step -- and its
+  spread (tenth percentile near -30 mm, 17 percent of the box
+  region deeper than -15 mm, including below-desk content at
+  the frame edge where the board is truncated) is far wider
+  than the offset. A two-component fit over the box heights
+  finds the board's component (sigma about 4 mm) against a
+  lower component with sigma about 20 mm: a smear, not a
+  surface. More than half of the near desk falls inside the
+  box route's on-plane tolerance of the board plane.
+- The board's own top is warped at the several-millimetre
+  level (iteration 14 measured the keycap rows as a coherent
+  warp), so the tolerance that holds the whole board
+  necessarily admits the smear's upper tail -- and a thin
+  band cuts the board instead: a +/-3 mm band around the top
+  mode reads a short extent of 0.069 relative units on frame
+  250 against the true 0.096, because the band keeps only the
+  central strip where the warped top crosses it. On frame 120
+  the banded spans can land near the truth at one band width,
+  but the footprint's coverage support stays below the gate
+  floor (0.23 to 0.29 against 0.35), so the gate still
+  refuses, and the width that comes close differs per frame.
+- The laptop survives the single-plane route for measured
+  reasons, not luck: its deck core is tighter (sigma 1.4 to
+  1.6 mm for the fitted component), the deck fills about
+  half its box region against the board's 0.35, about two
+  thirds of the box region lies within +/-3 mm of the deck's
+  mode, and a -3 mm threshold would keep 98 percent of the
+  deck. One surface dominates its box; no surface dominates
+  the keyboard's.
+
+So no banded mode is implemented: at this depth resolution
+there is no height criterion, stated in advance and tuned on
+these cases, that separates board from desk -- the measured
+failure is the union of a warped board top, a smeared desk
+whose local level nearly reaches the board's band, and
+frame-edge truncation, not two crisp surfaces merged by a
+wide tolerance. The hand-picked tight outline remains the
+keyboard's working route (iteration 14). The gated tests in
+`tests/test_accidental_rulers_detection.py` (iteration 18
+section) pin the numbers above on the real frames, so a
+future capture at a better depth resolution can show
+different numbers and reopen the question.
