@@ -844,6 +844,27 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     outline's own edge directions, where the coverage
     construction does not apply -- its coverage fields are
     None).
+
+    Iteration 13: the width collapse is diagnosed, and the
+    diagnosis is geometry, not fitter.  The side edge [3, 0]'s
+    per-slice boundary estimates are stepped -- +0.5 at both
+    ends, -1.25 over the back third, -6.9 over a middle
+    stretch -- and the mesh's own vertices and face centroids
+    under the same surface selection reproduce the same three
+    plateaus, so the reconstruction's side boundary is
+    genuinely not straight in plan.  The envelope rounds move
+    that edge's line by only about 0.02 of offset from the
+    symmetric fit, and slab-wide estimates equal the band's
+    in every slice, so neither candidate fitter cause
+    survives measurement; no fitter change ships.  What ships
+    is the bent-edge diagnostic in edge_line_fits
+    (slice_resid_rms / slice_resid_rms_rel / slice_est_range
+    / bent_edge): this mesh's [3, 0] edge reads a relative
+    RMS of 0.129 and flags, the torn front edge 0.167 and the
+    other side edge 0.068 flag, the straight hinge edge
+    [0, 1] reads 0.004 and stays clear -- and the spans,
+    supports and solve asserted here are unchanged from
+    iteration 12, as a diagnostic-only change requires.
     """
     ply_path = os.environ.get(
         "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
@@ -985,6 +1006,28 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     assert rect["low_coverage_support"] is True
     assert poly["spans_coverage"] is None
     assert poly["coverage_support"] is None
+    # Iteration 13: the bent-edge diagnostic names why the
+    # width support collapses.  The side edge [3, 0]'s slice
+    # estimates are stepped in the mesh itself (+0.5 at both
+    # ends, -1.25 over the back third, -6.9 over a middle
+    # stretch; the mesh's vertices and face centroids
+    # reproduce the same plateaus), so its fitted line sits
+    # above the recessed middle slices and almost no width
+    # position has both side edges supported.  The hinge edge
+    # [0, 1], whose estimates are constant, stays clear; the
+    # torn front edge [2, 3] flags as well.  The flag is
+    # diagnostic only: the spans and supports asserted above
+    # are the iteration-12 ones, unchanged.
+    rect_fits = {tuple(fit["edge"]): fit
+                 for fit in rect["edge_line_fits"]}
+    assert rect_fits[(0, 1)]["bent_edge"] is False
+    assert rect_fits[(3, 0)]["bent_edge"] is True
+    assert rect_fits[(3, 0)]["slice_resid_rms_rel"] > (
+        ar.BENT_EDGE_RESID_REL)
+    assert rect_fits[(2, 3)]["bent_edge"] is True
+    assert rect_fits[(1, 2)]["bent_edge"] is True
+    assert all("bent_edge" in fit
+               for fit in poly["edge_line_fits"])
     # The planar spans stay on record in the same results, and
     # the planar depth over-measurement is visible in them.  The
     # factor was 1.57 against the iteration-8 trimmed warp span

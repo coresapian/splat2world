@@ -1430,3 +1430,113 @@ low-support warning set, the polygon coverage fields
 None, and the solve accepted with all rulers retained
 inside the same 10 percent tolerance (measured -0.6
 percent, spread 1.068).
+
+
+## Bent-edge diagnostic: the side edge is stepped, not mis-fitted (iteration 13)
+
+Iteration 12 left one defect named but unexplained: on the
+full-run pipeline mesh the width axis has no coverage span
+(support 0.005, below the 0.05 floor) because the side edge
+[3, 0]'s fitted line sits about 1.6 units above its own
+boundary slice estimates over its middle slices, so almost
+no width position has both side edges supported at once.
+Iteration 13 diagnosed that edge before changing anything,
+testing the three candidate causes in turn.
+
+### The slice estimates are stepped
+
+The edge's fourteen per-slice boundary estimates (the
+fitter's own numbers, point-map band, in-plane units along
+the edge from corner 3 to corner 0):
+
+| slice position | estimate |
+| --- | --- |
+| ends and near-ends (5 slices) | +0.20 to +0.56 |
+| back third (4 slices) | -1.34 to -1.23 |
+| middle stretch (2 slices) | -6.88, -6.91 |
+| remaining slices | -0.66, one empty, one sparse |
+
+Three plateaus, not a curve: a quadratic fitted through
+the estimates reduces the residual RMS only from 2.90 to
+2.33, because steps are not curvature. The fitted line
+(offset +0.34, slope +0.01) sits below the genuine ends,
+about 1.6 above the back-third plateau and about 7 above
+the middle stretch -- where any straight line through
+these estimates must sit.
+
+### Cause (a), the envelope rounds: excluded
+
+Refitting the edge stage by stage: the symmetric
+MAD-trimmed fit is (offset 0.368, slope -0.100); after the
+two envelope rounds it is (0.344, +0.006). The envelope
+travel on this edge is about 0.02 of offset -- two orders
+of magnitude below the 1.6-unit offset in question. (The
+edge whose fit the envelope rounds do move is the hinge
+edge, by about 0.17, toward its constant estimates.)
+
+### Cause (c), the band selection: excluded
+
+Recomputing every slice estimate from the whole slab (no
+top-quartile band restriction) gives identical values in
+all fourteen slices, and the outermost points are dense
+(hundreds per slice) except in the deep middle stretch,
+where the band is thin (46 and 15 points) because the
+surface itself is thin there.
+
+### Cause (b), the mesh geometry: confirmed
+
+The mesh's own vertices, transformed into the rendered
+point map's frame (the test renderer's back-projection is
+a rigid transform of the mesh frame, so spans and shapes
+are comparable after it) and put through the same surface
+selection and wide gate (20,285 vertices), reproduce the
+plateaus slice by slice: +0.60 / +0.39 / +0.21 at the front
+end, -1.21 to -1.41 over the back third, -6.91 in the
+middle stretch, +0.54 / +0.57 at the hinge end. Face
+centroids (36,251 in the gate) agree, and put the deep
+stretch at -6.90 to -7.08 over three consecutive slices.
+The planar-mode selection (plane tolerance, no warp
+surface) shows the same stepped pattern in its own frame.
+The LiDAR control is the contrast: on frame 250's point
+map of the same laptop, all four edges' estimates are
+constant to about 0.01 and all slices support.
+
+So the reconstruction's side boundary is genuinely not
+straight in plan: it steps inboard in two stretches, one
+of them about 7 units deep -- the same class of finding
+as iteration 11's missing front-left, one edge over. No
+fitter change is honest here. A line cannot follow steps,
+and a refit or a relaxed support test that manufactured
+width support across the recessed stretches would read
+the width from geometry that is not at the edge -- the
+front tear's failure in the opposite direction. The
+edge-line width fallback stands, and the full-run solve
+is unchanged: accepted at -0.6 percent, spread 1.068, all
+rulers retained, width support still 0.005.
+
+### What ships: the bent-edge diagnostic
+
+Every edge fit in `edge_line_fits` (all routes) now also
+reports `slice_resid_rms` (the scatter of the edge's slice
+estimates around its fitted line), `slice_resid_rms_rel`
+(the same relative to the mean span), `slice_est_range`
+(the estimates' full range) and `bent_edge`, set when the
+relative RMS exceeds `BENT_EDGE_RESID_REL` (0.04). The
+flag changes no span, support count or policy; it names,
+in the report, the edges whose straight-line model is a
+fiction. Measured with the shipped normalisation:
+
+| case | straight edges (max rel RMS) | bent edges (rel RMS) |
+| --- | --- | --- |
+| synthetic clean / contaminated / saddle | 0.007 | -- |
+| synthetic trapezoid | 0.002 | torn edge [2, 3]: 0.074 |
+| LiDAR frames 250 / 120 | 0.019 | -- |
+| full-run mesh, hinge edge [0, 1] | 0.004 | -- |
+| full-run mesh, side edges [1, 2] / [3, 0] | -- | 0.068 / 0.129 |
+| full-run mesh, torn front edge [2, 3] | -- | 0.167 |
+
+The threshold sits between the highest straight case on
+record (0.019) and the lowest bent one (0.068). The
+pinned full-run test now asserts the flags alongside the
+unchanged iteration-12 spans and supports, and the
+fixtures pin both sides of the threshold.
