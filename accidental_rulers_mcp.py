@@ -57,9 +57,13 @@ Tools
   the result.
 - ``ruler_propose_queries(labels)`` -- the manual-prompt candidate
   path: turn object labels seen in a scene into lookup queries.
-  Automatic detection in images is NOT implemented (the repo's
-  detector, WildDet3D, is not importable from this environment);
-  labels are supplied by the human or the agent viewing the scene.
+- ``ruler_detect(image_path, prompts)`` -- the optional local
+  detector (GroundingDINO in a separate environment, configured by
+  the ACCIDENTAL_RULERS_DETECT_DIR environment variable): returns a
+  bounding box per candidate label plus the propose-queries output
+  per detected label.  Boxes are approximate starting outlines
+  only; when the environment is not configured the tool reports
+  that honestly instead of fabricating detections.
 
 The evidence store and lookup cache live in the directory named by
 the ACCIDENTAL_RULERS_DIR environment variable, or in
@@ -423,17 +427,42 @@ def ruler_propose_queries(labels: list[str]) -> dict:
     The manual-prompt candidate path: you (or the user) supply the
     object labels visible in a scene, and this returns, per label, the
     dimensions worth measuring and a ready-made query for
-    ruler_web_search.  Automatic detection in images is not
-    implemented -- the repo's detector (WildDet3D) is not importable
-    from this server's environment; the response's
-    ``automatic_detection`` field reports that status honestly.
-    Proposals assert no sizes; every size still goes through search,
-    fetch, confirmation and ruler_record_evidence.
+    ruler_web_search.  Labels can also come from ruler_detect, the
+    optional local detector; the response's ``automatic_detection``
+    field reports that route's status honestly.  Proposals assert
+    no sizes; every size still goes through search, fetch,
+    confirmation and ruler_record_evidence.
     """
     return {
         "proposals": ar.propose_ruler_queries(labels),
         "automatic_detection": ar.automatic_detection_status(),
     }
+
+
+@server.tool()
+def ruler_detect(image_path: str, prompts: list[str]) -> dict:
+    """Detect candidate rulers in an image with the local detector.
+
+    The optional detection step (iteration 16): a text-prompted
+    open-vocabulary detector (GroundingDINO, run locally on CPU from
+    a separate Python environment named by the
+    ACCIDENTAL_RULERS_DETECT_DIR environment variable) returns, per
+    prompt label, the bounding boxes it finds in the image, their
+    scores, and -- for labels with at least one box -- the
+    ruler_propose_queries output, so a detection flows straight
+    into the lookup workflow.
+
+    A box is an approximate starting outline ONLY: its corners are
+    not the object's corners in perspective, so corners must still
+    be picked on the object itself before the footprint tools
+    measure.  Measured accuracy on real capture frames (IoU 0.81 to
+    0.94 against hand-picked outlines for the scene laptop and
+    keyboard) is recorded in ACCIDENTAL_RULERS.md.  When the
+    detector environment is not configured or fails its load check,
+    returns ``available: False`` with the reason -- detections are
+    never fabricated.
+    """
+    return ar.detect_rulers(image_path, prompts)
 
 
 def main() -> None:
