@@ -2492,6 +2492,15 @@ COVERAGE_SUPPORT_WARN = 0.30
 COVERAGE_GRID = 401
 COVERAGE_MIN_POINTS = 8
 
+# Bent-edge flag threshold (iteration 13): an edge fit whose
+# slice estimates scatter around the fitted line by more than
+# this fraction of the mean span (residual RMS) is reported as
+# bent -- the straight-line model is a fiction for it.  The
+# measured basis and the diagnosis behind the flag are in the
+# iteration-13 section of ACCIDENTAL_RULERS.md and in the
+# comment at the diagnostic in _edge_line_spans.
+BENT_EDGE_RESID_REL = 0.04
+
 
 def _edge_line_spans(proj, outline2d, span_axes, *, coverage=False):
     """Estimate footprint spans from fitted edge lines.
@@ -2512,7 +2521,8 @@ def _edge_line_spans(proj, outline2d, span_axes, *, coverage=False):
     edge's direction against a true depth of 0.161).  Returns a
     dict with ``spans`` (one per axis), ``corners`` (the fitted
     corners as an (n, 2) array) and ``edge_fits``
-    (per-outline-edge diagnostics) and ``coverage`` (the
+    (per-outline-edge diagnostics, including the bent-edge
+    figures below) and ``coverage`` (the
     coverage-supported spans from :func:`_coverage_spans`,
     computed only when the caller passes ``coverage=True``;
     otherwise None), or ``None`` when any
@@ -2732,13 +2742,57 @@ def _edge_line_spans(proj, outline2d, span_axes, *, coverage=False):
             return None
         vals = corners_fit @ (axis / norm)
         spans.append(float(vals.max() - vals.min()))
+    mean_span = float(np.mean(spans))
+    # Bent-edge diagnostic (iteration 13).  Each edge fit also
+    # reports how far its own slice boundary estimates scatter
+    # around the fitted line: ``slice_resid_rms`` (and
+    # ``slice_resid_rms_rel``, relative to the mean span),
+    # ``slice_est_range`` (the estimates' full range), and
+    # ``bent_edge``, set when the relative RMS exceeds
+    # BENT_EDGE_RESID_REL.  The full-run pipeline mesh's side
+    # edge [3, 0] is the measured case behind this: its slice
+    # estimates are stepped (+0.5 at both ends, -1.25 over the
+    # back third, -6.9 over a middle stretch -- the mesh's own
+    # vertices and face centroids reproduce the same plateaus,
+    # so the reconstruction's boundary is genuinely not
+    # straight there), its fitted line necessarily sits about
+    # 1.6 units above the recessed middle plateaus, and its
+    # width-axis coverage support collapses for exactly that
+    # reason.  The envelope rounds move that edge's line by
+    # only about 0.02 of offset from the symmetric fit, and
+    # slab-wide estimates equal the band's in every slice, so
+    # neither the fitter nor the band selection is the cause
+    # and no fitter change follows: the flag is diagnostic
+    # only and changes no span, support count or policy.  The
+    # threshold sits between the straight edges on record
+    # (relative RMS at most 0.019: the synthetic fixtures at
+    # 0.002-0.007, the LiDAR frames' edges at 0.003-0.019) and
+    # the bent or torn ones (at least 0.068: the trapezoid
+    # fixture's torn edge at 0.074, the full-run mesh's two
+    # side edges and its torn front edge at 0.068-0.167).
+    for fit, ed in zip(edge_fits, edge_data):
+        resids = [rec["resid"] for rec in ed["slices"]
+                  if rec["resid"] is not None]
+        ests = [rec["est_s"] for rec in ed["slices"]
+                if rec["est_s"] is not None]
+        rms = (float(np.sqrt(np.mean(np.square(resids))))
+               if resids else None)
+        fit["slice_resid_rms"] = rms
+        fit["slice_resid_rms_rel"] = (
+            float(rms / mean_span)
+            if rms is not None and mean_span > 0 else None)
+        fit["slice_est_range"] = (
+            float(max(ests) - min(ests)) if len(ests) >= 2 else None)
+        fit["bent_edge"] = bool(
+            fit["slice_resid_rms_rel"] is not None
+            and fit["slice_resid_rms_rel"] > BENT_EDGE_RESID_REL)
     coverage_spans = None
     if coverage:
         coverage_spans = _coverage_spans(
-            edge_data, corners_fit, span_axes, float(np.mean(spans)))
+            edge_data, corners_fit, span_axes, mean_span)
         if coverage_spans is not None:
             for fit, cov in zip(edge_fits, _edge_support_counts(
-                    edge_data, float(np.mean(spans)))):
+                    edge_data, mean_span)):
                 fit["slices_supported"] = cov
     return {"spans": spans, "corners": corners_fit,
             "edge_fits": edge_fits, "coverage": coverage_spans}

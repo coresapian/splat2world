@@ -1256,3 +1256,45 @@ def test_coverage_recovers_depth_with_missing_corner():
     # The width span is barely affected (its edges are
     # complete); its coverage span stays close to the truth.
     assert result["span_a_coverage"] == pytest.approx(width, rel=0.03)
+
+
+# ---------------------------------------------------------------------------
+# Iteration 13: the bent-edge diagnostic.  The full-run mesh's
+# side edge [3, 0] is genuinely stepped in the reconstruction
+# (see ACCIDENTAL_RULERS.md), so the honest output is a
+# per-edge straightness figure in edge_line_fits, not a fitter
+# change.  The fixtures pin the flag's two sides: straight
+# edges stay clear, a torn edge flags.
+# ---------------------------------------------------------------------------
+
+
+def test_bent_edge_diagnostic_clear_on_straight_fixtures():
+    for builder, args in ((_synthetic_rectangle_map, (False,)),
+                          (_synthetic_rectangle_map, (True,)),
+                          (_synthetic_warped_rectangle_map, ())):
+        point_map, corners, _width, _depth = builder(*args)
+        result = ar.rectangle_spans_from_point_map(point_map, corners)
+        fits = result["edge_line_fits"]
+        assert fits is not None and len(fits) == 4
+        for fit in fits:
+            assert fit["slice_resid_rms"] >= 0.0
+            assert fit["slice_resid_rms_rel"] < ar.BENT_EDGE_RESID_REL
+            assert fit["slice_est_range"] >= 0.0
+            assert fit["bent_edge"] is False
+
+
+def test_bent_edge_diagnostic_flags_the_trapezoid_torn_edge():
+    point_map, corners, _width, _depth = _synthetic_trapezoid_map()
+    result = ar.rectangle_spans_from_point_map(point_map, corners)
+    fits = {tuple(fit["edge"]): fit
+            for fit in result["edge_line_fits"]}
+    # The torn front edge (the one whose corner region is
+    # removed in the fixture) is the only bent edge; the
+    # complete edges stay clear, and the flag is diagnostic
+    # only -- the coverage readout is unchanged by it.
+    assert fits[(2, 3)]["bent_edge"] is True
+    assert fits[(2, 3)]["slice_resid_rms_rel"] > ar.BENT_EDGE_RESID_REL
+    for edge in ((0, 1), (1, 2), (3, 0)):
+        assert fits[edge]["bent_edge"] is False
+    assert result["estimator"] == "coverage"
+    assert result["low_coverage_support"] is True
