@@ -391,6 +391,13 @@ rectangle and polygon footprint tools, looks its size up live,
 solves, and checks the scale against a trajectory-derived
 reference from the capture's poses.
 
+Iteration 7 adds: a second gated case in the same file for the
+full-frame, full-iteration reconstruction of the same capture
+(iteration 7 sections below), asserting the measured outcome of
+the stronger run -- acceptance on the two width rulers with both
+depth rulers rejected as outliers, at the same 10 percent
+tolerance -- rather than an improvement that did not happen.
+
 ## Example run: a real scene (iteration 3)
 
 Scene: frame 250 of a real LiDAR capture held outside the
@@ -690,3 +697,113 @@ splat PLY instead of the mesh gave footprint spans with a
 width/depth ratio of 1.05 against the true 1.41 -- the splat's
 expected-depth surface at the desk is not measurable for this
 scene, and the mesh is the pipeline output this proof uses.
+Iteration 7 below closes that splat question with the remaining
+principled render routes.
+
+## Stronger reconstruction of the same capture (iteration 7, target 1)
+
+Iteration 6's open question was whether a stronger reconstruction
+of the same capture would tighten the pipeline claim: its four
+implied scales spread over +-7 percent, which is what set the
+10 percent test tolerance. The same capture was therefore run
+through the orchestrator as-is a second time, with the full frame
+set (all 490 frames) and the documented full-run training count
+(30,000 iterations), outputs in a sibling run directory; the
+98-frame outputs were not touched. The run finished with exit
+code 0 in 27,077 seconds. COLMAP registered all 490 images; the
+mapper took 25,218 of those seconds (against 471 for 98 frames),
+training produced 779,108 Gaussians, and the TSDF stage produced
+a mesh of 918,143 vertices and 1,616,236 faces (against 300,657 /
+531,868). The gated test gained a second case
+(`test_pipeline_lidar_capture_macbook_scale_full_run`, same file)
+repeating the iteration-6 protocol exactly -- same frame, same
+ruler, same live lookup route, same reference method. Side by
+side:
+
+| | 98 frames, 7,000 iterations | 490 frames, 30,000 iterations |
+| --- | --- | --- |
+| Run time | 709 s (mapper 471 s) | 27,077 s (mapper 25,218 s) |
+| TSDF mesh | 300,657 vertices / 531,868 faces | 918,143 vertices / 1,616,236 faces |
+| Outline shrink needed | 0.02 (hinge corner patch fully invalid) | 0.00 (corner patches over 90 percent valid) |
+| Rectangle spans (width / depth) | 27.038 / 20.041 units | 27.777 / 26.519 units |
+| Polygon spans | 26.562, 21.873, 26.249, 20.529 | 27.668, 28.416, 24.102, 25.880 |
+| Plane residual ratio | 0.058 (suspect) | 0.060 (suspect) |
+| Four implied scales | 0.01043 to 0.01184 (+-7 percent) | 0.00815 to 0.01208 (+-20 percent) |
+| Solve | accepted, all four rulers used, posterior standard deviation 0.0355 | accepted, both depth rulers rejected as outliers (+4.73 / +4.16 sigma), posterior 0.0455 |
+| Solved scale | 0.011332 m/unit | 0.011579 m/unit |
+| Trajectory reference | 0.011482 m/unit (cross-check spread 1.5 percent) | 0.011639 m/unit (cross-check spread about 4 percent) |
+| Error against reference | -1.31 percent | -0.52 percent |
+
+The stronger mesh is the less measurable one. Its outline is
+complete (no shrink needed) and its residual ratio is unchanged,
+but the deck is coherently twisted where the 98-frame deck is
+merely lumpy: signed distances to the fitted plane, sampled on a
+grid over the outline, run from -3.5 to +2.3 units across the
+depth axis with the gradient flipping sign along the width -- a
+saddle the robust plane fit cannot absorb. The footprint
+therefore over-measures both depth spans by about a third
+(implied scales 0.00834 / 0.00815 against the width rulers'
+0.01126 / 0.01208), and the accepted scale rests on the two
+width rulers alone, which the solver's outlier rejection
+isolates on its own. The reference's own cross-check spread also
+widened (trimmed similarity alignment 0.01208 against the
+median's 0.01164), so the resolvable floor is worse, not better.
+
+Conclusion: the test tolerance stays at 10 percent, and the new
+case pins the outcome above -- acceptance on the two width
+rulers, both depth rulers rejected by name -- so a reconstruction
+that untwists the deck visibly changes the test. For this
+capture, reconstruction effort is not the limiting factor: five
+times the frames and four times the iterations bought a denser
+mesh, a complete outline, and a weaker claim. The extra frames
+deepened the mapper's weak-baseline drift instead of averaging
+it away, which is consistent with the capture's mostly-rotational
+camera motion noted in iteration 6.
+
+## Is the Gaussian splat itself measurable? (iteration 7, target 2 -- closed)
+
+Iteration 6 recorded that rendering the run's Gaussian splat PLY
+with the renderer's expected (mean) depth gives footprint spans
+whose width/depth ratio is 1.05 against the true 1.41: the
+expected-depth surface at the desk is not the physical surface.
+Iteration 7 tried the remaining principled depth statistics on
+the same splat (the 98-frame run's), rendered from the same
+frame-246 camera, measuring the same outline with the same
+footprint tools each time:
+
+| Depth route | Rectangle ratio | Polygon ratio | Implied scales (width / depth) |
+| --- | --- | --- | --- |
+| Expected (mean) depth | 1.047 | 1.006 | 0.01048 / 0.00776 |
+| Median along the ray (alpha-sliced) | 1.015 | 0.973 | 0.01036 / 0.00744 |
+| Opacity-threshold first hit (alpha 0.5) | 1.023 | 0.783 | 0.01008 / 0.00729 |
+
+(True ratio 1.4140; trajectory reference 0.011482 metres per
+unit; the TSDF mesh's spans on the same outline are 27.038 /
+20.041 units.)
+
+Two routes were ruled out before rendering. A true median-depth
+mode exists in the renderer's two-dimensional Gaussian variant
+only, a different Gaussian model this splat was not trained as,
+so the median above is computed by slicing the standard
+three-dimensional render: 48 far-plane steps, taking each
+pixel's depth where its accumulated alpha reaches half its
+final value. The first-hit route takes the depth where
+accumulated alpha first reaches 0.5 outright -- the same
+threshold the pipeline's own TSDF stage uses when it renders
+expected depth for fusion, which is also why there is no third
+route to try: the pipeline's only splat-to-surface step is that
+TSDF fusion, and its output is the mesh measured above.
+
+Every statistic fails the same way. The width implied scales sit
+6 to 12 percent below the reference while the depth implied
+scales sit 32 to 36 percent below it: the splat's geometry is
+elongated along the viewing rays (its depth spans read 28 to 30
+units where the mesh reads 20 to 22), so reweighting the same
+ray distribution -- mean, median, or first hit -- cannot recover
+the physical surface. The elongation is the weak-baseline
+reconstruction's own depth uncertainty baked into the Gaussians,
+not a rendering artifact.
+
+**Closed: the splat PLY is not a measurable surface with these
+render modes.** The TSDF mesh remains the pipeline output this
+module measures, and no splat measurement path is offered.
