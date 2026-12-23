@@ -777,6 +777,131 @@ def test_polygon_spans_from_points_cloud():
     assert abs(corner_extent / 0.40 - 1) > abs(result["spans"][0] / 0.40 - 1)
 
 
+
+# ---------------------------------------------------------------------------
+# Coherent-warp diagnostic and warp-aware spans (iteration 8)
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_warped_rectangle_map(seed=0, amp=0.03, hole=True):
+    """A saddle-warped rectangle in an axis-aligned point map.
+
+    Fronto-parallel construction (the style of the MCP roundtrip
+    maps) so the true spans are exact in the fitted plane's
+    coordinates: the rectangle occupies pixels x in [85, 235],
+    y in [70, 170] of a 320 x 240 map at focal 300 -- 0.50 m wide,
+    1/3 m deep, on the plane z = 1, background on z = 1.3.  With
+    ``amp`` > 0 the surface carries a saddle displacement along
+    the plane normal, q = amp * x_hat * y_hat in rectangle
+    coordinates (peak-to-peak 2 * amp; at the default amp = 0.03
+    that is warp_rel about 0.14 over the 0.4167 m mean span, the
+    full-run pipeline mesh's measured range).  Silhouette pixels
+    are blended halfway toward the background point, as in the
+    other builders.  With ``hole`` a small disc of interior pixels
+    instead shows points near the fitted plane whose in-plane
+    coordinates sit 0.12 m beyond the front edge -- the
+    through-hole / neighbouring-surface points that, on the real
+    full-run mesh, set the planar footprint's depth extent (over
+    half of its planar-selected points project outside the
+    outline there).  Returns (point_map, corners, width, depth).
+    """
+    rng = np.random.default_rng(seed)
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    x0, x1, y0, y1 = 85, 235, 70, 170
+    width = (x1 - x0) / fx
+    depth = (y1 - y0) / fy
+    ys, xs = np.mgrid[0:img_h, 0:img_w]
+    point_map = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                          np.full(xs.shape, 1.3)], axis=-1)
+    inside = (xs >= x0) & (xs <= x1) & (ys >= y0) & (ys <= y1)
+    x_hat = (xs - (x0 + x1) / 2) / ((x1 - x0) / 2)
+    y_hat = (ys - (y0 + y1) / 2) / ((y1 - y0) / 2)
+    q = amp * x_hat * y_hat
+    surf = np.stack([(xs - cx) / fx, (ys - cy) / fy, 1.0 + q],
+                    axis=-1)
+    point_map = np.where(inside[..., None], surf, point_map)
+    margin = np.minimum(np.minimum(xs - x0, x1 - xs),
+                        np.minimum(ys - y0, y1 - ys))
+    blend = np.where(inside & (margin < 1.2), 0.5, 0.0)[..., None]
+    back = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.full(xs.shape, 1.3)], axis=-1)
+    point_map = point_map * (1 - blend) + back * blend
+    if hole:
+        disc = inside & ((xs - 205) ** 2 + (ys - 150) ** 2 < 9 ** 2)
+        hole_points = np.stack(
+            [(xs - cx) / fx, (ys + 36 - cy) / fy,
+             np.full(xs.shape, 1.0)], axis=-1)
+        point_map = np.where(disc[..., None], hole_points, point_map)
+    point_map = point_map + rng.normal(0, 0.0008, point_map.shape)
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return point_map, corners, width, depth
+
+
+def test_warp_diagnostic_fires_on_saddle_warp():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    result = ar.rectangle_spans_from_point_map(
+        point_map, corners, warp_aware=False)
+    assert result["suspect_warp"] is True
+    assert result["suspect_warp_reason"]
+    assert result["warp_rel"] > ar.WARP_REL_THRESHOLD
+    assert (result["warp_residual_reduction"]
+            > ar.WARP_REDUCTION_THRESHOLD)
+    assert result["warp_mode"] == "planar"
+
+
+def test_warp_diagnostic_clear_on_clean_and_noisy_rectangles():
+    point_map, corners, width, depth = _synthetic_rectangle_map(False)
+    clean = ar.rectangle_spans_from_point_map(point_map, corners)
+    assert clean["suspect_warp"] is False
+    assert clean["warp_mode"] == "planar"
+    rng = np.random.default_rng(5)
+    noisy = point_map + rng.normal(0, 0.004, point_map.shape)
+    result = ar.rectangle_spans_from_point_map(noisy, corners)
+    # Random noise has amplitude but no coherent structure: a
+    # quadratic surface explains almost none of it, so the warp
+    # flag must stay clear (the lumpy-vs-coherent distinction).
+    assert result["suspect_warp"] is False
+    assert (result["warp_residual_reduction"]
+            < ar.WARP_REDUCTION_THRESHOLD)
+
+
+def test_warp_aware_spans_recover_warped_rectangle():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    planar = ar.rectangle_spans_from_point_map(
+        point_map, corners, warp_aware=False)
+    auto = ar.rectangle_spans_from_point_map(point_map, corners)
+    # The planar footprint's depth span is set by the through-hole
+    # points beyond the front edge: over-measured by >8 percent,
+    # the real full-run failure in miniature.
+    assert planar["span_b"] > depth * 1.08
+    # Auto mode detects the coherent warp and re-measures through
+    # the fitted surface; the planar spans stay on record.
+    assert auto["warp_mode"] == "warp-aware"
+    assert auto["spans_planar"] == [planar["span_a"], planar["span_b"]]
+    assert auto["span_a"] == pytest.approx(width, rel=0.05)
+    assert auto["span_b"] == pytest.approx(depth, rel=0.05)
+    assert (abs(auto["span_b"] / depth - 1)
+            < abs(planar["span_b"] / depth - 1) / 2)
+
+
+def test_warp_aware_forced_on_clean_map_matches_planar():
+    # Regression guard: forcing the warp-aware mode where there is
+    # no warp to remove must not move the spans materially.  Uses
+    # the axis-aligned builder (exact outline), with silhouette
+    # contamination and no saddle and no hole patch.
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map(
+        amp=0.0, hole=False)
+    planar = ar.rectangle_spans_from_point_map(
+        point_map, corners, warp_aware=False)
+    forced = ar.rectangle_spans_from_point_map(
+        point_map, corners, warp_aware=True)
+    assert forced["warp_mode"] == "warp-aware"
+    assert forced["span_a"] == pytest.approx(planar["span_a"], rel=0.02)
+    assert forced["span_b"] == pytest.approx(planar["span_b"], rel=0.02)
+
+
 def test_load_ply_points_roundtrip(tmp_path):
     verts = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 3.0],
                       [-0.5, 0.25, 100.0], [7.0, -8.0, 9.0]])

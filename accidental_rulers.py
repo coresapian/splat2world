@@ -1632,6 +1632,241 @@ def _outline_diagnostic(residual_std, mean_span, fit_distances, tol):
     }
 
 
+# ---------------------------------------------------------------------------
+# Coherent-warp diagnostic and warp-aware footprint spans (iteration 8)
+#
+# The iteration-6 diagnostic reads the plane residual, which cannot
+# tell random lumpiness from a coherent warp.  Iteration 7 measured
+# the difference on the two pipeline reconstructions of the same
+# capture: the 98-frame deck is lumpy (residual ratio 0.058, no
+# structure), while the full-run deck is twisted into a saddle
+# (signed distances -3.5 to +2.3 units across the outline, the
+# gradient flipping sign along the width), and the planar footprint
+# over-measures its depth spans by about a third, so the solver
+# accepted only by rejecting both depth rulers.
+#
+# _warp_analysis fits, alongside the plane, a quadratic surface
+# (plane plus u^2, u v, v^2 terms in the fitted plane's own in-plane
+# coordinates) to the same fit samples, after one MAD-trim round in
+# the style of _robust_plane_fit, and reports:
+#
+# * ``warp_peak_to_peak`` / ``warp_rel`` -- the fitted warp part's
+#   peak-to-peak deviation across the outline, absolute and relative
+#   to the mean span;
+# * ``warp_residual_reduction`` -- the fraction of the plane
+#   residual the quadratic terms remove.  Coherent warp is
+#   *explained* by a low-order surface; random lumpiness is not.
+#
+# Measured on the laptop deck in the three real cases:
+#
+#   case              warp_rel   reduction   reading
+#   LiDAR point map     0.008       0.04     planar (true to <1 mm)
+#   98-frame mesh       0.174       0.21     lumpy, not coherent
+#   full-run mesh       0.113       0.38     coherent saddle warp
+#
+# ``suspect_warp`` requires warp_rel above WARP_REL_THRESHOLD
+# (0.04) AND the reduction above WARP_REDUCTION_THRESHOLD (0.30):
+# amplitude alone would fire on the lumpy 98-frame deck, whose
+# large but incoherent deviations a quadratic cannot explain, and
+# reduction alone would fire on a smooth but negligible bow.
+# Together they separate the measured cases.
+#
+# Warp-aware measurement (``warp_aware=True``, or the default
+# ``None``: auto, active exactly when ``suspect_warp`` fires)
+# changes three things versus the planar footprint:
+#
+# 1. selection keeps the points within ``tol`` of the fitted
+#    quadratic *surface*, not of the plane, so a warped face is
+#    selected whole instead of as the band where it crosses the
+#    plane;
+# 2. spans are extents of the selected points flattened onto the
+#    plane -- their in-plane coordinates -- i.e. the warp is
+#    removed as a normal displacement field (a bent-but-not-
+#    stretched face keeps its true extents in those coordinates);
+# 3. the extents are gated to the outline in in-plane coordinates,
+#    expanded by WARP_GATE_EXPAND.  The planar point-map routes
+#    select their region in pixel space and never gate in plane
+#    coordinates; on the full-run mesh that admits near-plane
+#    neighbouring surfaces (desk, mat, surfaces seen through mesh
+#    holes) whose projections land far outside the outline -- over
+#    half of the planar-selected points project outside the
+#    expanded outline box there, and they, not the deck, set the
+#    depth extent.  The gate expansion (0.25) is wider than the
+#    planar region expansion (0.12) because the outline is built
+#    from corner samples displaced inboard (iteration 4 measured
+#    5-20 mm on a real map); 0.25 is the value at which the two
+#    unwarped real cases keep their planar spans (the LiDAR map is
+#    unchanged, the 98-frame mesh within 2 percent) while the
+#    warped case's spans recover toward consistency.
+#
+# The planar spans are always computed; when the warp-aware spans
+# replace them, the planar ones are kept under ``spans_planar`` and
+# ``warp_mode`` records which was reported ("planar" or
+# "warp-aware").  With ``warp_aware=False`` the measurement is the
+# planar one exactly as before, with the warp numbers still
+# reported.
+# ---------------------------------------------------------------------------
+
+WARP_REL_THRESHOLD = 0.04
+WARP_REDUCTION_THRESHOLD = 0.30
+WARP_GATE_EXPAND = 0.25
+
+
+def _quad_design(uv):
+    """Design matrix [1, u, v, u^2, u v, v^2] for (N, 2) ``uv``."""
+    uv = np.asarray(uv, dtype=float)
+    u, v = uv[:, 0], uv[:, 1]
+    return np.stack([np.ones_like(u), u, v, u * u, u * v, v * v],
+                    axis=1)
+
+
+def _surface_value(coeffs, uv):
+    """Value of a fitted plane+quadratic surface at ``uv``."""
+    return _quad_design(uv) @ coeffs
+
+
+def _warp_part_value(coeffs, uv):
+    """The quadratic (warp) part of a fitted surface at ``uv``."""
+    uv = np.asarray(uv, dtype=float)
+    return (coeffs[3] * uv[:, 0] ** 2
+            + coeffs[4] * uv[:, 0] * uv[:, 1]
+            + coeffs[5] * uv[:, 1] ** 2)
+
+
+def _warp_analysis(fit_samples, origin, normal, basis_u, basis_v,
+                   outline_uv, mean_span):
+    """Quantify coherent warp in a footprint plane fit.
+
+    Fits a plane and a plane+quadratic surface, in the plane's
+    in-plane coordinates, to ``fit_samples`` (the samples the plane
+    was fitted from), with one MAD-trim round on the graph-plane
+    residuals so a minority of off-surface samples cannot
+    manufacture a warp.  Returns ``(info, coeffs)``: the reported
+    warp numbers and the full surface coefficients (``None`` when
+    there are too few samples to fit).
+    """
+    info = {
+        "warp_peak_to_peak": None,
+        "warp_rel": None,
+        "warp_residual_reduction": None,
+        "warp_plane_residual_std": None,
+        "warp_quad_residual_std": None,
+        "suspect_warp": False,
+        "suspect_warp_reason": None,
+    }
+    pts = np.asarray(fit_samples, dtype=float)
+    pts = pts[np.all(np.isfinite(pts), axis=1)]
+    if len(pts) < 30 or not mean_span or float(mean_span) <= 0:
+        return info, None
+    rel = pts - origin
+    uv = np.stack([rel @ basis_u, rel @ basis_v], axis=1)
+    w = rel @ normal
+    design = _quad_design(uv)
+    lin, *_ = np.linalg.lstsq(design[:, :3], w, rcond=None)
+    resid = w - design[:, :3] @ lin
+    mad = float(np.median(np.abs(resid - np.median(resid)))) * 1.4826
+    keep = np.abs(resid) < max(3.0 * mad, 1e-12)
+    if int(keep.sum()) >= 30:
+        uv, w = uv[keep], w[keep]
+        design = _quad_design(uv)
+    lin, *_ = np.linalg.lstsq(design[:, :3], w, rcond=None)
+    plane_std = float(np.std(w - design[:, :3] @ lin))
+    coeffs, *_ = np.linalg.lstsq(design, w, rcond=None)
+    # Trim on the quadratic residuals as well, and refit: a small
+    # patch of foreign points inside the outline (a surface seen
+    # through a hole, sitting near the plane where the warp says
+    # the face should be displaced) otherwise bends the fitted
+    # surface toward itself at exactly its own location and then
+    # passes the surface-selection test with the corrupted fit.
+    for _ in range(2):
+        resid_q = w - design @ coeffs
+        mad_q = (float(np.median(np.abs(resid_q - np.median(resid_q))))
+                 * 1.4826)
+        keep_q = np.abs(resid_q) < max(3.0 * mad_q, 1e-12)
+        if int(keep_q.sum()) < 30 or bool(keep_q.all()):
+            break
+        uv, w = uv[keep_q], w[keep_q]
+        design = _quad_design(uv)
+        coeffs, *_ = np.linalg.lstsq(design, w, rcond=None)
+    # Both residual scales on the final trimmed sample set, so the
+    # reduction compares like with like.
+    lin, *_ = np.linalg.lstsq(design[:, :3], w, rcond=None)
+    plane_std = float(np.std(w - design[:, :3] @ lin))
+    quad_std = float(np.std(w - design @ coeffs))
+    reduction = (1.0 - quad_std / plane_std) if plane_std > 0 else 0.0
+    outline_uv = np.asarray(outline_uv, dtype=float)
+    lo, hi = outline_uv.min(axis=0), outline_uv.max(axis=0)
+    gu = np.linspace(lo[0], hi[0], 21)
+    gv = np.linspace(lo[1], hi[1], 21)
+    grid = np.stack(np.meshgrid(gu, gv), axis=-1).reshape(-1, 2)
+    warp_vals = _warp_part_value(coeffs, grid)
+    peak = float(warp_vals.max() - warp_vals.min())
+    warp_rel = peak / float(mean_span)
+    info.update({
+        "warp_peak_to_peak": peak,
+        "warp_rel": warp_rel,
+        "warp_residual_reduction": float(reduction),
+        "warp_plane_residual_std": plane_std,
+        "warp_quad_residual_std": quad_std,
+    })
+    if (warp_rel > WARP_REL_THRESHOLD
+            and reduction > WARP_REDUCTION_THRESHOLD):
+        info["suspect_warp"] = True
+        info["suspect_warp_reason"] = (
+            f"the fitted surface warps {warp_rel:.3f} of the mean "
+            f"span peak-to-peak across the outline and a quadratic "
+            f"surface explains {reduction:.2f} of the plane residual "
+            f"(thresholds {WARP_REL_THRESHOLD} and "
+            f"{WARP_REDUCTION_THRESHOLD}); the face is coherently "
+            "warped, not planar -- the warp-aware spans (surface "
+            "selection, flattened extents, outline gate) are the "
+            "ones to use"
+        )
+    return info, coeffs
+
+
+def _warp_aware_spans(region, origin, normal, basis_u, basis_v,
+                      outline2d, coeffs, tol, trim, edges):
+    """Spans of ``region`` points measured through a fitted warp.
+
+    Keeps the points within ``tol`` of the fitted quadratic
+    surface, flattens them to their in-plane coordinates, gates
+    them to the outline expanded by WARP_GATE_EXPAND in those
+    coordinates, and returns ``(spans, kept_count)`` with the
+    trimmed extents, or ``(None, 0)`` when too few points survive.
+    With ``edges`` given, each span is the extent along that
+    outline edge's in-plane direction (the polygon definition);
+    with ``edges=None`` the two spans are the extents along the
+    two basis axes themselves (the rectangle definition, matching
+    its planar spans).
+    """
+    rel = region - origin
+    uv_all = np.stack([rel @ basis_u, rel @ basis_v], axis=1)
+    w_all = rel @ normal
+    on_surf = np.abs(w_all - _surface_value(coeffs, uv_all)) < tol
+    proj = uv_all[on_surf]
+    centroid = _polygon_centroid_2d(outline2d)
+    gate = centroid + (outline2d - centroid) * (1.0 + WARP_GATE_EXPAND)
+    proj = proj[_points_in_polygon(proj[:, 0], proj[:, 1], gate)]
+    if len(proj) < 50:
+        return None, 0
+    if edges is None:
+        spans = [float(np.quantile(proj[:, k], 1.0 - trim)
+                       - np.quantile(proj[:, k], trim))
+                 for k in range(2)]
+        return spans, int(len(proj))
+    spans = []
+    for i, j in edges:
+        axis = outline2d[j] - outline2d[i]
+        length = float(np.linalg.norm(axis))
+        if length <= 0:
+            raise ValueError("degenerate outline edge")
+        vals = proj @ (axis / length)
+        spans.append(float(np.quantile(vals, 1.0 - trim)
+                           - np.quantile(vals, trim)))
+    return spans, int(len(proj))
+
+
 def rectangle_spans_from_point_map(
     point_map: np.ndarray,
     corners,
@@ -1640,6 +1875,7 @@ def rectangle_spans_from_point_map(
     tol_frac: float = 0.025,
     trim: float = 0.001,
     inset: float = 0.10,
+    warp_aware: bool | None = None,
 ) -> dict:
     """Measure both spans of a rectangular planar ruler on a point map.
 
@@ -1684,6 +1920,16 @@ def rectangle_spans_from_point_map(
     neighbouring surface coplanar with the ruler and inside the
     expanded outline would inflate the footprint; the outline is
     the only guard, so corners should hug the object.
+
+    The result also carries the coherent-warp diagnostic
+    (``warp_rel``, ``warp_residual_reduction``, ``suspect_warp``).
+    With ``warp_aware`` left as ``None`` (auto), a fit flagged as
+    coherently warped is re-measured through the fitted quadratic
+    surface -- surface selection, flattened extents, and an
+    in-plane outline gate -- and those spans are reported, with
+    the planar ones kept under ``spans_planar`` and ``warp_mode``
+    set to "warp-aware".  ``warp_aware=True`` forces that mode,
+    ``False`` pins the planar measurement.
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -1747,18 +1993,43 @@ def rectangle_spans_from_point_map(
     fit_distances = np.abs((np.array(grid) - origin) @ normal)
     diagnostic = _outline_diagnostic(
         residual_std, (span_a + span_b) / 2.0, fit_distances, tol)
-    return {
+    outline_uv = np.stack(
+        [(np.array(corner_points) - origin) @ axis_a,
+         (np.array(corner_points) - origin) @ axis_b], axis=1)
+    warp_info, warp_coeffs = _warp_analysis(
+        np.array(grid), origin, normal, axis_a, axis_b, outline_uv,
+        (span_a + span_b) / 2.0)
+    warp_mode = "planar"
+    spans_planar = None
+    used_points = int(len(on_plane))
+    if warp_coeffs is not None and (
+            warp_aware is True
+            or (warp_aware is None and warp_info["suspect_warp"])):
+        warp_spans, warp_count = _warp_aware_spans(
+            region, origin, normal, axis_a, axis_b, outline_uv,
+            warp_coeffs, tol, trim, None)
+        if warp_spans is not None:
+            spans_planar = [span_a, span_b]
+            span_a, span_b = warp_spans
+            used_points = warp_count
+            warp_mode = "warp-aware"
+    result = {
         "span_a": span_a,
         "span_b": span_b,
         **diagnostic,
+        **warp_info,
+        "warp_mode": warp_mode,
         "raw_span_a": float(raw_span_a),
         "raw_span_b": float(raw_span_b),
         "raw_edges": [float(s) for s in raw_edges],
         "plane_residual_std": residual_std,
         "plane_tol": float(tol),
-        "on_plane_points": int(len(on_plane)),
+        "on_plane_points": used_points,
         "region_points": int(len(region)),
     }
+    if spans_planar is not None:
+        result["spans_planar"] = spans_planar
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1841,7 +2112,8 @@ def _resolve_edges(edges, n):
 def _footprint_core(region_points, outline2d, origin, normal, basis_u,
                     basis_v, *, tol, trim, expand, edges,
                     pre_filtered=False, residual_std=None,
-                    fit_distances=None):
+                    fit_distances=None, fit_samples=None,
+                    warp_aware=None):
     """Shared footprint measurement on candidate points.
 
     Keeps the points that lie within ``tol`` of the fitted plane and
@@ -1870,27 +2142,58 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
         proj = proj[keep]
     if len(proj) < 50:
         raise ValueError("too few on-plane points inside the outline")
-    spans = []
-    for i, j in edges:
-        axis = outline2d[j] - outline2d[i]
-        length = float(np.linalg.norm(axis))
-        if length <= 0:
-            raise ValueError("degenerate outline edge")
-        vals = proj @ (axis / length)
-        spans.append(float(np.quantile(vals, 1.0 - trim)
-                           - np.quantile(vals, trim)))
+    def _spans_of(proj_arr):
+        out = []
+        for i, j in edges:
+            axis = outline2d[j] - outline2d[i]
+            length = float(np.linalg.norm(axis))
+            if length <= 0:
+                raise ValueError("degenerate outline edge")
+            vals = proj_arr @ (axis / length)
+            out.append(float(np.quantile(vals, 1.0 - trim)
+                             - np.quantile(vals, trim)))
+        return out
+
+    spans = _spans_of(proj)
+    diagnostic = None
+    if residual_std is not None:
+        diagnostic = _outline_diagnostic(
+            residual_std, float(np.mean(spans)), fit_distances, tol)
+    warp_info, warp_coeffs = None, None
+    if fit_samples is not None and residual_std is not None:
+        warp_info, warp_coeffs = _warp_analysis(
+            fit_samples, origin, normal, basis_u, basis_v, outline2d,
+            float(np.mean(spans)))
+    warp_mode = "planar"
+    spans_planar = None
+    used_points = int(len(proj))
+    if warp_coeffs is not None and (
+            warp_aware is True
+            or (warp_aware is None and warp_info["suspect_warp"])):
+        warp_spans, warp_count = _warp_aware_spans(
+            region, origin, normal, basis_u, basis_v, outline2d,
+            warp_coeffs, tol, trim, edges)
+        if warp_spans is not None:
+            spans_planar = spans
+            spans = warp_spans
+            used_points = warp_count
+            warp_mode = "warp-aware"
     result = {
         "spans": spans,
         "edges": [list(e) for e in edges],
         "span_a": spans[0],
         "span_b": spans[1] if len(spans) > 1 else None,
         "region_points": int(len(region)),
-        "on_plane_points": int(len(proj)),
+        "on_plane_points": used_points,
         "plane_tol": float(tol),
+        "warp_mode": warp_mode,
     }
-    if residual_std is not None:
-        result.update(_outline_diagnostic(
-            residual_std, float(np.mean(spans)), fit_distances, tol))
+    if diagnostic is not None:
+        result.update(diagnostic)
+    if warp_info is not None:
+        result.update(warp_info)
+    if spans_planar is not None:
+        result["spans_planar"] = spans_planar
     return result
 
 
@@ -1903,6 +2206,7 @@ def polygon_spans_from_point_map(
     trim: float = 0.001,
     inset: float = 0.10,
     edges=None,
+    warp_aware: bool | None = None,
 ) -> dict:
     """Measure per-edge spans of a planar polygonal ruler on a point map.
 
@@ -1978,7 +2282,8 @@ def polygon_spans_from_point_map(
                              basis_u, basis_v, tol=tol, trim=trim,
                              expand=expand, edges=edge_list,
                              pre_filtered=True, residual_std=residual_std,
-                             fit_distances=fit_distances)
+                             fit_distances=fit_distances,
+                             fit_samples=samples, warp_aware=warp_aware)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
     return result
@@ -1993,6 +2298,7 @@ def polygon_spans_from_points(
     trim: float = 0.001,
     fit_radius_frac: float = 0.30,
     edges=None,
+    warp_aware: bool | None = None,
 ) -> dict:
     """Measure per-edge spans of a planar polygonal ruler in a point cloud.
 
@@ -2062,7 +2368,8 @@ def polygon_spans_from_points(
     result = _footprint_core(pts, outline2d, origin, normal, basis_u,
                              basis_v, tol=tol, trim=trim, expand=expand,
                              edges=edge_list, residual_std=residual_std,
-                             fit_distances=fit_distances)
+                             fit_distances=fit_distances,
+                             fit_samples=fit_set, warp_aware=warp_aware)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
     return result
