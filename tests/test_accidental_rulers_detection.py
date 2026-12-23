@@ -181,10 +181,15 @@ def test_mcp_ruler_detect_frames_120_and_420(tmp_path):
 # sensor normaliser the hand-picked tests use.  Measured outcome
 # (see ACCIDENTAL_RULERS.md, iteration 17): the laptop's true box
 # is selected on both proof frames and the solves land within
-# about a percent of the reference; the keyboard's box is gated
+# about a percent of the reference; the keyboard's box was gated
 # out on both frames (its on-plane set merges board and desk),
-# so the keyboard contributes no automatic observation -- the
-# assertions below pin exactly that, not a tidier story.
+# so the keyboard contributed no automatic observation.
+# Iteration 19 changed the keyboard's route, not its outcome:
+# its box is now measured by the bounded-rectangle fit, passes
+# the measurement gate and is selected, but the fit reads a
+# dense core of the board and the solver rejects its observation
+# as an outlier -- the assertions below pin the iteration-19
+# behaviour, not the tidier story either.
 # ---------------------------------------------------------------------------
 
 import numpy as np
@@ -257,10 +262,27 @@ def _assert_auto_report(rep, normaliser, frame):
     iou = _iou(selected["box_image"], GT_BBOX[(frame, "laptop")])
     assert iou >= 0.7, f"frame {frame}: selected laptop box IoU {iou:.3f}"
     keyboard = rows["keyboard"]
-    assert keyboard["selected_candidate"] is None, keyboard
-    assert keyboard["status"] == "no usable candidate box"
-    assert all(c["gate_reasons"] for c in keyboard["candidates"])
+    # Iteration 19: the keyboard's detector box, where the
+    # merged measurement has no edge-line spans, is now measured
+    # by the bounded-rectangle fit and passes the measurement
+    # gate, so a candidate IS selected -- but the fit reads a
+    # dense core of the board, not its bounds (frame 250 short
+    # span 0.064 relative units against the true 0.096), its
+    # implied scale disagrees with the laptop's by about half a
+    # log unit, and the solver's outlier rejection discards its
+    # observation.  The keyboard still contributes nothing to
+    # the solve; the protection moved from the measurement gate
+    # to the solver, and these assertions pin exactly that.
+    assert keyboard["status"] == "selected", keyboard
+    ksel = next(
+        c for c in keyboard["candidates"]
+        if c["index"] == keyboard["selected_candidate"])
+    assert ksel["measurement"]["estimator"] == "rectangle-fit", ksel
+    assert not ksel["gate_reasons"], ksel
     solve = rep["solve"]
+    rejected_names = [r["name"] for r in solve["rulers_rejected"]]
+    assert any("K950" in name for name in rejected_names), (
+        rejected_names)
     assert rep["verdict"] == "accepted", solve
     # Measured live (iteration 17): -0.53 / +0.33 percent,
     # inside the ~1 percent band the brief sets; the asserted
@@ -535,3 +557,57 @@ def test_keyboard_height_band_measurement_still_gates_out():
             # the warped board top: the short extent reads far
             # under the board's true depth extent.
             assert spans[1] < 0.85 * TRUE_KBD_SHORT[frame], spans
+
+
+# ---------------------------------------------------------------------------
+# Iteration 19: the bounded-rectangle fit on the real boxes.
+#
+# The fit is proven on synthetic fixtures that mirror the
+# measured failure (tests/test_accidental_rulers.py: merged
+# short extent +48 percent, fit within about 3 percent).  On
+# the real frames it reads a dense core of the board instead
+# of its bounds -- the board's on-plane density is dominated
+# by a coherent core strip (the warped top's near-plane band,
+# at the perspective-favoured range), and the density-cliff
+# score fits that core on every weighting tried (plane-
+# closeness, counts, local area footprint).  These tests pin
+# the measured real behaviour: on the keyboard's hand-outlined
+# boxes the rectangle is the extent source (the merged
+# measurement has no edge-line spans there) and its short
+# span reads well under the board's true depth extent; on
+# the laptop's boxes the fit stays advisory and the edge-line
+# measurement is untouched.
+# ---------------------------------------------------------------------------
+
+
+def test_rectangle_fit_real_keyboard_boxes_read_a_core():
+    for frame in (250, 120):
+        relative_map, _normaliser = _relative_map(frame)
+        b = GT_BBOX[(frame, "keyboard")]
+        box = [b[0] * 256 / 1920, b[1] * 192 / 1440,
+               b[2] * 256 / 1920, b[3] * 192 / 1440]
+        res = ar.box_spans_from_point_map(relative_map, box)
+        assert res["rectangle_fit"] is not None
+        assert res["rectangle_used"] is True, res["rectangle_reason"]
+        assert res["estimator"] == "rectangle-fit"
+        # The core read: the short span lands well under the
+        # board's true depth extent on both frames (measured
+        # 0.064 / 0.073 against 0.096 / 0.098).
+        assert res["span_short"] < 0.85 * TRUE_KBD_SHORT[frame], (
+            frame, res["span_short"])
+        # And well under the merged band's short extent, which
+        # is the opposite error.
+        assert res["span_short"] < res["span_short_merged"]
+
+
+def test_rectangle_fit_real_laptop_boxes_stay_advisory():
+    for frame in (250, 120):
+        relative_map, _normaliser = _relative_map(frame)
+        b = GT_BBOX[(frame, "laptop")]
+        box = [b[0] * 256 / 1920, b[1] * 192 / 1440,
+               b[2] * 256 / 1920, b[3] * 192 / 1440]
+        res = ar.box_spans_from_point_map(relative_map, box)
+        assert res["rectangle_used"] is False
+        assert res["estimator"] == "edge-line"
+        assert res["span_long"] == res["span_long_edge_line"]
+        assert res["span_short"] == res["span_short_edge_line"]

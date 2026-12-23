@@ -2088,3 +2088,92 @@ keyboard's working route (iteration 14). The gated tests in
 section) pin the numbers above on the real frames, so a
 future capture at a better depth resolution can show
 different numbers and reopen the question.
+
+## The bounded-rectangle fit: proven on fixtures, reads a core on the real board (iteration 19)
+
+Iteration 18 named the one untested route: spatial. The board
+is a rectangle with sharp spatial boundaries; the desk points
+around it are the contamination. Iteration 19 built the
+bounded-rectangle fit over the box measurement's own on-plane
+set and measured where it works and where it does not.
+
+Formulation (stated in the code header before tuning): the
+on-plane points are weighted by plane closeness,
+w = 1 - |distance| / tolerance. For a candidate orientation
+-- the search covers the full quarter turn around the
+principal-axis frame, because the principal axes belong to
+the merged set, not the object -- every axis-aligned
+rectangle on a grid is scored
+
+    score = (weight inside) - 1.5 * (background density) * (area),
+
+with the background density estimated once from the grid's
+border cells and shared across orientations. The 1.5 factor
+makes expansion into background strictly losing (at exactly
+the background rate every containing rectangle ties); the
+winning rectangle's edges are then refined off the grid, at
+the midpoint crossing between the marginal profile's plateau
+and background levels. A side whose edge search reaches the
+observed region's boundary, or lands within one grid cell of
+it, is flagged truncated and that axis's extent is a lower
+bound; a fit whose short axis is truncated is not used.
+
+Synthetic fixtures first, mirroring the measured failure (a
+0.42 x 0.13 m rectangle, top warped at the 3 mm level, on a
+desk reading 5 mm behind it with a broad per-pixel smear, the
+object about a third of its loose box): the merged-cluster
+short extent reads 0.193 against the true 0.130 (+48 percent,
+the real failure's size), and the rectangle fit recovers
+0.4217 x 0.1259 -- within about 3 percent on both axes. The
+truncated variant flags its long axis and still recovers the
+short axis (0.1247 against 0.130). A direct point-set test
+recovers 0.1301 x 0.4196 against 0.13 x 0.42.
+
+On the real frames the fit does not transfer. On the
+keyboard's hand-outlined boxes it reads short spans of 0.064
+(frame 250) and 0.073 (frame 120) against the true 0.096 /
+0.098 -- a dense core of the board, not its bounds, the same
+shape of failure as iteration 18's band strip (0.069), reached
+from the spatial side this time. The property that breaks it
+is measurable in the data: the board's on-plane density is
+not the uniform plateau the density-cliff score assumes. The
+warped top concentrates high-weight points in a coherent
+central strip, perspective concentrates counts at the near
+range, and the on-plane selection itself thins the board's
+far side; three weightings (plane closeness, raw counts,
+local area footprint) and the area-normalised variant all fit
+the core, on the laptop's boxes too (0.16 against the true
+0.223 width, where the edge-line measurement reads 0.227).
+The desk's contribution is not what defeats the fit -- the
+object's own density shape is.
+
+Wiring, accordingly: the fit runs on every box measurement
+and is reported (`rectangle_fit`, `rectangle_used`,
+`rectangle_reason`, and the merged spans alongside). It
+becomes the extent source only where the merged measurement
+has no edge-line spans at all -- the keyboard's outlined
+boxes are that case -- and there the existing quality gate
+arbitrates on diagnostics recomputed inside the fitted
+rectangle. Wherever the edge-line estimator works, the fit
+stays advisory, so the laptop's automatic measurements are
+unchanged to the digit.
+
+End-to-end effect on the automatic path: the keyboard's
+detector box now passes the measurement gate on its
+rectangle spans and a candidate is selected, where iteration
+17 gated it out -- but its implied scale (2.12 on frame 250
+against the laptop's 1.38 to 1.42) disagrees with the
+selected laptop, and the solver's outlier rejection discards
+its observation on both frames. The combined automatic
+solves are identical to iteration 17: -0.53 percent and
++0.33 percent, posterior standard deviation 0.0306 on both,
+leave-one-out over the laptop's two rulers only. The
+keyboard still contributes no ruler to an automatic solve;
+the protection moved from the measurement gate to the
+solver's outlier rejection, and the gated tests in
+`tests/test_accidental_rulers_detection.py` (iteration 19
+section) pin the new behaviour, including the core read on
+the outlined boxes. The hand-picked tight outline remains
+the keyboard's only working route, now against two measured
+walls: heights do not separate (iteration 18) and on-plane
+density is not a plateau (iteration 19).

@@ -1444,3 +1444,160 @@ def test_detection_check_failure_expires(monkeypatch, tmp_path):
     assert out["verified"] is True and len(calls) == 2  # success cached
     ar._detection_check_cache.clear()
     ar._detection_check_failures.clear()
+
+
+# ---------------------------------------------------------------------------
+# Iteration 19: the bounded-rectangle fit.  The fixtures mirror
+# the measured keyboard failure (iterations 17 and 18): a
+# long, thin planar object whose top is warped at the
+# several-millimetre level, sitting on a desk whose depth
+# readings are a broad smear -- the desk plane tilted a few
+# degrees against the object's, reading 5 mm behind it (the smeared offset iteration 18
+# measured on the real frames), with
+# per-pixel noise several times the object's -- so the box
+# route's on-plane selection merges object and desk and the
+# merged short extent reads about half again the object's true
+# depth.  The object fills about a third of its loose detector
+# box.  On these fixtures the rectangle fit recovers the known
+# extents from the same selected set the merged extents are
+# read from; on the real capture frames it does not (it reads
+# a dense core of the board instead -- see ACCIDENTAL_RULERS.md,
+# iteration 19), and the box route therefore keeps it advisory
+# wherever the edge-line estimator works.
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_keyboard_map(seed=0, truncate=False):
+    """A keyboard-like 0.42 x 0.13 m warped rectangle on a smeared
+    tilted desk, raycast per pixel.  With ``truncate`` the object
+    is shifted so its +u end leaves the frame.  Returns
+    (point_map, corners, width, depth)."""
+    rng = np.random.default_rng(seed)
+    img_w, img_h = 320, 240
+    fx = fy = 300.0
+    cx, cy = 160.0, 120.0
+    th_y, th_x = np.radians(20), np.radians(28)
+    rot_y = np.array([[np.cos(th_y), 0, np.sin(th_y)], [0, 1, 0],
+                      [-np.sin(th_y), 0, np.cos(th_y)]])
+    rot_x = np.array([[1, 0, 0], [0, np.cos(th_x), -np.sin(th_x)],
+                      [0, np.sin(th_x), np.cos(th_x)]])
+    rot = rot_y @ rot_x
+    axis_u = rot @ np.array([1.0, 0, 0])
+    axis_v = rot @ np.array([0, 1.0, 0])
+    normal = rot @ np.array([0, 0, 1.0])
+    centre = np.array([0.25 if truncate else 0.0, 0.02, 0.85])
+    width, depth = 0.42, 0.13
+    ys, xs = np.mgrid[0:img_h, 0:img_w]
+    dirs = np.stack([(xs - cx) / fx, (ys - cy) / fy,
+                     np.ones_like(xs, dtype=float)], axis=-1)
+
+    def intersect(plane_centre, plane_normal):
+        t = (plane_centre @ plane_normal) / (dirs @ plane_normal)
+        return dirs * t[..., None]
+
+    obj = intersect(centre, normal)
+    rel = obj - centre
+    pu, pv = rel @ axis_u, rel @ axis_v
+    inside = (np.abs(pu) <= width / 2) & (np.abs(pv) <= depth / 2)
+    # Desk: a plane reading 5 mm behind the object's top at the
+    # centre (the smeared offset iteration 18 measured),
+    # tilted 3 degrees against it around the object's long axis,
+    # read with a broad per-pixel smear.
+    tilt = np.radians(3.0)
+    desk_normal = rot @ np.array(
+        [0, np.sin(tilt), np.cos(tilt)])
+    desk_centre = centre - normal * 0.005
+    desk = intersect(desk_centre, desk_normal)
+    desk = desk + rng.normal(0, 0.004, desk.shape)
+    # Object top: coherent warp at the 3 mm level plus fine noise.
+    warp = 0.003 * np.sin(np.pi * (pv / depth + 0.5) * 1.3)
+    obj = obj + normal * warp[..., None]
+    obj = obj + rng.normal(0, 0.0008, obj.shape)
+    point_map = np.where(inside[..., None], obj, desk)
+    # Mixed pixels within 1.2 px of the silhouette blend halfway
+    # toward the desk point on the same ray.
+    scale = fx / obj[..., 2]
+    margin = np.minimum((width / 2 - np.abs(pu)) * scale,
+                        (depth / 2 - np.abs(pv)) * scale)
+    blend = np.where(np.abs(margin) < 1.2, 0.5, 0.0)[..., None]
+    point_map = point_map * (1 - blend) + desk * blend
+    corners = []
+    for sx, sy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        corner3 = centre + axis_u * sx * width / 2 \
+            + axis_v * sy * depth / 2
+        proj = (corner3[0] / corner3[2] * fx + cx,
+                corner3[1] / corner3[2] * fy + cy)
+        best = None
+        for dx in range(-3, 4):
+            for dy in range(-3, 4):
+                px, py = int(round(proj[0])) + dx, \
+                    int(round(proj[1])) + dy
+                if 0 <= px < img_w and 0 <= py < img_h \
+                        and inside[py, px]:
+                    d2 = (px - proj[0]) ** 2 + (py - proj[1]) ** 2
+                    if best is None or d2 < best[0]:
+                        best = (d2, (px, py))
+        corners.append(best[1] if best else
+                       (int(round(proj[0])), int(round(proj[1]))))
+    return point_map, corners, width, depth
+
+
+def test_rectangle_fit_recovers_keyboard_fixture():
+    point_map, corners, width, depth = _synthetic_keyboard_map()
+    res = ar.box_spans_from_point_map(
+        point_map, _loose_box(corners, margin=10))
+    # The merged-cluster measurement reproduces the measured
+    # failure: its short extent is the merged band's, well over
+    # the object's true depth.
+    assert res["span_short_trimmed"] > 1.25 * depth
+    fit = res["rectangle_fit"]
+    assert fit is not None
+    spans = sorted((fit["span_axis0"], fit["span_axis1"]),
+                   reverse=True)
+    assert spans[0] == pytest.approx(width, rel=0.10)
+    assert spans[1] == pytest.approx(depth, rel=0.10)
+    # Materially better than the merged extents on the short axis.
+    assert abs(spans[1] / depth - 1) < 0.5 * (
+        res["span_short_trimmed"] / depth - 1)
+
+
+def test_rectangle_fit_flags_truncated_axis():
+    point_map, corners, width, depth = _synthetic_keyboard_map(
+        truncate=True)
+    res = ar.box_spans_from_point_map(
+        point_map, _loose_box(corners, margin=10))
+    fit = res["rectangle_fit"]
+    assert fit is not None
+    spans = {"span_axis0": fit["span_axis0"],
+             "span_axis1": fit["span_axis1"]}
+    long_axis = max(spans, key=spans.get)
+    short_axis = min(spans, key=spans.get)
+    # The end that leaves the frame is flagged, not invented;
+    # the short axis is fully observed and still recovered.
+    assert fit["truncated_" + long_axis.replace("span_", "")] \
+        is True
+    assert fit["truncated_" + short_axis.replace("span_", "")] \
+        is False
+    assert spans[short_axis] == pytest.approx(depth, rel=0.10)
+
+
+def test_fit_bounded_rectangle_direct_point_set():
+    rng = np.random.default_rng(7)
+    theta = np.radians(25.0)
+    rot_m = np.array([[np.cos(theta), -np.sin(theta)],
+                      [np.sin(theta), np.cos(theta)]])
+    obj = np.stack([rng.uniform(-0.21, 0.21, 2600),
+                    rng.uniform(-0.065, 0.065, 2600)], axis=1)
+    back = np.stack([rng.uniform(-0.30, 0.30, 1400),
+                     rng.uniform(-0.22, 0.22, 1400)], axis=1)
+    pts = np.vstack([obj, back]) @ rot_m.T
+    w = np.concatenate([np.ones(len(obj)),
+                        np.full(len(back), 0.5)])
+    fit = ar._fit_bounded_rectangle(pts, w)
+    assert fit is not None
+    spans = sorted((fit["span_axis0"], fit["span_axis1"]),
+                   reverse=True)
+    assert spans[0] == pytest.approx(0.42, rel=0.06)
+    assert spans[1] == pytest.approx(0.13, rel=0.06)
+    assert fit["truncated_axis0"] is False
+    assert fit["truncated_axis1"] is False

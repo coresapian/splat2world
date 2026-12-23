@@ -4245,6 +4245,19 @@ def detect_rulers(image_path, prompts, threshold: float = DETECTION_THRESHOLD) -
 # extent (0.147 to 0.165 relative units) is not the board's
 # depth (0.096 to 0.098).  The tight hand-picked outline remains
 # the route for that object.
+#
+#   Iteration 19 adds the bounded-rectangle fit
+#   (_fit_bounded_rectangle, in its own section above): it runs
+#   on every box measurement and is reported in the result, and
+#   it becomes the extent source only where the merged
+#   measurement has no edge-line spans.  On the real frames the
+#   fit reads a dense core of the board rather than its bounds
+#   (short spans 0.064 / 0.073 against the true 0.096 / 0.098 on
+#   the outlined boxes), so in the automatic path the keyboard
+#   is now selected on rectangle spans and its observation is
+#   discarded by the solver's outlier rejection; the combined
+#   solves are unchanged.  See ACCIDENTAL_RULERS.md, iteration
+#   19, for the full measurement record.
 # ---------------------------------------------------------------------------
 
 AUTO_MIN_COVERAGE_SUPPORT = 0.35
@@ -4361,6 +4374,324 @@ def _largest_dense_cluster(rot, cells=48, min_count=2):
     return np.array([(int(a), int(b)) in keep_cells for a, b in idx])
 
 
+# ---------------------------------------------------------------------------
+# Bounded-rectangle fit (iteration 19)
+#
+# Scoring rule (stated before any tuning, per the iteration-19
+# brief): the object's on-plane points are weighted by their
+# closeness to the fitted plane, w = 1 - |distance| / tolerance,
+# so the object's own surface -- which the plane was fitted to --
+# weighs near one and the smeared background, whose on-plane
+# points spread across the whole tolerance band, weighs about
+# half on average.  For a candidate orientation the points are
+# binned on a grid and every axis-aligned rectangle in that frame
+# is scored
+#
+#     score = (weight inside) - 1.5 * (background density) * (area),
+#
+# where the background density is estimated from the grid's
+# border cells in the same frame (the object sits inside the
+# observed region, so the border is background wherever the
+# background reaches it).  The area term is the empty-margin
+# penalty: growing
+# the rectangle into background or empty space pays the
+# background rate for every added unit of area, so the winning
+# rectangle is the one whose edges sit at the object's density
+# cliffs.  The orientation search covers the full quarter turn in
+# coarse steps around the principal-axis frame -- the principal
+# axes belong to the merged object-plus-background set, not to
+# the object, and on the measured keyboard frames they sit tens
+# of degrees off the board -- then refines around the best
+# orientation.  Each winning edge is then refined off the grid:
+# on the marginal weighted profile of the points inside the
+# rectangle's other-axis slab, the edge is the crossing of the
+# midpoint between the profile's plateau level (median of its
+# central bins) and its background level (median of the bins
+# outside the rectangle), interpolated between bins.
+#
+# Truncation rule: a side is truncated when its edge search
+# reaches the boundary of the point set's bounding box without a
+# midpoint crossing, or when the refined edge lands within one
+# grid cell of that boundary (a frame cut diagonal in the fit
+# frame sags the marginal profile through the midpoint early) --
+# the object's edge is outside the observed region, so that
+# axis's fitted extent is only a lower bound.
+# An axis with a truncated side is reported flagged, and the box
+# measurement does not use the fit for an axis whose SHORT side
+# is truncated (the caller that needs the short extent cannot
+# be served a lower bound dressed as a measurement).  A fit is
+# accepted at all only when the weight density inside the
+# rectangle beats the background density by
+# RECT_FIT_MIN_CONTRAST and the rectangle holds at least
+# RECT_FIT_MIN_POINTS points.
+# ---------------------------------------------------------------------------
+
+RECT_FIT_MIN_CONTRAST = 1.25
+RECT_FIT_MIN_POINTS = 200
+# The area penalty in the rectangle score is charged at this
+# factor times the estimated background density: at exactly the
+# background rate, every rectangle containing the object scores
+# the same (expansion into background is free), so the penalty
+# must be strictly losing outside the object; the final edge
+# placement is the midpoint-crossing refinement's, not the
+# grid's, so the factor biases only which neighbourhood wins,
+# not where its edges land.
+RECT_FIT_BG_FACTOR = 1.5
+
+
+def _rect_bg_density(q, w, cells):
+    """Background weight density of a point set, estimated once.
+
+    From the grid's border cells (their 75th percentile): the
+    object sits inside the observed region, so the border is
+    background wherever the background reaches it, while the
+    median over all cells is poisoned by the empty corners a
+    rotated frame creates and by the object's own cells.  The
+    estimate is made in the set's own frame and shared by every
+    search orientation, so scores stay comparable across
+    orientations.
+    """
+    lo = q.min(axis=0)
+    hi = q.max(axis=0)
+    extent = np.maximum(hi - lo, 1e-9)
+    cell = float(extent.max()) / cells
+    nx = max(int(np.ceil(extent[0] / cell)), 2)
+    ny = max(int(np.ceil(extent[1] / cell)), 2)
+    grid = np.zeros((nx, ny))
+    idx = np.minimum(((q - lo) / cell).astype(int), [nx - 1, ny - 1])
+    np.add.at(grid, (idx[:, 0], idx[:, 1]), w)
+    border = np.concatenate([grid[0, :], grid[-1, :],
+                             grid[:, 0], grid[:, -1]])
+    bg_density = float(np.percentile(border, 75)) / (cell * cell)
+    if bg_density <= 0:
+        bg_density = float(np.median(grid)) / (cell * cell)
+    if bg_density <= 0:
+        bg_density = float(w.sum()) / float(extent[0] * extent[1]) * 0.5
+    return bg_density
+
+
+def _rect_search_frame(q, w, cells, bg_density):
+    """Best bounded rectangle in one rotated frame.
+
+    ``q`` are the points already rotated into the frame, ``w``
+    their weights, ``bg_density`` the shared background estimate
+    from :func:`_rect_bg_density`.  Returns (score, a0, a1, b0,
+    b1, bg_density) with the rectangle in rotated coordinates,
+    or None.
+    """
+    lo = q.min(axis=0)
+    hi = q.max(axis=0)
+    extent = np.maximum(hi - lo, 1e-9)
+    cell = float(extent.max()) / cells
+    nx = max(int(np.ceil(extent[0] / cell)), 2)
+    ny = max(int(np.ceil(extent[1] / cell)), 2)
+    grid = np.zeros((nx, ny))
+    idx = np.minimum(((q - lo) / cell).astype(int), [nx - 1, ny - 1])
+    np.add.at(grid, (idx[:, 0], idx[:, 1]), w)
+    integ = np.zeros((nx + 1, ny + 1))
+    integ[1:, 1:] = np.cumsum(np.cumsum(grid, axis=0), axis=1)
+    min_cells = 4
+
+    def candidates(profile):
+        total = profile.sum()
+        if total <= 0:
+            return np.arange(len(profile) + 1)
+        cum = np.concatenate([[0.0], np.cumsum(profile)])
+        fracs = np.linspace(0.01, 0.99, 25)
+        pos = np.searchsorted(cum, fracs * total)
+        # The object's edges are the marginal profile's steepest
+        # steps; add those positions so the true edges are among
+        # the candidates even where the cumulative-weight
+        # positions step over them.
+        smooth = np.convolve(profile, np.ones(3) / 3.0, mode="same")
+        grad = np.abs(np.diff(smooth))
+        steep = np.argsort(-grad)[:8] + 1 if len(grad) else []
+        cand = np.unique(np.concatenate(
+            [[0], pos, [len(profile)], np.asarray(steep, dtype=int)]))
+        return cand.astype(int)
+
+    cand_a = candidates(grid.sum(axis=1))
+    cand_b = candidates(grid.sum(axis=0))
+    best = None
+    for ii in range(len(cand_a)):
+        for jj in range(ii + 1, len(cand_a)):
+            a0, a1 = int(cand_a[ii]), int(cand_a[jj])
+            if a1 - a0 < min_cells:
+                continue
+            col = integ[a1] - integ[a0]
+            sums = col[cand_b]
+            weights_in = sums[None, :] - sums[:, None]
+            areas = ((a1 - a0) * cell) * (
+                (cand_b[None, :] - cand_b[:, None]) * cell)
+            scores = weights_in - RECT_FIT_BG_FACTOR * bg_density * areas
+            widths = cand_b[None, :] - cand_b[:, None]
+            scores = np.where(widths >= min_cells, scores, -np.inf)
+            flat = int(np.argmax(scores))
+            bi, bj = np.unravel_index(flat, scores.shape)
+            if not np.isfinite(scores[bi, bj]):
+                continue
+            if best is None or scores[bi, bj] > best[0]:
+                best = (float(scores[bi, bj]), a0, a1,
+                        int(cand_b[bi]), int(cand_b[bj]))
+    if best is None:
+        return None
+    score, a0, a1, b0, b1 = best
+    return (score, lo[0] + a0 * cell, lo[0] + a1 * cell,
+            lo[1] + b0 * cell, lo[1] + b1 * cell, bg_density, cell)
+
+
+def _rect_refine_edge(profile_vals, profile_w, centre, guess_lo,
+                      guess_hi, lo_bound, hi_bound, binw):
+    """Refine one axis's two edges on a marginal weighted profile.
+
+    Returns (edge_lo, edge_hi, truncated_lo, truncated_hi).
+    """
+    bins = np.arange(lo_bound, hi_bound + binw, binw)
+    if len(bins) < 4:
+        return guess_lo, guess_hi, False, False
+    prof, _ = np.histogram(profile_vals, bins=bins, weights=profile_w)
+    dens = prof / binw
+    smooth = np.convolve(dens, np.ones(3) / 3.0, mode="same")
+    centres = 0.5 * (bins[:-1] + bins[1:])
+    inside = (centres >= guess_lo) & (centres <= guess_hi)
+    outside = ~inside
+    if inside.sum() < 2 or outside.sum() < 2:
+        return guess_lo, guess_hi, False, False
+    central = (centres >= centre - 0.25 * (guess_hi - guess_lo)) & (
+        centres <= centre + 0.25 * (guess_hi - guess_lo))
+    plateau = float(np.median(smooth[central])) if central.any() \
+        else float(np.median(smooth[inside]))
+    background = float(np.median(smooth[outside]))
+    if plateau <= background:
+        return guess_lo, guess_hi, False, False
+    mid = 0.5 * (plateau + background)
+
+    def crossing(start_idx, step):
+        idx = start_idx
+        while 0 <= idx < len(smooth):
+            if smooth[idx] < mid:
+                other = idx - step
+                if 0 <= other < len(smooth) and smooth[other] != smooth[idx]:
+                    frac = (smooth[other] - mid) / (
+                        smooth[other] - smooth[idx])
+                    return float(centres[other]
+                                 + step * frac * binw), False
+                return float(centres[idx]), False
+            idx += step
+        return None, True
+
+    start = int(np.argmin(np.abs(centres - centre)))
+    edge_lo, trunc_lo = crossing(start, -1)
+    edge_hi, trunc_hi = crossing(start, +1)
+    if edge_lo is None:
+        edge_lo, trunc_lo = float(lo_bound), True
+    if edge_hi is None:
+        edge_hi, trunc_hi = float(hi_bound), True
+    return edge_lo, edge_hi, trunc_lo, trunc_hi
+
+
+def _fit_bounded_rectangle(proj, weights):
+    """Fit a bounded rectangle to a weighted 2D point set.
+
+    ``proj`` is the (N, 2) on-plane point set in the box
+    measurement's principal-axis frame and ``weights`` the
+    per-point plane-closeness weights.  Returns a dict with the
+    two spans (in the fitted rectangle's own axis order), the
+    orientation, the rectangle's corners in the input frame, the
+    per-axis truncation flags, the density contrast and the
+    point counts -- or None when no rectangle clears the
+    acceptance conditions stated in the section header.
+    """
+    proj = np.asarray(proj, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    if len(proj) < RECT_FIT_MIN_POINTS:
+        return None
+    bg_shared = _rect_bg_density(proj, weights, 44)
+    best = None
+    for thetas, cells in ((np.arange(0.0, 90.0, 3.0), 44),
+                          (None, 64)):
+        if thetas is None:
+            if best is None:
+                break
+            centre_theta = best["theta_deg"]
+            thetas = np.arange(max(centre_theta - 3.0, 0.0),
+                               min(centre_theta + 3.01, 90.0), 0.75)
+        for theta_deg in thetas:
+            theta = math.radians(float(theta_deg))
+            rot_m = np.array([[math.cos(theta), -math.sin(theta)],
+                              [math.sin(theta), math.cos(theta)]])
+            q = proj @ rot_m.T
+            found = _rect_search_frame(q, weights, cells, bg_shared)
+            if found is None:
+                continue
+            score, a0, a1, b0, b1, bg_density, cell = found
+            if best is None or score > best["score"]:
+                best = {"theta_deg": float(theta_deg), "score": score,
+                        "rect": (a0, a1, b0, b1),
+                        "bg_density": bg_density, "cell": cell,
+                        "rot": rot_m}
+    if best is None:
+        return None
+    theta = math.radians(best["theta_deg"])
+    rot_m = best["rot"]
+    q = proj @ rot_m.T
+    a0, a1, b0, b1 = best["rect"]
+    binw = max(best["cell"] / 2.0, 1e-6)
+    refined = []
+    truncated = []
+    for axis, (g_lo, g_hi) in enumerate(((a0, a1), (b0, b1))):
+        other = 1 - axis
+        slab = (q[:, other] >= (b0 if axis == 0 else a0)) & (
+            q[:, other] <= (b1 if axis == 0 else a1))
+        centre = 0.5 * (g_lo + g_hi)
+        axis_min = float(q[:, axis].min())
+        axis_max = float(q[:, axis].max())
+        e_lo, e_hi, t_lo, t_hi = _rect_refine_edge(
+            q[slab, axis], weights[slab], centre, g_lo, g_hi,
+            axis_min, axis_max, binw)
+        # An edge that lands within one grid cell of the observed
+        # set's own boundary on that side is truncated too: the
+        # frame cut is diagonal in this frame, so the marginal
+        # profile can sag through the midpoint before the
+        # bounding edge even though the object's edge itself is
+        # outside the observed region.
+        margin = 2.0 * binw
+        t_lo = t_lo or (e_lo - axis_min) < margin
+        t_hi = t_hi or (axis_max - e_hi) < margin
+        refined.append((e_lo, e_hi))
+        truncated.append(bool(t_lo or t_hi))
+    (a0, a1), (b0, b1) = refined
+    if a1 - a0 <= 0 or b1 - b0 <= 0:
+        return None
+    inside = ((q[:, 0] >= a0) & (q[:, 0] <= a1)
+              & (q[:, 1] >= b0) & (q[:, 1] <= b1))
+    weight_in = float(weights[inside].sum())
+    area = float((a1 - a0) * (b1 - b0))
+    density_in = weight_in / area if area > 0 else 0.0
+    contrast = density_in / best["bg_density"] \
+        if best["bg_density"] > 0 else 0.0
+    if contrast < RECT_FIT_MIN_CONTRAST or int(inside.sum()) \
+            < RECT_FIT_MIN_POINTS:
+        return None
+    corners_q = np.array([[a0, b0], [a1, b0], [a1, b1], [a0, b1]])
+    corners = corners_q @ rot_m
+    return {
+        "theta_deg": float(best["theta_deg"]),
+        "span_axis0": float(a1 - a0),
+        "span_axis1": float(b1 - b0),
+        "truncated_axis0": truncated[0],
+        "truncated_axis1": truncated[1],
+        "contrast": float(contrast),
+        "score": float(best["score"]),
+        "bg_density": float(best["bg_density"]),
+        "inside_weight": weight_in,
+        "inside_points": int(inside.sum()),
+        "corners": corners.tolist(),
+        "rect_rotated": [float(a0), float(a1), float(b0), float(b1)],
+    }
+
+
+
 def box_spans_from_point_map(point_map, box, *, expand=0.05,
                              fit_inset=0.30, trim=0.001) -> dict:
     """Measure a planar ruler's two extents from a detector box.
@@ -4451,6 +4782,97 @@ def box_spans_from_point_map(point_map, box, *, expand=0.05,
     fit_distances = np.abs((grid - origin) @ normal)
     diagnostic = _outline_diagnostic(
         residual_std, (span_long + span_short) / 2.0, fit_distances, tol)
+    # Iteration 19: bounded-rectangle fit over the same selected
+    # point set, in this function's principal-axis frame.  When
+    # the fit clears its acceptance conditions and its short axis
+    # is not truncated, its spans become the reported ones and
+    # the footprint diagnostics (edge-line spans and coverage
+    # support) are recomputed on the points inside the fitted
+    # rectangle, so the automatic path's quality gate arbitrates
+    # on the rectangle measurement exactly as it does on the
+    # merged-cluster one.  The merged-cluster spans stay in the
+    # report either way.
+    merged_span_long, merged_span_short = span_long, span_short
+    rectangle_fit = None
+    rectangle_used = False
+    rectangle_reason = None
+    try:
+        dist_kept = np.abs((kept - origin) @ normal)
+        weights = 1.0 - np.minimum(
+            dist_kept / tol, 1.0) if tol > 0 else np.ones(len(kept))
+        rectangle_fit = _fit_bounded_rectangle(rot, weights)
+    except Exception as exc:  # a failed fit must not sink the box
+        rectangle_reason = f"rectangle fit failed: {exc}"
+    if rectangle_fit is not None:
+        theta = math.radians(rectangle_fit["theta_deg"])
+        rot_m = np.array([[math.cos(theta), -math.sin(theta)],
+                          [math.sin(theta), math.cos(theta)]])
+        q = rot @ rot_m.T
+        a0, a1, b0, b1 = rectangle_fit["rect_rotated"]
+        in_rect = ((q[:, 0] >= a0) & (q[:, 0] <= a1)
+                   & (q[:, 1] >= b0) & (q[:, 1] <= b1))
+        rect_outline = np.array([[a0, b0], [a1, b0],
+                                 [a1, b1], [a0, b1]])
+        rect_edge = _edge_line_spans(
+            q[in_rect], rect_outline, [(1.0, 0.0), (0.0, 1.0)],
+            coverage=True)
+        rect_axes = []
+        for i, span_rect in enumerate(
+                (rectangle_fit["span_axis0"],
+                 rectangle_fit["span_axis1"])):
+            record = {"rect_span": float(span_rect),
+                      "trimmed": float(
+                          np.quantile(q[in_rect][:, i], 1 - trim)
+                          - np.quantile(q[in_rect][:, i], trim)),
+                      "edge_line": None, "coverage": None,
+                      "coverage_support": None,
+                      "truncated": bool(rectangle_fit[
+                          f"truncated_axis{i}"])}
+            if rect_edge is not None:
+                record["edge_line"] = float(rect_edge["spans"][i])
+                cov = rect_edge.get("coverage")
+                if cov is not None:
+                    record["coverage"] = cov[i]["span"]
+                    record["coverage_support"] = cov[i]["support"]
+            rect_axes.append(record)
+        rect_axes.sort(key=lambda r: r["rect_span"], reverse=True)
+        if edge_line is not None:
+            rectangle_reason = (
+                "rectangle fit not used: the merged measurement "
+                "already has edge-line spans, and on the measured "
+                "real frames the rectangle fit reads a dense core "
+                "of the object rather than its bounds (iteration "
+                "19), so it stays advisory wherever the edge-line "
+                "estimator works")
+        elif rect_axes[1]["truncated"]:
+            rectangle_reason = (
+                "rectangle fit not used: its short axis is "
+                "truncated at the observed region's boundary, so "
+                "the short extent is only a lower bound")
+        else:
+            long_axis, short_axis = rect_axes
+            span_long = long_axis["rect_span"]
+            span_short = short_axis["rect_span"]
+            estimator = "rectangle-fit"
+            rectangle_used = True
+            coverage_list = None
+            if rect_edge is not None \
+                    and rect_edge.get("coverage") is not None:
+                by_rect = sorted(
+                    range(2),
+                    key=lambda i: rectangle_fit[f"span_axis{i}"],
+                    reverse=True)
+                coverage_list = [rect_edge["coverage"][i]
+                                 for i in by_rect]
+            low_cov, low_cov_reason = _low_coverage_support(
+                coverage_list)
+            diagnostic = _outline_diagnostic(
+                residual_std, (span_long + span_short) / 2.0,
+                fit_distances, tol)
+    elif rectangle_reason is None:
+        rectangle_reason = (
+            "rectangle fit found no rectangle clearing its "
+            "acceptance conditions")
     return {
         "span_long": float(span_long),
         "span_short": float(span_short),
@@ -4465,6 +4887,11 @@ def box_spans_from_point_map(point_map, box, *, expand=0.05,
         "low_coverage_support": low_cov,
         "low_coverage_support_reason": low_cov_reason,
         "estimator": estimator,
+        "span_long_merged": float(merged_span_long),
+        "span_short_merged": float(merged_span_short),
+        "rectangle_fit": rectangle_fit,
+        "rectangle_used": rectangle_used,
+        "rectangle_reason": rectangle_reason,
         **diagnostic,
         "plane_residual_std": float(residual_std),
         "plane_tol": float(tol),
