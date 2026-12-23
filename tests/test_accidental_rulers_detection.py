@@ -190,6 +190,13 @@ def test_mcp_ruler_detect_frames_120_and_420(tmp_path):
 # dense core of the board and the solver rejects its observation
 # as an outlier -- the assertions below pin the iteration-19
 # behaviour, not the tidier story either.
+# Iteration 20 changed the outcome: an object whose box route
+# contributes nothing to the solve is retried through its
+# colour-image edge lines (detect_outline over the candidate
+# boxes, arbitrated by implied-scale agreement), and the
+# keyboard is now RETAINED on both frames -- combined errors
+# -0.20 / +0.21 percent, posterior std 0.0232 on both frames.
+# The assertions below pin the iteration-20 behaviour.
 # ---------------------------------------------------------------------------
 
 import numpy as np
@@ -262,41 +269,56 @@ def _assert_auto_report(rep, normaliser, frame):
     iou = _iou(selected["box_image"], GT_BBOX[(frame, "laptop")])
     assert iou >= 0.7, f"frame {frame}: selected laptop box IoU {iou:.3f}"
     keyboard = rows["keyboard"]
-    # Iteration 19: the keyboard's detector box, where the
-    # merged measurement has no edge-line spans, is now measured
-    # by the bounded-rectangle fit and passes the measurement
-    # gate, so a candidate IS selected -- but the fit reads a
-    # dense core of the board, not its bounds (frame 250 short
-    # span 0.064 relative units against the true 0.096), its
-    # implied scale disagrees with the laptop's by about half a
-    # log unit, and the solver's outlier rejection discards its
-    # observation.  The keyboard still contributes nothing to
-    # the solve; the protection moved from the measurement gate
-    # to the solver, and these assertions pin exactly that.
-    assert keyboard["status"] == "selected", keyboard
-    ksel = next(
-        c for c in keyboard["candidates"]
-        if c["index"] == keyboard["selected_candidate"])
-    assert ksel["measurement"]["estimator"] == "rectangle-fit", ksel
-    assert not ksel["gate_reasons"], ksel
+    # Iteration 20: the keyboard's box route still contributes
+    # nothing on its own (frame 250: the bounded-rectangle
+    # core read is selected, then discarded by the solver's
+    # outlier rejection; frame 120: the true box is gated out
+    # at the box stage on coverage support and a full-frame
+    # false positive is selected and rejected instead), so the
+    # colour-outline fallback runs on the keyboard's candidate
+    # boxes and its measurement is what the solve uses.  The
+    # assertions below pin the iteration-20 outcome; the
+    # iteration-19 behaviour is recorded in the section header
+    # above and in ACCIDENTAL_RULERS.md.
+    assert keyboard["route"] == "colour-outline", keyboard
+    assert keyboard["outline"]["used_candidate"] is not None, (
+        keyboard["outline"])
+    kobs = [o for o in rep["observations"]
+            if "colour outline" in o["name"]]
+    assert len(kobs) == 1, rep["observations"]
+    # The outline route's keyboard depth span against the true
+    # relative extent (measured: 0.0957 / 0.0981 against
+    # 0.0960 / 0.0980).
+    assert kobs[0]["relative_span"] == pytest.approx(
+        TRUE_KBD_SHORT[frame], rel=0.03)
+    # The laptop's path is unchanged: box route, no outline
+    # attempt.
+    assert laptop["route"] == "box", laptop
+    assert laptop["outline"] is None, laptop
     solve = rep["solve"]
     rejected_names = [r["name"] for r in solve["rulers_rejected"]]
-    assert any("K950" in name for name in rejected_names), (
+    assert not any("K950" in name for name in rejected_names), (
         rejected_names)
     assert rep["verdict"] == "accepted", solve
-    # Measured live (iteration 17): -0.53 / +0.33 percent,
-    # inside the ~1 percent band the brief sets; the asserted
-    # band is 1.5 percent to leave room for live lookup
-    # variation in the source-page distributions.
+    # Measured live (iteration 20): combined scale errors
+    # -0.20 / +0.21 percent against the sensor normaliser --
+    # beside the hand-picked combined baselines (+0.02 / +0.07
+    # percent) and inside the iteration-17 laptop-only errors
+    # (-0.53 / +0.33) -- with the keyboard retained in the
+    # solve on both frames.  The asserted band leaves room for
+    # live lookup variation in the source-page distributions.
     assert solve["scale_m_per_unit"] == pytest.approx(
-        normaliser, rel=0.015)
-    # Measured live: scale errors -0.53 / +0.33 percent and
-    # posterior std 0.0306 on both frames (the source-page
-    # distributions are wider than the supplied-size ones, and
-    # the automatic spans carry a 3 percent uncertainty, against
-    # the hand-picked combined solves at 0.0185 / 0.0198).
-    assert solve["posterior_std_log"] < 0.035
-    assert len(solve["leave_one_out"]) == 2
+        normaliser, rel=0.01)
+    # Measured live: posterior std 0.0232 on both frames (the
+    # third observation pulls the laptop-only 0.0306 down;
+    # the hand-picked combined solves sit at 0.0185 / 0.0198
+    # on tighter supplied-size distributions).
+    assert solve["posterior_std_log"] <= 0.028
+    assert len(solve["leave_one_out"]) == 3
+    kbd_loo = next(
+        entry for entry in solve["leave_one_out"]
+        if "K950" in entry["removed_ruler"])
+    assert abs(kbd_loo["change_percent"]) < 1.0
 
 
 def test_auto_solve_library_frame250(tmp_path):
@@ -355,6 +377,10 @@ def test_workflow_auto_spec_frame250(tmp_path, monkeypatch):
     assert report["verdict"] == "accepted"
     assert report["error_vs_reference"] == pytest.approx(0.0, abs=0.015)
     assert report["auto"]["objects"][0]["status"] == "selected"
+    # Iteration 20: the workflow's automatic path carries the
+    # colour-outline fallback too -- the keyboard object (second
+    # in AUTO_OBJECTS) reports the outline route.
+    assert report["auto"]["objects"][1]["route"] == "colour-outline"
     assert report["input"]["unchanged"] is True
 
 
@@ -611,3 +637,137 @@ def test_rectangle_fit_real_laptop_boxes_stay_advisory():
         assert res["estimator"] == "edge-line"
         assert res["span_long"] == res["span_long_edge_line"]
         assert res["span_short"] == res["span_short_edge_line"]
+
+
+# ---------------------------------------------------------------------------
+# Iteration 20: the colour-image outline route.
+#
+# The keyboard's remaining untested signal after iterations 18
+# (height banding: board and desk do not separate by height)
+# and 19 (density rectangle fit: reads a core) was its edge
+# lines in the colour image, at 7.5x the depth resolution per
+# axis.  The detector environment's runner now finds them:
+# LSD segments inside the detector box (OpenCV
+# opencv-python-headless 5.1.0.95 / OpenCV 5.1.0 in the
+# detector environment), selected into a quadrilateral by
+# detection_runner.select_outline_quad.  Measured on the real
+# frames with the detector's own keyboard boxes, the found
+# corners sit against the hand-picked quads at:
+#
+# * frame 250: 13.7 / 8.5 / 56.1 / 30.0 px (corners 0-3);
+# * frame 120: 33.7 / 8.3 / 49.0 / 39.8 px.
+#
+# The end-edge corners (0 and 1) are the tight ones; the
+# truncated-side corners (2 and 3) run to the detector box's
+# bottom edge where the board leaves the frame, below where
+# the hand picks stopped, and the footprint's depth span is
+# insensitive to placement along the long axis.  Through the
+# found outlines the keyboard's depth reads 0.0957 / 0.0981
+# relative units against the true 0.0960 / 0.0980, and the
+# automatic solves retain it (see _assert_auto_report).
+# ---------------------------------------------------------------------------
+
+
+def _true_keyboard_box(frame):
+    det = ar.detect_rulers(_frame(frame), ["keyboard"])
+    entry = {d["label"]: d for d in det["detections"]}["keyboard"]
+    gt = GT_BBOX[(frame, "keyboard")]
+    return max(entry["boxes_xyxy"], key=lambda b: _iou(b, gt))
+
+
+def _outline_corner_errors(frame):
+    box = _true_keyboard_box(frame)
+    out = ar.detect_outline(_frame(frame), box=box)
+    assert out["available"], out.get("reason")
+    assert out["found"], out.get("reason")
+    hand = KBD_QUADS_RGB[frame]
+    errs = [math.hypot(q[0] - h[0], q[1] - h[1])
+            for q, h in zip(out["quad"], hand)]
+    return out, errs
+
+
+def test_detect_outline_keyboard_frame250():
+    out, errs = _outline_corner_errors(250)
+    assert out["truncated"] is True
+    assert max(errs[0], errs[1]) <= 45.0, errs
+    assert max(errs[2], errs[3]) <= 65.0, errs
+
+
+def test_detect_outline_keyboard_frame120():
+    out, errs = _outline_corner_errors(120)
+    assert out["truncated"] is True
+    assert max(errs[0], errs[1]) <= 45.0, errs
+    assert max(errs[2], errs[3]) <= 65.0, errs
+
+
+def test_mcp_ruler_detect_outline_frame250(tmp_path):
+    box = list(GT_BBOX[(250, "keyboard")])
+
+    async def plan(session):
+        return await _call(session, "ruler_detect_outline", {
+            "image_path": _frame(250), "box": box,
+        })
+
+    out = _run_session(tmp_path / "store", plan)
+    assert out["available"] and out["found"], out.get("reason")
+    hand = KBD_QUADS_RGB[250]
+    errs = [math.hypot(q[0] - h[0], q[1] - h[1])
+            for q, h in zip(out["quad"], hand)]
+    # With the hand outline's own bounding box the end corners
+    # land closest (measured 14.5 / 7.6 px).
+    assert max(errs[0], errs[1]) <= 30.0, errs
+    assert max(errs[2], errs[3]) <= 45.0, errs
+
+
+def test_detect_outline_synthetic_drawn_image(tmp_path):
+    # A drawn fixture through the whole runner path (image ->
+    # LSD -> selection), no capture involved: a light skewed
+    # rectangle on a dark ground, its far end running off the
+    # bottom of the image, with interior lines parallel to its
+    # long edges.  The image is written as a binary PPM (P6),
+    # which the runner's reader accepts.
+    width, height = 1000, 700
+    corners = [(640, 110), (450, 150), (530, 830), (720, 790)]
+    img = np.zeros((height, width, 3), dtype=np.uint8)
+    img[:, :] = (30, 30, 30)
+    ys, xs = np.mgrid[0:height, 0:width]
+    quad = np.array(corners, dtype=float)
+
+    def inside(px, py):
+        # even-odd ray casting against the full (unclipped)
+        # quad, vectorised over the pixel grid
+        result = np.zeros(px.shape, dtype=bool)
+        for i in range(4):
+            ax, ay = quad[i]
+            bx, by = quad[(i + 1) % 4]
+            crosses = (ay > py) != (by > py)
+            xin = ax + (py - ay) * (bx - ax) / (by - ay)
+            result ^= crosses & (px < xin)
+        return result
+
+    mask = inside(xs.astype(float), ys.astype(float))
+    img[mask] = (200, 200, 200)
+    # Interior lines parallel to the long edges, darker than
+    # the fill: rasterised as sampled discs along each line.
+    for f in (0.3, 0.55, 0.8):
+        a = quad[0] + (quad[1] - quad[0]) * f
+        b = quad[3] + (quad[2] - quad[3]) * f
+        for t in np.linspace(0.0, 1.0, 400):
+            cx, cy = a + (b - a) * t
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    if dx * dx + dy * dy <= 4:
+                        px, py = int(cx) + dx, int(cy) + dy
+                        if 0 <= px < width and 0 <= py < height:
+                            img[py, px] = (120, 120, 120)
+    path = tmp_path / "drawn.ppm"
+    with open(path, "wb") as fh:
+        fh.write(f"P6\n{width} {height}\n255\n".encode("ascii"))
+        fh.write(img.tobytes())
+    out = ar.detect_outline(str(path), box=[420, 80, 750, 700])
+    assert out["available"], out.get("reason")
+    assert out["found"], out.get("reason")
+    assert out["truncated"] is True
+    errs = [math.hypot(q[0] - c[0], q[1] - c[1])
+            for q, c in zip(out["quad"][:2], corners[:2])]
+    assert max(errs) <= 15.0, (errs, out["quad"])

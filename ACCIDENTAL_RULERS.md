@@ -407,7 +407,10 @@ when the environment is configured and a check subprocess has
 actually loaded the model there; every test in this repository
 passes with the stack absent. Measured environment on the test
 machine: Python 3.12.16, torch 2.16.0, transformers 5.27.1,
-pillow 13.0.0, numpy 2.5.5; the base weights are a one-time
+pillow 13.0.0, numpy 2.5.5, and -- since iteration 20 --
+opencv-python-headless 5.1.0.95 (OpenCV 5.1.0), which the
+runner's outline mode uses for LSD line segments; the base
+weights are a one-time
 download of about 0.9 GB from the Hugging Face hub, cached
 locally, and inference runs entirely on this machine (CPU,
 about 1.05 s per prompt per frame; all six evaluation prompts
@@ -495,7 +498,7 @@ measuring it as above.
   chords remain the fallback for non-planar rulers, with the
   accuracy the iteration-3 example shows.
 - Ruler measurement input is supplied, or computed from two endpoints
-  on a point/depth map. **Detection is boxes only, and optional.** The local detector (see Ruler candidates) proposes candidate boxes and labels; it does not segment, and its box corners are not measurement corners. Segmentation of rulers in images is not implemented, and without the detector environment the candidate step is the manual-prompt path described there.
+  on a point/depth map. **Detection is boxes only, and optional.** The local detector (see Ruler candidates) proposes candidate boxes and labels; it does not segment, and its box corners are not measurement corners. Since iteration 20 the detector environment also finds an object's outline from its colour-image edge lines (see the iteration 20 section), which the automatic path uses as a fallback for objects the box route cannot serve; full segmentation of rulers in images is not implemented, and without the detector environment the candidate step is the manual-prompt path described there.
 - Search backends are free public endpoints and some are bot-walled
   from some networks at some times; the tools report those failures
   per backend instead of hiding them, and the cache means a size only
@@ -2177,3 +2180,123 @@ the outlined boxes. The hand-picked tight outline remains
 the keyboard's only working route, now against two measured
 walls: heights do not separate (iteration 18) and on-plane
 density is not a plateau (iteration 19).
+
+## The colour-image outline: the keyboard joins the automatic solve (iteration 20)
+
+Iterations 18 and 19 left the keyboard against two measured
+walls, both in the depth domain: heights do not separate, and
+on-plane density is not a plateau. The one signal neither
+iteration had tested is the board's edge lines in the colour
+image. The colour frames are 1920 x 1440 against the depth
+map's 256 x 192 -- 7.5x the resolution per axis -- and
+iteration 14 had already shown that with a tight outline the
+footprint measurement of the board is exact. The missing
+piece was only an outline.
+
+The detector environment's runner gains an outline mode
+(`ruler_detect_outline` on the MCP server, `detect_outline`
+in the library). Inside the detector box, slightly expanded,
+LSD line segments are detected in the colour image (OpenCV;
+opencv-python-headless 5.1.0.95 in the detector environment,
+installed for this iteration -- the repository's own
+environment stays free of the whole detector stack). The
+quadrilateral selection is pure mathematics over the segment
+list (`select_outline_quad` in `detection_runner.py`, standard
+library only, so the repository's tests exercise it on
+synthetic segment fixtures without the environment):
+
+1. The dominant segment direction (a length-weighted angle
+   histogram) is the object's long axis.
+2. Grouping the long-direction segments by offset along the
+   axis normal gives candidate long-edge lines; the outermost
+   groups carrying at least 30 percent of the strongest
+   group's length are the two long edges -- interior texture
+   lines (keycap rows) lie strictly between them. Each edge is
+   a length-weighted total least squares fit over its group's
+   segment endpoints.
+3. The near-perpendicular segments, grouped by offset along
+   the long axis, hold the end edges and interior column
+   lines. An end edge is a strong group at either extreme of
+   the long segments' endpoint range; the strongest is the
+   near end edge, and a comparably strong group at the
+   opposite extreme becomes the far end edge when present.
+4. The quadrilateral runs [end edge x long edge A, end edge
+   x long edge B, far side x long edge B, far side x long
+   edge A] -- its first edge is always a short end edge, the
+   order the footprint tools expect. When no far end edge
+   qualifies, the object leaves the frame on that side
+   (`truncated`) and the far corners are where the long-edge
+   lines exit the detector box -- the same shape the
+   hand-picked outlines have on the proof frames, where the
+   board runs off the bottom of the frame.
+
+Measured against the hand-picked quads, with the detector's
+own keyboard boxes: frame 250 corner errors 13.7 / 8.5 /
+56.1 / 30.0 px, frame 120 33.7 / 8.3 / 49.0 / 39.8 px. The
+end-edge corners (0 and 1) are the tight ones; the truncated
+corners run to the box's bottom edge, below where the hand
+picks stopped, and the depth span is insensitive to placement
+along the long axis. Through the found outlines the
+footprint (at a small expansion of 0.03 -- edge lines lie on
+the boundary itself, where the default 0.12 expansion, sized
+for hand-picked outlines, admits a strip of desk and reads
++2 to +3 percent high; measured across expansions 0 / 0.03 /
+0.12: 0.1316 / 0.1347 / 0.1387 m on frame 250 against the
+manufacturer's 0.1348 m) reads the board's depth as 0.0957
+and 0.0981 relative units against the true 0.0960 and
+0.0980.
+
+Wiring: `auto_solve_rulers` keeps its order -- the box route
+runs first for every object and is untouched where it
+contributes. An object whose box route contributed nothing
+to the solve (no usable candidate, or every observation
+discarded by the solver's outlier rejection) is retried
+through the outline route: every candidate box gets an
+outline attempt, in the order selected-candidate-first then
+detector score, and successful attempts are arbitrated by
+implied-scale agreement with the objects that did contribute
+-- the same arbitration principle as the box route. The
+report records the route per object (`route`: "box" or
+"colour-outline", with the attempts under `outline`). The
+per-candidate loop matters on frame 120: there the
+keyboard's true box is gated out at the box stage (coverage
+support 0.23 against the 0.35 floor) and the selected
+candidate is a full-frame false positive, inside which the
+selection finds no defensible quadrilateral (its long-edge
+separation reads 197 px and is rejected as implausible);
+the true box's attempt succeeds and wins the arbitration
+with an implied scale of 1.3750 against the laptop's 1.3586
+to 1.4008. A truncated outline cannot carry a long-extent
+dimension (that span is only a lower bound), so such an
+object falls back on its short-extent dimensions only; and
+if a fallback solve were rejected where the box solve was
+accepted, the accepted result would stand.
+
+End-to-end effect, measured on the real frames through the
+library, the MCP tool and the packaged workflow: the
+keyboard's ruler is RETAINED by the solver on both frames --
+nothing is rejected -- and the combined automatic solves
+land at -0.20 percent (frame 250) and +0.21 percent (frame
+120) against the sensor normaliser, with posterior standard
+deviation 0.0232 on both frames and the keyboard's
+leave-one-out at -0.33 / +0.12 percent. Against the
+hand-picked combined baselines (+0.02 / +0.07 percent,
+posterior 0.0185 / 0.0198 on tighter supplied-size
+distributions) the automatic path now stands on its own:
+three rulers, two independent objects, no hand-picked
+corner anywhere. The laptop's automatic path is unchanged
+to the digit (box route, no outline attempt). With the
+detector environment absent the fallback cannot run and
+`auto_solve_rulers` behaves exactly as at iteration 19.
+
+What remains open, plainly: the outline route is proven on
+one object shape (a rectangle whose long edges dominate its
+box's segment field) and one capture; an object whose edges
+are weak in the colour image, or whose box contains a
+stronger-edged neighbour, has no measured route yet. The
+selection's parameters (the 30 percent long-edge group
+floor, the end-edge extreme tolerance) are set from the two
+proof frames and the synthetic fixtures, not from a broad
+survey. And the keyboard's identification still rests on
+iteration 14's measurement-constrained lookup -- the outline
+route measures the board; it does not name it.
