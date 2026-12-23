@@ -43,10 +43,13 @@ Tools
   re-measured through its fitted quadratic surface.  They also
   compute an edge-line estimator alongside the trimmed extents
   (each edge's position fitted from the boundary band of the
-  selected points, extents taken over the fitted corners) and
-  accept ``estimator``: by default the edge-line spans are the
-  reported ones in warp-aware mode and the trimmed extents in
-  planar mode, with both always present in the result.
+  selected points, extents taken over the fitted corners) and,
+  in warp-aware mode, the arc-corrected trimmed spans (the
+  trimmed extents scaled by the fitted surface's arc/chord
+  factors), and accept ``estimator``: by default the edge-line
+  spans are the reported ones in warp-aware mode and the
+  trimmed extents in planar mode, with all of them always
+  present in the result.
 - ``ruler_propose_queries(labels)`` -- the manual-prompt candidate
   path: turn object labels seen in a scene into lookup queries.
   Automatic detection in images is NOT implemented (the repo's
@@ -292,12 +295,17 @@ def ruler_measure_rectangle(
     fits each edge's position from the boundary band of the
     selected points and takes extents over the fitted corners, so
     the extents do not depend on the picked corners or on the
-    outline gate's extremes.  ``estimator`` in the result names
-    the one ``span_a`` / ``span_b`` came from: by default the
-    edge-line spans are reported in warp-aware mode (where the
-    gate clips the trimmed extents) and the trimmed spans in
-    planar mode; pass ``estimator`` as "edge-line" or "trimmed"
-    to override.
+    outline gate's extremes.  In warp-aware mode a third set,
+    the arc-corrected trimmed spans (``span_a_arc_trimmed`` /
+    ``span_b_arc_trimmed``, with ``arc_chord_factors``), scales
+    the trimmed extents by the fitted surface's arc/chord ratio
+    per axis -- the bend correction; they are reported but never
+    the default.  ``estimator`` in the result names the one
+    ``span_a`` / ``span_b`` came from: by default the edge-line
+    spans are reported in warp-aware mode (where the gate clips
+    the trimmed extents) and the trimmed spans in planar mode;
+    pass ``estimator`` as "edge-line", "trimmed" or
+    "arc-trimmed" to override.
     """
     point_map = np.load(point_map_path)
     result = ar.rectangle_spans_from_point_map(
@@ -335,11 +343,13 @@ def ruler_measure_polygon(
     The result carries the same diagnostics as
     ruler_measure_rectangle, including the coherent-warp fields;
     ``warp_aware`` behaves as there (None = auto on detection,
-    True = forced, False = planar pinned).  Both span estimators
-    are reported (``spans_trimmed`` and ``spans_edge_line``) with
-    ``estimator`` naming the one ``spans`` came from, under the
-    same policy as ruler_measure_rectangle; ``estimator`` set to
-    "edge-line" or "trimmed" overrides it.
+    True = forced, False = planar pinned).  The span estimators
+    are reported (``spans_trimmed``, ``spans_edge_line`` and, in
+    warp-aware mode, ``spans_arc_trimmed`` with
+    ``arc_chord_factors``) with ``estimator`` naming the one
+    ``spans`` came from, under the same policy as
+    ruler_measure_rectangle; ``estimator`` set to "edge-line",
+    "trimmed" or "arc-trimmed" overrides it.
     """
     point_map = np.load(point_map_path)
     result = ar.polygon_spans_from_point_map(

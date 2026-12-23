@@ -1051,3 +1051,106 @@ def test_load_ply_points_roundtrip(tmp_path):
     body += struct.pack("<B3i", 3, 0, 1, 2)
     bin_path.write_bytes(header.encode("ascii") + body)
     np.testing.assert_allclose(ar.load_ply_points(str(bin_path)), verts)
+
+
+# ---------------------------------------------------------------------------
+# Arc-corrected trimmed spans (iteration 11)
+#
+# A third span estimator, warp-aware mode only: the trimmed
+# extents scaled by the fitted surface's arc/chord factor per
+# axis (the flattened extents are chord lengths; where the
+# warp is a bend, the true extent is the surface's arc length
+# over that chord).  Measured policy (ACCIDENTAL_RULERS.md,
+# iteration 11): on the full-run pipeline mesh the
+# arc-corrected rulers agree most tightly of the three
+# estimators (implied-scale spread 1.063, against the trimmed
+# 1.106 and the edge-line 1.086) but solve less accurately
+# than the edge-line spans (+7.4 against -3.0 percent),
+# because the outline gate's shortfall dominates there and
+# the correction does not address it.  So the estimator is
+# always reported in warp-aware mode and selectable through
+# the estimator parameter, but never the default.  On the
+# synthetic saddle -- a pure bend by construction, with an
+# exact outline -- it must beat the plain trimmed extents it
+# corrects, which is what the tests below pin.
+# ---------------------------------------------------------------------------
+
+
+def test_arc_chord_factor_analytic():
+    # w = a * v^2 over a symmetric outline: no u-gradient, so
+    # the width factor is exactly 1; the depth factor is the
+    # outline mean of sqrt(1 + (2 a v)^2), checked against a
+    # fine numerical integration of the same integrand.
+    a = 0.03
+    coeffs = np.array([0.0, 0.0, 0.0, 0.0, 0.0, a])
+    outline = np.array([[-0.25, -0.20], [0.25, -0.20],
+                        [0.25, 0.20], [-0.25, 0.20]])
+    f_u = ar._arc_chord_factor(coeffs, outline, (1.0, 0.0))
+    f_v = ar._arc_chord_factor(coeffs, outline, (0.0, 1.0))
+    assert f_u == pytest.approx(1.0, abs=1e-12)
+    vs = np.linspace(-0.20, 0.20, 20001)
+    expect = float(np.mean(np.sqrt(1.0 + (2.0 * a * vs) ** 2)))
+    assert f_v == pytest.approx(expect, rel=0.002)
+    assert f_v > 1.0
+    with pytest.raises(ValueError):
+        ar._arc_chord_factor(coeffs, outline, (0.0, 0.0))
+
+
+def test_arc_trimmed_beats_trimmed_on_saddle():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    result = ar.rectangle_spans_from_point_map(point_map, corners)
+    assert result["warp_mode"] == "warp-aware"
+    # The saddle's gradient is larger along the depth axis, so
+    # its factor is the larger of the two; both exceed 1.
+    f_a, f_b = result["arc_chord_factors"]
+    assert f_b > f_a > 1.0
+    for trimmed_key, arc_key, true in (
+            ("span_a_trimmed", "span_a_arc_trimmed", width),
+            ("span_b_trimmed", "span_b_arc_trimmed", depth)):
+        assert result[arc_key] is not None
+        assert (abs(result[arc_key] / true - 1)
+                < abs(result[trimmed_key] / true - 1))
+    # The default policy is unchanged: edge-line stays the
+    # reported estimator in warp-aware mode.
+    assert result["estimator"] == "edge-line"
+    assert result["span_a"] == result["span_a_edge_line"]
+
+
+def test_arc_trimmed_polygon_route_on_saddle():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    result = ar.polygon_spans_from_point_map(point_map, corners)
+    assert result["warp_mode"] == "warp-aware"
+    assert result["spans_arc_trimmed"] is not None
+    assert len(result["arc_chord_factors"]) == 4
+    trues = [width, depth, width, depth]
+    for trimmed, arc, true in zip(result["spans_trimmed"],
+                                  result["spans_arc_trimmed"],
+                                  trues):
+        assert abs(arc / true - 1) < abs(trimmed / true - 1)
+
+
+def test_arc_trimmed_estimator_override_and_planar_fallback():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    forced = ar.rectangle_spans_from_point_map(
+        point_map, corners, estimator="arc-trimmed")
+    assert forced["estimator"] == "arc-trimmed"
+    assert forced["span_a"] == forced["span_a_arc_trimmed"]
+    assert forced["span_b"] == forced["span_b_arc_trimmed"]
+    # Planar mode: there is no warp-aware measurement to
+    # correct, the arc fields are None, and an explicit
+    # request falls back to the trimmed extents -- the same
+    # behaviour as a declined edge-line fit.
+    clean_map, clean_corners, _, _ = _synthetic_rectangle_map(False)
+    planar = ar.rectangle_spans_from_point_map(
+        clean_map, clean_corners, estimator="arc-trimmed")
+    assert planar["warp_mode"] == "planar"
+    assert planar["span_a_arc_trimmed"] is None
+    assert planar["span_b_arc_trimmed"] is None
+    assert planar["arc_chord_factors"] is None
+    assert planar["estimator"] == "trimmed"
+    assert planar["span_a"] == planar["span_a_trimmed"]
+    poly_map, poly_corners = _synthetic_polygon_map(OCTAGON, False)
+    poly = ar.polygon_spans_from_point_map(poly_map, poly_corners)
+    assert poly["warp_mode"] == "planar"
+    assert poly["spans_arc_trimmed"] is None
+    assert poly["arc_chord_factors"] is None

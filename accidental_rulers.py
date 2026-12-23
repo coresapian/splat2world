@@ -1869,6 +1869,119 @@ def _warp_aware_spans(region, origin, normal, basis_u, basis_v,
     return spans, int(len(proj)), proj
 
 
+# ---------------------------------------------------------------------------
+# Arc-corrected trimmed spans (iteration 11)
+#
+# The warp-aware trimmed extents are measured in the fitted
+# surface's flattened (in-plane) coordinates: they are chord
+# lengths.  Where the warp is a bend -- the surface displaced
+# along its normal without stretching -- the object's true
+# extent along an axis is the arc length of the surface over
+# that chord, and the flattened extent under-measures it by
+# the surface's arc/chord ratio along that axis.  Iteration 10
+# measured the fitted full-run surface bending almost entirely
+# along the depth axis (mean |dw/dv| about three times
+# |dw/du|, the v^2 coefficient dominant) with a depth arc
+# factor of about 1.09 against the width's 1.006: the depth
+# trimmed span, scaled by its arc factor, lands within a few
+# percent of the reference-implied true span, while the width
+# span's shortfall is not an arc effect at all.
+#
+# _arc_chord_factor formalises the ratio: the mean, over the
+# outline, of sqrt(1 + (dw/dt)^2) with t the coordinate along
+# the requested direction -- each surface curve along that
+# direction has arc/chord equal to the mean of the same
+# integrand along itself, so the outline mean is the average
+# line ratio.  The factors are computed on a grid over the
+# outline, the same domain _warp_analysis integrates the
+# warp over.  (Iteration 10's probe values, 1.0055 / 1.0863,
+# are not reproduced exactly by any single domain tried in
+# iteration 11 -- outline box 1.0046 / 1.0486, trimmed-extent
+# box 1.0050 / 1.0615, wide-gate box 1.0050 / 1.0743, all on
+# the rectangle fit -- but every conclusion below is
+# identical under all of them.)
+#
+# The arc-corrected trimmed estimator scales each warp-aware
+# trimmed span by its direction's factor.  Measured on the
+# full-run pipeline mesh (four rulers, the warp-aware test's
+# protocol): implied-scale spread 1.061, against the trimmed
+# 1.106 and the edge-line 1.086 -- the tightest agreement of
+# the three -- but the accepted scale errs +7.4 percent
+# against the trajectory reference, where the edge-line
+# solve errs -3.0 percent.  The correction removes the depth
+# axis's flattening shortfall; what remains is the outline
+# gate's shortfall on both axes (the gate clips the trimmed
+# extents against an outline whose corner samples sit
+# inboard, a multiplicative loss no surface correction
+# restores), which the edge-line estimator bypasses by
+# fitting the edges themselves.  On the synthetic saddle,
+# where the warp is by construction a pure bend and the
+# outline is exact, the correction does what it promises:
+# trimmed -2.4 / -3.4 percent becomes -2.1 / -2.8 (the
+# factors there are small, 1.002 / 1.005, because a twist's
+# gradients are small; the correction grows with the fitted
+# gradient).
+#
+# Policy: the arc-corrected spans are always reported in
+# warp-aware mode (``spans_arc_trimmed``, and
+# ``span_a_arc_trimmed`` / ``span_b_arc_trimmed`` on the
+# rectangle route, with ``arc_chord_factors``) and
+# ``estimator="arc-trimmed"`` selects them, but they are
+# never the default -- the edge-line spans stay the
+# reported ones in warp-aware mode, on the measured
+# comparison above.  In planar mode there is no warp-aware
+# measurement to correct: the fields are None and an
+# explicit "arc-trimmed" request falls back to the trimmed
+# extents, as a declined edge-line fit does.
+# ---------------------------------------------------------------------------
+
+
+def _arc_chord_factor(coeffs, outline_uv, direction):
+    """Arc/chord ratio of a fitted warp surface along a direction.
+
+    ``coeffs`` are a fitted plane+quadratic surface's
+    coefficients (see :func:`_warp_analysis`), ``outline_uv``
+    the outline in the surface's in-plane coordinates, and
+    ``direction`` the (not necessarily unit) in-plane
+    direction the ratio is wanted for.  The ratio is the
+    mean of ``sqrt(1 + (dw/dt)^2)`` over a grid over the
+    outline's bounding box, with ``dw/dt`` the surface's
+    gradient along the direction: the average local stretch
+    of the surface over its flattened projection along that
+    direction.
+    """
+    coeffs = np.asarray(coeffs, dtype=float)
+    outline = np.asarray(outline_uv, dtype=float)
+    d = np.asarray(direction, dtype=float)
+    norm = float(np.linalg.norm(d))
+    if norm <= 0:
+        raise ValueError("degenerate arc/chord direction")
+    d = d / norm
+    lo, hi = outline.min(axis=0), outline.max(axis=0)
+    gu = np.linspace(lo[0], hi[0], 41)
+    gv = np.linspace(lo[1], hi[1], 41)
+    grid = np.stack(np.meshgrid(gu, gv), axis=-1).reshape(-1, 2)
+    dw_du = (coeffs[1] + 2.0 * coeffs[3] * grid[:, 0]
+             + coeffs[4] * grid[:, 1])
+    dw_dv = (coeffs[2] + coeffs[4] * grid[:, 0]
+             + 2.0 * coeffs[5] * grid[:, 1])
+    g = dw_du * d[0] + dw_dv * d[1]
+    return float(np.mean(np.sqrt(1.0 + g * g)))
+
+
+def _arc_corrected_spans(coeffs, outline_uv, directions, spans):
+    """Scale trimmed spans by the fitted surface's arc/chord factors.
+
+    Returns ``(corrected_spans, factors)``: each span in
+    ``spans`` multiplied by the arc/chord factor along the
+    matching direction in ``directions``.
+    """
+    factors = [_arc_chord_factor(coeffs, outline_uv, d)
+               for d in directions]
+    return ([float(s) * f for s, f in zip(spans, factors)],
+            factors)
+
+
 def rectangle_spans_from_point_map(
     point_map: np.ndarray,
     corners,
@@ -1946,7 +2059,18 @@ def rectangle_spans_from_point_map(
     from.  The default policy reports the edge-line spans in
     warp-aware mode (where the gate clips the trimmed extents)
     and the trimmed spans in planar mode; ``estimator`` set to
-    "edge-line" or "trimmed" overrides the policy.
+    "edge-line" or "trimmed" overrides the policy.  A third
+    estimator, the arc-corrected trimmed spans (iteration 11,
+    :func:`_arc_corrected_spans`), is reported alongside in
+    warp-aware mode as ``span_a_arc_trimmed`` /
+    ``span_b_arc_trimmed`` with their ``arc_chord_factors``,
+    and ``estimator="arc-trimmed"`` selects them; they are
+    never the default (on the full-run pipeline mesh they
+    tighten the rulers' agreement past the edge-line spans
+    but solve less accurately, because the outline gate's
+    shortfall, which the correction does not address,
+    dominates there -- see ACCIDENTAL_RULERS.md, iteration
+    11).
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -2020,6 +2144,8 @@ def rectangle_spans_from_point_map(
     spans_planar = None
     used_points = int(len(on_plane))
     trimmed_a, trimmed_b = span_a, span_b
+    arc_trimmed = None
+    arc_factors = None
     active_proj = np.stack([proj_a, proj_b], axis=1)
     edge_proj = active_proj
     if warp_coeffs is not None and (
@@ -2031,6 +2157,9 @@ def rectangle_spans_from_point_map(
         if warp_spans is not None:
             spans_planar = [span_a, span_b]
             trimmed_a, trimmed_b = warp_spans
+            arc_trimmed, arc_factors = _arc_corrected_spans(
+                warp_coeffs, outline_uv, [(1.0, 0.0), (0.0, 1.0)],
+                [trimmed_a, trimmed_b])
             active_proj = warp_proj
             used_points = warp_count
             warp_mode = "warp-aware"
@@ -2043,7 +2172,8 @@ def rectangle_spans_from_point_map(
     edge_line = _edge_line_spans(
         edge_proj, outline_uv, [(1.0, 0.0), (0.0, 1.0)])
     (span_a, span_b), estimator_name = _pick_estimator_spans(
-        estimator, warp_mode, [trimmed_a, trimmed_b], edge_line)
+        estimator, warp_mode, [trimmed_a, trimmed_b], edge_line,
+        arc_trimmed=arc_trimmed)
     result = {
         "span_a": span_a,
         "span_b": span_b,
@@ -2053,6 +2183,11 @@ def rectangle_spans_from_point_map(
                              if edge_line is not None else None),
         "span_b_edge_line": (float(edge_line["spans"][1])
                              if edge_line is not None else None),
+        "span_a_arc_trimmed": (float(arc_trimmed[0])
+                               if arc_trimmed is not None else None),
+        "span_b_arc_trimmed": (float(arc_trimmed[1])
+                               if arc_trimmed is not None else None),
+        "arc_chord_factors": arc_factors,
         "estimator": estimator_name,
         "edge_line_corners": (edge_line["corners"].tolist()
                               if edge_line is not None else None),
@@ -2441,28 +2576,40 @@ def _edge_line_spans(proj, outline2d, span_axes):
             "edge_fits": edge_fits}
 
 
-def _pick_estimator_spans(estimator, warp_mode, trimmed, edge_line):
-    """Choose the reported spans between the two estimators.
+def _pick_estimator_spans(estimator, warp_mode, trimmed, edge_line,
+                          arc_trimmed=None):
+    """Choose the reported spans between the span estimators.
 
     Returns ``(spans, estimator_name)``.  An explicit
-    ``estimator`` ("edge-line" or "trimmed") wins; the default
-    policy (``None``) reports the edge-line spans in warp-aware
-    mode -- where the outline gate clips the trimmed extents
-    (iteration 8's +9.6 percent bias) -- and the trimmed spans
-    in planar mode, where they are the validated ones.  When
-    the edge-line estimator declines (returns None), the
-    trimmed spans are reported either way.
+    ``estimator`` ("edge-line", "trimmed" or "arc-trimmed")
+    wins; the default policy (``None``) reports the edge-line
+    spans in warp-aware mode -- where the outline gate clips
+    the trimmed extents (iteration 8's +9.6 percent bias) --
+    and the trimmed spans in planar mode, where they are the
+    validated ones.  The arc-corrected trimmed spans
+    (iteration 11) are never the default: on the full-run
+    pipeline mesh they agree with each other more tightly
+    than the edge-line spans but solve less accurately (see
+    :func:`_arc_corrected_spans`).  When the requested
+    estimator is unavailable -- the edge-line estimator
+    declined, or the arc-corrected spans do not exist
+    outside warp-aware mode -- the trimmed spans are reported
+    either way.
     """
-    if estimator is not None and estimator not in ("edge-line",
-                                                   "trimmed"):
+    if estimator is not None and estimator not in (
+            "edge-line", "trimmed", "arc-trimmed"):
         raise ValueError(
-            f"unknown estimator {estimator!r}: "
-            "expected 'edge-line' or 'trimmed'")
+            f"unknown estimator {estimator!r}: expected "
+            "'edge-line', 'trimmed' or 'arc-trimmed'")
     if estimator == "trimmed":
         return trimmed, "trimmed"
     if estimator == "edge-line":
         if edge_line is not None:
             return edge_line["spans"], "edge-line"
+        return trimmed, "trimmed"
+    if estimator == "arc-trimmed":
+        if arc_trimmed is not None:
+            return list(arc_trimmed), "arc-trimmed"
         return trimmed, "trimmed"
     if warp_mode == "warp-aware" and edge_line is not None:
         return edge_line["spans"], "edge-line"
@@ -2528,6 +2675,8 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
     spans_planar = None
     used_points = int(len(proj))
     trimmed = spans
+    arc_trimmed = None
+    arc_factors = None
     active_proj = proj
     edge_proj = proj
     if warp_coeffs is not None and (
@@ -2539,6 +2688,13 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
         if warp_spans is not None:
             spans_planar = spans
             trimmed = warp_spans
+            directions = []
+            for i, j in edges:
+                axis = outline2d[j] - outline2d[i]
+                directions.append(
+                    axis / float(np.linalg.norm(axis)))
+            arc_trimmed, arc_factors = _arc_corrected_spans(
+                warp_coeffs, outline2d, directions, trimmed)
             active_proj = warp_proj
             used_points = warp_count
             warp_mode = "warp-aware"
@@ -2552,12 +2708,15 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
         edge_proj, outline2d,
         [outline2d[j] - outline2d[i] for i, j in edges])
     spans, estimator_name = _pick_estimator_spans(
-        estimator, warp_mode, trimmed, edge_line)
+        estimator, warp_mode, trimmed, edge_line,
+        arc_trimmed=arc_trimmed)
     result = {
         "spans": spans,
         "spans_trimmed": trimmed,
         "spans_edge_line": (edge_line["spans"]
                             if edge_line is not None else None),
+        "spans_arc_trimmed": arc_trimmed,
+        "arc_chord_factors": arc_factors,
         "estimator": estimator_name,
         "edge_line_corners": (edge_line["corners"].tolist()
                               if edge_line is not None else None),
@@ -2604,12 +2763,14 @@ def polygon_spans_from_point_map(
 
     Returns the footprint core's dict plus ``raw_edges`` (the
     corner-to-corner chord lengths, for comparison) and
-    ``plane_residual_std``.  The core's dict carries both span
-    estimators (``spans_trimmed`` and ``spans_edge_line``) and
-    ``estimator``, the one the reported ``spans`` came from --
-    see :func:`_edge_line_spans` for the policy; the
-    ``estimator`` argument ("edge-line" or "trimmed") overrides
-    it.
+    ``plane_residual_std``.  The core's dict carries the span
+    estimators (``spans_trimmed``, ``spans_edge_line`` and, in
+    warp-aware mode, ``spans_arc_trimmed`` with their
+    ``arc_chord_factors``) and ``estimator``, the one the
+    reported ``spans`` came from -- see
+    :func:`_edge_line_spans` for the policy; the ``estimator``
+    argument ("edge-line", "trimmed" or "arc-trimmed")
+    overrides it.
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -2705,9 +2866,10 @@ def polygon_spans_from_points(
 
     Returns the footprint core's dict plus ``raw_edges`` (the
     corner-to-corner chord lengths, for comparison) and
-    ``plane_residual_std``.  Both span estimators are reported
-    (``spans_trimmed`` / ``spans_edge_line`` / ``estimator``),
-    as in :func:`polygon_spans_from_point_map`.
+    ``plane_residual_std``.  The span estimators are reported
+    (``spans_trimmed`` / ``spans_edge_line`` /
+    ``spans_arc_trimmed`` / ``estimator``), as in
+    :func:`polygon_spans_from_point_map`.
     """
     pts = np.asarray(points, dtype=float)
     if pts.ndim != 2 or pts.shape[1] != 3:
