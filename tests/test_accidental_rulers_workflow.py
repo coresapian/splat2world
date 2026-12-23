@@ -442,6 +442,34 @@ def test_live_workflow_lidar_pipeline_mesh(tmp_path):
 #   SVD does not converge over the mesh's holed, lumpy deck
 #   samples); the keyboard-box outline attempt is truncated at
 #   the frame edge, so its long extent cannot be used.
+#
+# Iteration 22 measured that failure precisely and repaired the
+# part of it that was a defect: the plane fit itself is well
+# conditioned (its grid samples are finite-filtered; singular
+# values 113 / 45 / 14) -- the non-convergence came from the
+# outline corner at (462.7, 1014.7), whose own pixel is valid
+# but two of whose four bilinear neighbours are mesh holes, so
+# the bilinear corner sample is NaN and the NaN reached the warp
+# analysis least-squares fit through the fitted axes.  Corner
+# sampling is now hole-tolerant (_corner_point: the nearest
+# finite pixel of the corner's own bilinear cell substitutes,
+# and the measurement records the substitution).  The true-box
+# outline footprint now
+# measures -- spans 10.47 / 25.57 units with the corner-1
+# substitution at 0.80 px, suspect diagnostic clear (residual
+# ratio 0.037) -- and the attempt is blocked on measured grounds
+# instead: the detected outline is flagged truncated, so its
+# long extent is only a lower bound, and the spans it does read
+# are not the deck (implied scales 0.01223 from the long span,
+# 0.02115 from the short, a self-disagreement of 0.548 in log
+# space against the 0.20 ceiling; the detected quad's own
+# outline in fitted-plane coordinates measures 8.7 x 33.3, not
+# the deck's 27.0 x 20.0).  The keyboard's full-frame second
+# candidate now fails its outline attempt with the bounded
+# fallback's own reason (none of a corner's bilinear
+# neighbour pixels is finite).  The verdict below is
+# unchanged: rejected, one keyboard observation, no scaled
+# PLY.
 # * The keyboard contributes exactly one observation through
 #   its own colour outline (depth span 10.692 units; implied
 #   scale 0.01261, +9.8 percent against the trajectory
@@ -564,6 +592,26 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
         laptop["candidates"],
         key=lambda c: _box_iou(c["box_image"], LAPTOP_GT_BOX_246))
     assert _box_iou(true_box["box_image"], LAPTOP_GT_BOX_246) >= 0.7
+    # Iteration 22: the true box's outline footprint now
+    # measures (hole-tolerant corner sampling repaired the
+    # iteration-21 non-convergence), records its corner
+    # substitution, and is blocked by the truncation flag --
+    # and, underneath that, its spans are self-inconsistent,
+    # so the self-consistency gate would stop it next.
+    true_attempt = next(
+        attempt for attempt in laptop["outline"]["attempts"]
+        if attempt["box_candidate"] == true_box["index"])
+    assert "truncated" in true_attempt["reason"]
+    t_meas = true_attempt["measurement"]
+    assert t_meas is not None
+    assert t_meas["corner_substitutions"], t_meas
+    assert t_meas["suspect_outline"] is False
+    t_long = max(t_meas["span_a"], t_meas["span_b"])
+    t_short = min(t_meas["span_a"], t_meas["span_b"])
+    assert 24.0 < t_long < 27.0, t_meas
+    assert 9.0 < t_short < 12.0, t_meas
+    spread = abs(np.log((0.3127 / t_long) / (0.2212 / t_short)))
+    assert spread > ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
     # The mesh's known diagnostic, firing on the true box.
     assert true_box["measurement"]["suspect_outline"] is True
     assert any("suspect outline" in reason
@@ -573,6 +621,11 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
     keyboard = rows["keyboard"]
     assert keyboard["route"] == "colour-outline"
     assert keyboard["outline"]["used_candidate"] is not None
+    # The keyboard's full-frame second candidate reaches a
+    # corner with no finite pixel inside the hole-tolerant
+    # search radius, and the attempt records that reason.
+    assert any("bilinear neighbour" in (attempt.get("reason") or "")
+               for attempt in keyboard["outline"]["attempts"])
     assert len(auto["observations"]) == 1
     obs = auto["observations"][0]
     assert "K950" in obs["name"] and obs["dimension"] == "depth"
