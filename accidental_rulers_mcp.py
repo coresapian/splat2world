@@ -69,6 +69,12 @@ Tools
   per detected label.  Boxes are approximate starting outlines
   only; when the environment is not configured the tool reports
   that honestly instead of fabricating detections.
+- ``ruler_detect_outline(image_path, box=None, prompt=None)`` --
+  one object's outline from its colour-image edge lines (LSD
+  segments inside the detector box, selected into a
+  quadrilateral in the detector environment): the outline
+  source ruler_auto_solve falls back to when an object's box
+  measurement contributes nothing to the solve.
 
 The evidence store and lookup cache live in the directory named by
 the ACCIDENTAL_RULERS_DIR environment variable, or in
@@ -473,6 +479,40 @@ def ruler_detect(image_path: str, prompts: list[str]) -> dict:
 
 
 @server.tool()
+def ruler_detect_outline(
+    image_path: str,
+    box: list[float] | None = None,
+    prompt: str | None = None,
+) -> dict:
+    """Find one object's outline from its colour-image edge lines.
+
+    The outline step (iteration 20): inside the detector box
+    (``box``, image pixels xyxy -- or, without one, the top box
+    the local detector finds for ``prompt``), LSD line segments
+    are detected in the colour image in the detector
+    environment (OpenCV) and selected into the object's
+    quadrilateral: the two dominant near-parallel long edges,
+    the end edge at one extreme, and either a second end edge
+    or the box boundary where the object leaves the frame
+    (``truncated``).  Returns the quad in image pixels in
+    perimeter order (first edge = the object's near end / short
+    edge), ready for ruler_measure_rectangle, plus the
+    selection diagnostics.  This is the route ruler_auto_solve
+    falls back to for an object whose box measurement
+    contributes nothing to its solve -- measured on the real
+    capture, the scene keyboard's depth through its found
+    outline reads within a few tenths of a percent of the
+    manufacturer's stated size, where the box routes read a
+    merged band or a dense core instead.  When the detector
+    environment is not configured, returns ``available: False``
+    with the reason; when no quadrilateral can be selected,
+    ``found: False`` with the selection's reason -- outlines
+    are never fabricated.
+    """
+    return ar.detect_outline(image_path, box=box, prompt=prompt)
+
+
+@server.tool()
 def ruler_auto_solve(
     image_path: str,
     point_map_path: str,
@@ -508,10 +548,12 @@ def ruler_auto_solve(
     own dimensions first, then against the scale the
     already-selected objects imply.  The report carries every
     candidate's measurement, gate reasons and selection outcome,
-    plus the gated solver's verdict; an object with no usable
-    candidate contributes no observations and says why.  When
-    the detector environment is not configured, returns
-    ``available: False`` with the reason.
+    plus the gated solver's verdict; an object the box route
+    cannot serve is retried once through its colour-image edge
+    lines (ruler_detect_outline plus the rectangle footprint),
+    and each object in the report records which route produced
+    its spans.  When the detector environment is not
+    configured, returns ``available: False`` with the reason.
     """
     point_map = np.load(point_map_path)
     detections = ar.detect_rulers(

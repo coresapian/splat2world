@@ -75,6 +75,7 @@ __all__ = [
     "detection_environment",
     "detection_check",
     "detect_rulers",
+    "detect_outline",
     "box_spans_from_point_map",
     "auto_solve_rulers",
     "span_from_point_map",
@@ -4164,6 +4165,97 @@ def detect_rulers(image_path, prompts, threshold: float = DETECTION_THRESHOLD) -
 
 
 # ---------------------------------------------------------------------------
+# Colour-image outlines from edge lines (iteration 20)
+#
+# Iterations 18 and 19 measured two walls for the keyboard's
+# automatic route, both in the depth domain: board and desk do
+# not separate by height at the capture's depth resolution, and
+# the board's on-plane density is a central strip rather than a
+# plateau, so a density-bounded rectangle reads a core of the
+# board.  The remaining signal is the board's edge lines in the
+# colour image, at 7.5x the depth resolution in each axis.  The
+# detector environment's runner gains an outline mode: LSD line
+# segments inside the detector box (OpenCV), then a pure-math
+# quadrilateral selection (the two dominant near-parallel long
+# edges, the end edge at one extreme of the long direction, and
+# either a second end edge or the box boundary where the object
+# leaves the frame).  The selected outline feeds the existing
+# rectangle footprint measurement on the point map, with a
+# small expansion (OUTLINE_EXPAND): edge lines lie on the
+# object's boundary itself, where the footprint's default
+# expansion -- sized for hand-picked outlines drawn inside the
+# object -- admits a strip of the surrounding surface and
+# inflates the span.  Measured on the capture's proof frames
+# (expansion 0 / 0.03 / 0.12 -> keyboard depth read on the
+# metric map): frame 250 0.1316 / 0.1347 / 0.1387 m and frame
+# 120 0.1310 / 0.1344 / 0.1373 m against the manufacturer's
+# 0.1348 m, so 0.03 is the route's operating point.
+# ---------------------------------------------------------------------------
+
+OUTLINE_EXPAND = 0.03
+
+
+def detect_outline(image_path, box=None, prompt=None) -> dict:
+    """Find one object's outline from its colour-image edge lines.
+
+    Runs the detector environment's outline mode (see the
+    section header): LSD segments inside ``box`` (image pixels,
+    xyxy) are selected into a quadrilateral by
+    detection_runner.select_outline_quad.  Without ``box``, the
+    runner first detects ``prompt``'s top-scoring box.  Returns
+    the quad in image pixels, in the perimeter order the
+    footprint tools expect (first edge = the object's near end /
+    short edge), whether the far side is truncated at the box
+    boundary, and the selection diagnostics.  When the detector
+    environment is not configured or the runner fails, returns
+    ``available: False`` with the reason; when the runner runs
+    but no quadrilateral can be selected, returns
+    ``available: True, found: False`` with the selection's
+    reason.  An outline is never fabricated.
+    """
+    if box is None and not prompt:
+        raise ValueError("detect_outline needs a box or a prompt")
+    if detection_environment() is None:
+        return {"available": False, "found": False,
+                "image": str(image_path),
+                "reason": "detector environment not configured: set "
+                          f"{DETECTION_ENV_VAR}"}
+    args = ["--outline", "--image", str(image_path)]
+    if box is not None:
+        args += ["--box", ",".join(str(float(v)) for v in box)]
+    else:
+        args += ["--prompt", str(prompt)]
+    try:
+        out = _run_detection_runner(args, timeout=1800)
+    except Exception as exc:  # subprocess, timeout, JSON, runner
+        return {"available": False, "found": False,
+                "image": str(image_path),
+                "reason": f"outline runner failed: {exc}"}
+    if not out.get("ok"):
+        return {"available": True, "found": False,
+                "image": str(image_path),
+                "box": out.get("box"),
+                "reason": out.get("reason", "no outline selected"),
+                "segments_detected": out.get("segments_detected")}
+    return {
+        "available": True,
+        "found": True,
+        "image": str(image_path),
+        "box": out.get("box"),
+        "detector_score": out.get("detector_score"),
+        "image_size": out.get("image_size"),
+        "quad": out.get("quad"),
+        "truncated": out.get("truncated"),
+        "opencv": out.get("opencv"),
+        "segments_detected": out.get("segments_detected"),
+        "segments_used": out.get("segments_used"),
+        "long_direction_deg": out.get("long_direction_deg"),
+        "long_edge_separation_px": out.get("long_edge_separation_px"),
+        "end_edge_length": out.get("end_edge_length"),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Box footprint spans and the automatic detection-to-solve path
 # (iteration 17)
 #
@@ -4931,6 +5023,17 @@ def auto_solve_rulers(point_map, detections, objects, *,
     candidate's measurement, gate reasons, implied scales and
     the selection outcome, the observations built from the
     selected candidates, and the gated solver's verdict.
+
+    Iteration 20 adds one fallback: an object whose box route
+    contributed nothing to the solve (no usable candidate, or
+    its observations were all discarded by the solver's outlier
+    rejection) is retried through its colour-image edge lines
+    (detect_outline on the candidate box, then the rectangle
+    footprint over the selected quadrilateral), and the report
+    records per object which route produced its spans
+    (``route``: "box" or "colour-outline", with the outline
+    attempt under ``outline``).  Objects the box route served
+    are never re-measured.
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -5084,7 +5187,8 @@ def auto_solve_rulers(point_map, detections, objects, *,
             math.log(v) for v in best["implied_scales"].values())
 
     observations: list[RulerObservation] = []
-    for row in rows:
+    obs_rows: list[int] = []
+    for row_index, row in enumerate(rows):
         if row["selected_candidate"] is None:
             continue
         cand = next(c for c in row["candidates"]
@@ -5102,11 +5206,186 @@ def auto_solve_rulers(point_map, detections, objects, *,
             )
             obs.size = dim["distribution"]
             observations.append(obs)
+            obs_rows.append(row_index)
 
     options = {"accept_std_log": 0.05, "outlier_z": 3.0, "min_rulers": 2}
     if solve_options:
         options.update(solve_options)
     result = solve_scale(observations, **options) if observations else None
+
+    # Iteration 20: the colour-outline fallback.  An object whose
+    # box route contributed nothing to the solve -- no usable
+    # candidate, or every one of its observations discarded by
+    # the solver's outlier rejection (the keyboard's measured
+    # position through iteration 19: its box measurement is
+    # selected, then rejected) -- is retried through its
+    # colour-image edge lines: detect_outline on each of the
+    # object's candidate boxes, the rectangle footprint over
+    # the selected quadrilateral, implied-scale arbitration
+    # against the contributing objects, and observations
+    # rebuilt from the winning measurement.  The order stays
+    # runs first for every object and is untouched where it
+    # contributes (the laptop's path is unchanged); the outline
+    # route is a fallback for objects the box route failed, and
+    # the report records which route produced each object's
+    # spans.  A truncated outline (the object leaves the frame)
+    # cannot carry a long-extent dimension -- that span is only
+    # a lower bound there -- so such an object falls back only
+    # on its short-extent dimensions.  If the fallback solve is
+    # rejected where the box solve was accepted, the accepted
+    # result stands and the fallback is recorded as superseded.
+    for row in rows:
+        row["route"] = ("box" if row["selected_candidate"] is not None
+                        else None)
+        row["outline"] = None
+    image_path = detections.get("image")
+    if image_path:
+        rejected_names = set()
+        if result is not None:
+            rejected_names = {
+                entry["name"]
+                for entry in result.to_dict()["rulers_rejected"]}
+        replaced: dict[int, list[RulerObservation]] = {}
+        for row_index, row in enumerate(rows):
+            mine = [j for j, r in enumerate(obs_rows) if r == row_index]
+            contributed = any(
+                observations[j].name not in rejected_names for j in mine)
+            if contributed or not row["lookup_ok"]:
+                continue
+            # Every candidate box gets an outline attempt, in a
+            # principled order -- the box route's selected
+            # candidate first, then the rest by detector score --
+            # because the candidate the box route selected may
+            # not be the object at all (on frame 120 of the real
+            # capture the keyboard's selected box is a full-frame
+            # false positive whose true box was gated out at the
+            # box stage).  Successful attempts are arbitrated by
+            # implied-scale agreement with the objects that did
+            # contribute, the same rule the box route arbitrates
+            # single-extent objects by; with no anchor, the first
+            # successful attempt in the order stands.
+            anchor_logs = [
+                math.log(observations[j].size.median_m
+                         / observations[j].relative_span)
+                for j in range(len(observations))
+                if observations[j].name not in rejected_names
+                and observations[j].size is not None]
+            anchor = (sum(anchor_logs) / len(anchor_logs)
+                      if anchor_logs else None)
+            ordered_cands = sorted(
+                row["candidates"],
+                key=lambda c: (0 if c["index"]
+                               == row["selected_candidate"] else 1,
+                               -c["detector_score"]))
+            attempts: list[dict] = []
+            successes: list[tuple[float, int, list]] = []
+            for cand in ordered_cands:
+                attempt: dict = {"box_candidate": cand["index"]}
+                outline = detect_outline(image_path,
+                                         box=cand["box_image"])
+                attempt["available"] = outline.get("available")
+                if not outline.get("found"):
+                    attempt["reason"] = outline.get(
+                        "reason", "no outline selected")
+                    attempts.append(attempt)
+                    continue
+                attempt["quad_image"] = outline["quad"]
+                attempt["truncated"] = outline["truncated"]
+                quad_map = [
+                    [min(max(qx * scale_x, 0.0), arr.shape[1] - 1.0),
+                     min(max(qy * scale_y, 0.0), arr.shape[0] - 1.0)]
+                    for qx, qy in outline["quad"]]
+                attempt["quad_map"] = quad_map
+                try:
+                    meas = rectangle_spans_from_point_map(
+                        arr, quad_map, expand=OUTLINE_EXPAND)
+                except Exception as exc:  # one bad outline must
+                    # not sink the other objects' solve
+                    attempt["reason"] = (
+                        f"footprint measurement failed: {exc}")
+                    attempts.append(attempt)
+                    continue
+                attempt["measurement"] = meas
+                if meas["suspect_outline"]:
+                    attempt["reason"] = (
+                        "suspect outline: "
+                        + str(meas["suspect_reason"]))
+                    attempts.append(attempt)
+                    continue
+                span_long = max(meas["span_a"], meas["span_b"])
+                span_short = min(meas["span_a"], meas["span_b"])
+                new_obs: list[RulerObservation] = []
+                blocked = None
+                for dim in row["dimensions"]:
+                    if dim["distribution"] is None:
+                        blocked = "a dimension has no size distribution"
+                        break
+                    if outline["truncated"] and dim["extent"] == "long":
+                        blocked = ("outline is truncated at the frame "
+                                   "edge, so the long extent is only a "
+                                   "lower bound")
+                        break
+                    span = (span_long if dim["extent"] == "long"
+                            else span_short)
+                    obs = RulerObservation(
+                        name=f"{row['object']} {dim['dimension']} "
+                             f"(colour outline)",
+                        query=row["object"],
+                        dimension=dim["dimension"],
+                        relative_span=float(span),
+                        span_rel_uncertainty=float(
+                            span_rel_uncertainty),
+                    )
+                    obs.size = dim["distribution"]
+                    new_obs.append(obs)
+                if blocked is not None or not new_obs:
+                    attempt["reason"] = blocked or "no usable dimension"
+                    attempts.append(attempt)
+                    continue
+                agreement = 0.0
+                if anchor is not None:
+                    agreement = sum(
+                        abs(math.log(o.size.median_m / o.relative_span)
+                            - anchor)
+                        for o in new_obs)
+                attempt["agreement"] = float(agreement)
+                attempt["used"] = False
+                attempts.append(attempt)
+                successes.append((agreement, cand["index"], new_obs))
+            row["outline"] = {"attempts": attempts,
+                              "used_candidate": None}
+            if not successes:
+                continue
+            successes.sort(key=lambda t: t[0])
+            _agr, used_index, new_obs = successes[0]
+            for attempt in attempts:
+                if attempt["box_candidate"] == used_index:
+                    attempt["used"] = True
+            row["outline"]["used_candidate"] = used_index
+            replaced[row_index] = new_obs
+        if replaced:
+            kept_obs: list[RulerObservation] = []
+            kept_rows: list[int] = []
+            for j, obs in enumerate(observations):
+                if obs_rows[j] not in replaced:
+                    kept_obs.append(obs)
+                    kept_rows.append(obs_rows[j])
+            for row_index, new_obs in replaced.items():
+                kept_obs.extend(new_obs)
+                kept_rows.extend([row_index] * len(new_obs))
+            fallback_result = solve_scale(kept_obs, **options)
+            if (result is None or fallback_result.accepted
+                    or not result.accepted):
+                observations, obs_rows = kept_obs, kept_rows
+                result = fallback_result
+                for row_index in replaced:
+                    rows[row_index]["route"] = "colour-outline"
+            else:
+                for row_index in replaced:
+                    rows[row_index]["outline"]["superseded"] = (
+                        "the fallback solve was rejected where the "
+                        "box solve was accepted; the accepted "
+                        "result stands")
     report_rows = []
     for row in rows:
         report_rows.append({
@@ -5124,6 +5403,8 @@ def auto_solve_rulers(point_map, detections, objects, *,
                 } for dim in row["dimensions"]
             },
             "candidates": row["candidates"],
+            "route": row["route"],
+            "outline": row["outline"],
         })
     return {
         "available": True,

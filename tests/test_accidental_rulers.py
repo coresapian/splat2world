@@ -1601,3 +1601,150 @@ def test_fit_bounded_rectangle_direct_point_set():
     assert spans[1] == pytest.approx(0.13, rel=0.06)
     assert fit["truncated_axis0"] is False
     assert fit["truncated_axis1"] is False
+
+
+# ---------------------------------------------------------------------------
+# Iteration 20: the colour-outline segment selection.  The
+# selection lives in detection_runner.py (the detector-side
+# runner) and uses only the standard library, so these tests
+# import it directly and feed it synthetic segment lists
+# generated from known quadrilaterals -- a perspective-skewed
+# rectangle, interior texture lines parallel to its edges (the
+# keyboard's keycap rows and columns), jitter, and distractor
+# segments.  The image-to-segments step (OpenCV LSD) is covered
+# in the detector-environment tests.
+# ---------------------------------------------------------------------------
+
+import detection_runner as dr  # noqa: E402
+
+
+def _edge_segments(p, q, rng, pieces=4, jitter=0.5):
+    """Split edge p->q into sub-segments, modelling a line
+    detector's output: the edge's line is perturbed once (its
+    endpoints shift by up to 2 px), then the pieces are
+    near-collinear along the perturbed line."""
+    p = (p[0] + rng.normal(0, 2.0), p[1] + rng.normal(0, 2.0))
+    q = (q[0] + rng.normal(0, 2.0), q[1] + rng.normal(0, 2.0))
+    out = []
+    ts = np.linspace(0.0, 1.0, pieces + 1)
+    pts = []
+    for t in ts:
+        x = p[0] + (q[0] - p[0]) * t + rng.normal(0, jitter)
+        y = p[1] + (q[1] - p[1]) * t + rng.normal(0, jitter)
+        pts.append((x, y))
+    for a, b in zip(pts, pts[1:]):
+        out.append([a[0], a[1], b[0], b[1]])
+    return out
+
+
+def _synthetic_outline_segments(corners, rng, truncated=False):
+    """Segments for a skewed quad: its edges, interior lines
+    parallel to both axes, and random distractors."""
+    segs = []
+    edges = [(0, 1), (1, 2), (3, 0)] if truncated else \
+        [(0, 1), (1, 2), (2, 3), (3, 0)]
+    for i, j in edges:
+        ln = math.hypot(corners[j][0] - corners[i][0],
+                        corners[j][1] - corners[i][1])
+        segs += _edge_segments(corners[i], corners[j], rng,
+                               pieces=max(2, int(ln / 55)))
+    c = np.array(corners, dtype=float)
+    # Interior lines parallel to the long edges (fractions of
+    # the way across the short axis).
+    for f in (0.3, 0.55, 0.8):
+        a = c[0] + (c[1] - c[0]) * f
+        b = c[3] + (c[2] - c[3]) * f
+        segs += _edge_segments(a, b, rng, pieces=4)
+    # Interior lines parallel to the short edges.
+    for f in (0.35, 0.7):
+        a = c[0] + (c[3] - c[0]) * f
+        b = c[1] + (c[2] - c[1]) * f
+        segs += _edge_segments(a, b, rng, pieces=3)
+    # Distractors: short segments at unrelated angles, spread
+    # over the box region.
+    xs = [p[0] for p in corners]
+    ys = [p[1] for p in corners]
+    for _ in range(14):
+        x = rng.uniform(min(xs), max(xs))
+        y = rng.uniform(min(ys), max(ys))
+        ang = rng.uniform(0, math.pi)
+        ln = rng.uniform(35, 80)
+        segs.append([x, y, x + ln * math.cos(ang),
+                     y + ln * math.sin(ang)])
+    rng.shuffle(segs)
+    return segs
+
+
+def _corner_errors(quad, corners):
+    return [math.hypot(q[0] - c[0], q[1] - c[1])
+            for q, c in zip(quad, corners)]
+
+
+def test_outline_selection_full_quad():
+    rng = np.random.default_rng(20)
+    # A perspective-skewed rectangle, about 2.6 : 1.
+    corners = [(640, 110), (450, 150), (520, 650), (710, 610)]
+    box = [420, 80, 740, 680]
+    segs = _synthetic_outline_segments(corners, rng)
+    res, reason = dr.select_outline_quad(segs, box, (1000, 700))
+    assert res is not None, reason
+    assert res["truncated"] is False
+    # The selection may start at either end edge (both are
+    # visible and comparable in strength); what the footprint
+    # relies on is the corner set and that the first edge is
+    # one of the short end edges.
+    for q in res["quad"]:
+        assert min(math.hypot(q[0] - c[0], q[1] - c[1])
+                   for c in corners) < 8.0, q
+    for c in corners:
+        assert min(math.hypot(q[0] - c[0], q[1] - c[1])
+                   for q in res["quad"]) < 8.0, c
+    first = math.hypot(res["quad"][1][0] - res["quad"][0][0],
+                       res["quad"][1][1] - res["quad"][0][1])
+    assert first == pytest.approx(194.0, abs=12.0)
+
+
+def test_outline_selection_truncated_quad():
+    rng = np.random.default_rng(21)
+    # The far end leaves the frame: no segments for edge 2->3,
+    # and corners 2/3 sit below the image.  The selected quad
+    # must run the long edges to the box boundary instead.
+    corners = [(640, 110), (450, 150), (530, 830), (720, 790)]
+    box = [420, 80, 750, 700]
+    segs = _synthetic_outline_segments(corners, rng, truncated=True)
+    res, reason = dr.select_outline_quad(segs, box, (1000, 700))
+    assert res is not None, reason
+    assert res["truncated"] is True
+    errs = _corner_errors(res["quad"][:2], corners[:2])
+    assert max(errs) < 8.0, errs
+    # The far corners lie on the box's bottom boundary, on the
+    # drawn long edges' lines (checked by their distance to the
+    # edge lines through corners 1->2 and 3->0).
+    for q, a, b in ((res["quad"][2], corners[1], corners[2]),
+                    (res["quad"][3], corners[3], corners[0])):
+        assert q[1] == pytest.approx(box[3], abs=1.0)
+        d = np.array(b, dtype=float) - np.array(a, dtype=float)
+        rel = np.array(q, dtype=float) - np.array(a, dtype=float)
+        dist = abs(d[0] * rel[1] - d[1] * rel[0]) / np.linalg.norm(d)
+        assert dist < 6.0, (q, dist)
+
+
+def test_outline_selection_rejects_unstructured_segments():
+    rng = np.random.default_rng(22)
+    segs = []
+    for _ in range(30):
+        x, y = rng.uniform(450, 710), rng.uniform(110, 650)
+        ln = rng.uniform(35, 80)
+        segs.append([x, y, x + ln, y])  # all one direction, one line family
+    res, reason = dr.select_outline_quad(segs, [420, 80, 740, 680],
+                                         (1000, 700))
+    assert res is None
+    assert reason
+
+
+def test_detect_outline_without_environment_is_honest(monkeypatch):
+    monkeypatch.delenv("ACCIDENTAL_RULERS_DETECT_DIR", raising=False)
+    out = ar.detect_outline("frame.jpg", box=[0, 0, 10, 10])
+    assert out["available"] is False
+    assert out["found"] is False
+    assert "not configured" in out["reason"]
