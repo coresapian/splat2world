@@ -456,3 +456,275 @@ def test_real_scene_frame120_rectangle_refined_scale(tmp_path):
     assert rect["coverage_support_a"] > 0.25
     assert rect["coverage_support_b"] > 0.25
     assert rect["low_coverage_support"] is False
+
+
+# ---------------------------------------------------------------------------
+# Iteration 14: the keyboard, identified by measurement-constrained
+# lookup, joins the proof as a second, independent ruler object.
+#
+# The iteration-4 note above set the keyboard aside: several
+# near-identical full-size boards share its layout and differ in
+# depth by more than a centimetre, so the silhouette alone could
+# not name a model.  Iteration 14 measures instead, with the
+# module's own footprint tools on the metric point maps:
+#
+# * depth (front to back): 0.13466 / 0.13465 / 0.13435 m on
+#   frames 420 / 250 / 120 (coverage estimator; the two proof
+#   frames agree to 0.3 mm), with a trimmed-extent corroboration
+#   of 0.1329 m on frame 420 -- measured centre 0.1345 m;
+# * width (long axis): 0.4313 m on frame 420, the only frame
+#   that shows the whole board (trimmed footprint extents along
+#   both long edges, agreeing to 0.1 mm).
+#
+# Against the measured bands (depth 0.1345 m +/- 1.2 percent,
+# width 0.4313 m +/- 1.5 percent) exactly one enumerated
+# candidate survives on both spans: the Logitech Signature Slim
+# K950, stated by the manufacturer at 433.8 x 134.8 mm.  Every
+# other candidate is excluded by at least one span (the full
+# table is in ACCIDENTAL_RULERS.md); the nearest rivals sit
+# 2.2 percent from the measured depth centre in opposite
+# directions (MX Mechanical 131.55 mm below it, K375s 137.5 mm
+# above) while the K950 sits 0.2 percent away.  The visible
+# details agree: a "logi" logo on the frame, three dedicated
+# device-switch keys right of F12, icon keys above the numeric
+# keypad, dual Mac/Windows legends, a separate navigation
+# cluster and inverted-T arrow keys.
+#
+# In frames 250 and 120 the board's far end leaves the frame,
+# so only its depth axis is measurable there; that single span
+# is the keyboard's contribution to each frame's combined
+# solve.  Frame 420 carries the identification evidence (both
+# spans) and is not a solve frame.
+# ---------------------------------------------------------------------------
+
+FRAME_INDEX_420 = 420  # 1-based, matches poses.json order
+K950_SUPPORT_URL = (
+    "https://support.logi.com/hc/en-001/articles/"
+    "19189479934999-Specification-K950"
+)
+K950_OBJECT = "Logitech Signature Slim K950 (real scene)"
+# The manufacturer's stated size for the K950, as selected from
+# its specification page in the tests below: 433.8 mm along the
+# long axis by 134.8 mm front to back.
+K950_WIDTH = 0.4338
+K950_DEPTH = 0.1348
+# Keyboard corners in the proof frames' RGB images (1920 x
+# 1440), picked by an agent viewing the frames, in the perimeter
+# order the rectangle tool expects with the depth axis first:
+# the numeric-keypad end edge, the far long edge, the spacebar
+# end (truncated at the frame edge in both frames), the near
+# long edge.
+KEYBOARD_CORNERS_RGB = {
+    FRAME_INDEX: [(1248, 732), (1012, 922), (1290, 1382), (1766, 1411)],
+    FRAME_INDEX_120: [(1273, 775), (1012, 950), (1306, 1390), (1757, 1404)],
+}
+# Frame 420 shows the whole board; perimeter order starting at
+# the far end's left corner.
+KEYBOARD_CORNERS_RGB_420 = [
+    (1122, 120), (1465, 20), (1783, 1370), (1367, 1380),
+]
+
+
+def _metric_map(frame_index):
+    poses = json.load(open(os.path.join(CAPTURE_DIR, "poses.json")))
+    entry = poses[frame_index - 1]
+    depth = np.fromfile(
+        os.path.join(CAPTURE_DIR, "depth", entry["base"] + ".depth"),
+        dtype="<f4",
+    ).reshape(192, 256)
+    intr = entry["intrinsics"]
+    fx = intr["fx"] * 256 / 1920
+    fy = intr["fy"] * 192 / 1440
+    cx = intr["cx"] * 256 / 1920
+    cy = intr["cy"] * 192 / 1440
+    return _median_point_map(depth, fx, fy, cx, cy)
+
+
+@pytest.mark.skipif(
+    not os.path.isdir(CAPTURE_DIR),
+    reason="real LiDAR capture not present on this machine",
+)
+def test_real_scene_frame420_keyboard_footprint_spans():
+    # The identification evidence, pinned: both of the board's
+    # spans on the one frame that shows it whole, measured with
+    # a hugging outline (expand=0) so the neighbouring laptop's
+    # coplanar deck stays out of the footprint.  The polygon
+    # spans are the extents along each perimeter edge's axis:
+    # edges 1 and 3 are the long edges (the width, twice), edge
+    # 2 is the near end edge (the depth).  Edge 0's axis reads
+    # 0.2142 m and is not asserted: the far end of the board
+    # touches the neighbouring laptop in this frame and that
+    # axis picks its deck up, the documented neighbouring-object
+    # limit of the footprint method.
+    metric_map = _metric_map(FRAME_INDEX_420)
+    quad = [[round(x / 7.5), round(y / 7.5)]
+            for x, y in KEYBOARD_CORNERS_RGB_420]
+    res = ar.polygon_spans_from_point_map(metric_map, quad, expand=0.0)
+    assert res["suspect_outline"] is False, res["suspect_reason"]
+    assert res["estimator"] == "trimmed"
+    spans = res["spans"]
+    assert spans[1] == pytest.approx(K950_WIDTH, rel=0.015)
+    assert spans[3] == pytest.approx(K950_WIDTH, rel=0.015)
+    assert spans[2] == pytest.approx(K950_DEPTH, rel=0.02)
+
+
+def _combined_scene(frame_index, corners_rgb, tmp_path):
+    metric_map = _metric_map(frame_index)
+    finite = metric_map[np.all(np.isfinite(metric_map), axis=-1)]
+    lo, hi = finite.min(axis=0), finite.max(axis=0)
+    normaliser = float(np.linalg.norm(hi - lo))
+    relative_map = metric_map / normaliser
+    map_path = tmp_path / "relative_point_map.npy"
+    np.save(map_path, relative_map)
+    corners = {
+        k: [round(x / 7.5), round(y / 7.5)]
+        for k, (x, y) in corners_rgb.items()
+    }
+    quad = [corners["hinge_left"], corners["hinge_right"],
+            corners["front_right"], corners["front_left"]]
+    kbd_quad = [[round(x / 7.5), round(y / 7.5)]
+                for x, y in KEYBOARD_CORNERS_RGB[frame_index]]
+    store = tmp_path / "store"
+
+    async def plan(session):
+        out = {}
+        rect = await _call(session, "ruler_measure_rectangle", {
+            "point_map_path": str(map_path), "corners": quad,
+        })
+        out["rect"] = rect
+        kbd = await _call(session, "ruler_measure_rectangle", {
+            "point_map_path": str(map_path), "corners": kbd_quad,
+        })
+        out["kbd_rect"] = kbd
+        page = await _call(session, "ruler_fetch_page", {
+            "url": WIKIPEDIA_URL, "max_chars": 400000,
+        })
+        for dimension, target in (("width", PAGE_WIDTH_14IN),
+                                  ("depth", PAGE_DEPTH_14IN)):
+            ext = await _call(session, "ruler_extract_dimensions", {
+                "text": page["text"], "url": WIKIPEDIA_URL,
+                "dimension": dimension,
+            })
+            chosen = [
+                m["value_m"] for m in ext["mentions"]
+                if abs(m["value_m"] - target) / target < 0.006
+            ]
+            out[f"{dimension}_chosen"] = chosen
+            for value in chosen:
+                await _call(session, "ruler_record_evidence", {
+                    "object_name": "MacBook Pro 14-inch (real scene)",
+                    "dimension": dimension, "value_m": value,
+                    "source_url": WIKIPEDIA_URL,
+                    "note": "live MCP workflow, combined real-scene proof "
+                            "(iteration 14)",
+                })
+        kpage = await _call(session, "ruler_fetch_page", {
+            "url": K950_SUPPORT_URL, "max_chars": 400000,
+        })
+        ext = await _call(session, "ruler_extract_dimensions", {
+            "text": kpage["text"], "url": K950_SUPPORT_URL,
+        })
+        for dimension, target in (("width", K950_WIDTH),
+                                  ("depth", K950_DEPTH)):
+            chosen = [
+                m["value_m"] for m in ext["mentions"]
+                if abs(m["value_m"] - target) / target < 0.006
+            ]
+            out[f"kbd_{dimension}_chosen"] = chosen
+            for value in chosen:
+                await _call(session, "ruler_record_evidence", {
+                    "object_name": K950_OBJECT,
+                    "dimension": dimension, "value_m": value,
+                    "source_url": K950_SUPPORT_URL,
+                    "note": "live MCP workflow, combined real-scene proof "
+                            "(iteration 14)",
+                })
+        laptop_observations = [
+            {"name": "laptop width (rectangle footprint)",
+             "object": "MacBook Pro 14-inch (real scene)",
+             "dimension": "width",
+             "relative_span": rect["span_a"],
+             "span_rel_uncertainty": 0.02},
+            {"name": "laptop depth (rectangle footprint)",
+             "object": "MacBook Pro 14-inch (real scene)",
+             "dimension": "depth",
+             "relative_span": rect["span_b"],
+             "span_rel_uncertainty": 0.02},
+        ]
+        out["solve_laptop"] = await _call(session, "ruler_solve_scale", {
+            "observations": laptop_observations,
+        })
+        out["solve"] = await _call(session, "ruler_solve_scale", {
+            "observations": laptop_observations + [
+                {"name": "keyboard depth (rectangle footprint)",
+                 "object": K950_OBJECT,
+                 "dimension": "depth",
+                 "relative_span": kbd["span_a"],
+                 "span_rel_uncertainty": 0.02},
+            ],
+        })
+        return out
+
+    try:
+        out = _run_session(store, plan)
+    except Exception as exc:
+        pytest.skip(f"live MCP workflow unavailable: {exc}")
+    if not out["width_chosen"] or not out["depth_chosen"]:
+        pytest.skip("live MacBook Pro page did not yield the 14-inch values")
+    if not out["kbd_width_chosen"] or not out["kbd_depth_chosen"]:
+        pytest.skip("live K950 specification page did not yield "
+                    "the stated values")
+    out["normaliser"] = normaliser
+    return out
+
+
+def _assert_combined(out, tolerance):
+    kbd, laptop, solve = out["kbd_rect"], out["solve_laptop"], out["solve"]
+    # The keyboard's keycap rows read as a coherent warp of the
+    # fitted plane on both proof frames, so its depth span is
+    # the coverage estimator's, as in the module's warp-aware
+    # policy; against the sensor reference it lands within
+    # 0.3 percent of the manufacturer's stated depth.
+    assert kbd["warp_mode"] == "warp-aware", kbd["suspect_warp_reason"]
+    assert kbd["estimator"] == "coverage"
+    assert kbd["span_a"] * out["normaliser"] == pytest.approx(
+        K950_DEPTH, rel=0.02)
+    assert laptop["verdict"] == "accepted", laptop["reasons"]
+    assert solve["verdict"] == "accepted", solve["reasons"]
+    assert solve["scale_m_per_unit"] == pytest.approx(
+        out["normaliser"], rel=tolerance)
+    assert len(solve["leave_one_out"]) == 3
+    # The independent object agrees with the laptop: removing it
+    # moves the combined scale by well under a percent, and the
+    # extra object tightens the posterior.
+    kbd_loo = next(
+        entry for entry in solve["leave_one_out"]
+        if entry["removed_ruler"] == "keyboard depth (rectangle footprint)"
+    )
+    assert abs(kbd_loo["change_percent"]) < 1.0
+    assert solve["posterior_std_log"] < laptop["posterior_std_log"]
+
+
+@pytest.mark.skipif(
+    not os.path.isdir(CAPTURE_DIR),
+    reason="real LiDAR capture not present on this machine",
+)
+def test_real_scene_frame250_keyboard_second_ruler(tmp_path):
+    # Measured: laptop only 1.40307 (-0.04 percent against the
+    # normaliser), combined 1.40388 (+0.02 percent), posterior
+    # std (log) 0.0242 -> 0.0185, keyboard leave-one-out
+    # -0.06 percent.
+    out = _combined_scene(FRAME_INDEX, CORNERS_RGB, tmp_path)
+    _assert_combined(out, 0.02)
+
+
+@pytest.mark.skipif(
+    not os.path.isdir(CAPTURE_DIR),
+    reason="real LiDAR capture not present on this machine",
+)
+def test_real_scene_frame120_keyboard_second_ruler(tmp_path):
+    # Measured: laptop only 1.37316 (-0.13 percent), combined
+    # 1.37588 (+0.07 percent), posterior std (log) 0.0265 ->
+    # 0.0198, keyboard leave-one-out -0.20 percent.
+    out = _combined_scene(FRAME_INDEX_120, CORNERS_RGB_120, tmp_path)
+    _assert_combined(out, 0.025)
