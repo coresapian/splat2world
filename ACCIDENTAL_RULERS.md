@@ -2300,3 +2300,122 @@ proof frames and the synthetic fixtures, not from a broad
 survey. And the keyboard's identification still rests on
 iteration 14's measurement-constrained lookup -- the outline
 route measures the board; it does not name it.
+
+## Frame 420 and the pipeline mesh: the automatic path's two remaining scenes (iteration 21)
+
+Iteration 20 closed the automatic loop on the two LiDAR proof
+frames. Two places the automatic loop had never run remained:
+frame 420 of the same capture -- the one frame where both
+objects are fully visible, used since iteration 14 as
+identification evidence with hand-picked outlines but never as
+a solve frame -- and the pipeline reconstruction of the same
+capture (the 98-frame lidar-desk run), where the packaged
+workflow's automatic mode had only ever been proven on LiDAR
+point maps. This iteration runs both, and fixes the failure
+the first one exposed.
+
+### Frame 420: a false consensus, and the self-consistency gate
+
+The detector's answer on frame 420 is one box for the laptop
+prompt, [1115, 1, 1812, 1396] (score 0.289), and it is the
+external keyboard's box: it overlaps the hand-picked keyboard
+box at IoU 0.93 and the keyboard prompt's own first box
+([1112, 2, 1811, 1396], score 0.320) at IoU 0.99. No box for
+the laptop itself is returned. That box's footprint spans
+(long 0.3616, short 0.1651 relative units) are also
+contaminated by the laptop the board touches in this frame:
+against the frame's sensor normaliser (1.3844 m) they read
+0.500 m and 0.229 m, against the board's true 0.4338 m width
+and 0.1348 m depth.
+
+Run through the automatic path as it stood, that single box
+was selected for both objects, and the solver accepted the
+cross-pairing -- laptop width from the box's long extent,
+keyboard depth from its short extent, implied scales 0.862
+and 0.823 -- at 0.842 m per unit, 39 percent below the
+reference, with the other two observations discarded as
+outliers. One region, measured once, had manufactured two
+agreeing rulers. That is the worst failure shape this module
+can produce, and frame 420 is exactly the frame that
+produces it.
+
+The fix is a self-consistency gate
+(`AUTO_MAX_SELF_DISAGREEMENT_LOG`, 0.20 in log space),
+applied to box candidates and to colour-outline attempts
+alike: a candidate carrying two or more dimensions of one
+object must imply nearly the same scale from each of them.
+The ceiling is set from measured cases on both sides. The
+honest automatic measurements spread at most 0.03 (the
+laptop's true boxes on the proof frames); every measured
+false pairing spreads at least 0.21 -- on frame 420 the
+shared box spreads 0.44 under the laptop pairing and 0.38
+under the keyboard pairing, the colour-outline attempts
+spread 0.51 and 0.25 (the outline quadrilateral merges the
+board with the touching laptop's deck, so its short span is
+not the board's depth), and the pipeline mesh's merged boxes
+spread 0.31 and 0.33. The gate is additional, not a
+replacement for the coverage gate: measured on frames 250
+and 120, the keyboard-region box the laptop prompt returns
+there is self-consistent at the wrong scale and is still
+separated by coverage support, exactly as iteration 17
+recorded.
+
+With the gate, frame 420's automatic run is an honest
+rejection: both objects report no usable candidate box,
+every outline attempt fails with its measured reason, the
+observation list is empty and no scale is issued. The
+failure is at the detection stage (no distinct laptop box
+exists in the detector's answer) compounded by the
+touching-object contamination iteration 14 documented for
+the hand measurements on this frame (the far end edge's axis
+reads the neighbouring deck there too). The hand-picked
+hugging-outline route remains the frame-420 route; the
+gated case in the detection tests pins the automatic
+outcome, the duplicate box, and the contaminated spans so
+the false consensus cannot return silently.
+
+### The pipeline mesh: automatic stages, measured
+
+The packaged workflow's automatic mode on the 98-frame run
+(mesh_render input, detection on the run's real photograph,
+frame_000246.jpg, measurement on the mesh-rendered point
+map) also ends in rejection, at different stages:
+
+* The detector finds the laptop's true box on the
+  photograph ([389, 291, 881, 1022], IoU 0.95 against the
+  frame-250 hand box) as the laptop prompt's second
+  candidate; its first candidate is the external keyboard's
+  box again.
+* The true box is gated out on the mesh: the deck trips
+  the hollow / wrong-plane diagnostic (plane residual ratio
+  0.043 against the 0.04 threshold -- the iteration-6
+  reading of this mesh) and the edge-line estimator is
+  unavailable on its footprint. Its box spans, 37.4 / 37.0
+  units, are the merged box region, not the laptop's
+  27.0 / 20.0 hand-measured spans.
+* The colour-outline fallback finds an outline in the true
+  box, but its footprint measurement fails: the plane fit's
+  SVD does not converge over the mesh's holed, lumpy deck
+  samples. The keyboard-box outline attempt is truncated at
+  the frame edge and cannot carry a long extent.
+* The keyboard contributes one observation through its own
+  colour outline (depth span 10.692 units, implied scale
+  0.01261, +9.8 percent against the trajectory reference
+  0.0114823) -- one ruler short of the solver's minimum.
+
+The verdict is rejected, no scaled PLY is written, and the
+mesh is byte-identical afterwards (asserted by hash). The
+hand-picked packaged workflow (accepted at 0.0113113 m per
+unit, -1.49 percent) remains the pipeline route; the gated
+case in the workflow tests pins the automatic stages above.
+
+What remains open, plainly: the detector cannot separate
+two touching, similarly-textured objects on frame 420, and
+no arbitration downstream can invent the missing box; the
+mesh's deck defeats both automatic measurement routes (the
+box footprint merges surfaces, the outline footprint's
+plane fit does not converge over its holes); and the
+keyboard's mesh outline span is only good to about
+10 percent. The automatic path's proven ground is unchanged:
+the two LiDAR proof frames, accepted at -0.20 and +0.21
+percent with both objects retained.

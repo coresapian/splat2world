@@ -339,6 +339,123 @@ def test_auto_solve_library_frame120(tmp_path):
     _assert_auto_report(rep, normaliser, 120)
 
 
+# ---------------------------------------------------------------------------
+# Iteration 21: frame 420 -- the frame where both objects are
+# fully visible -- run through the automatic path, and the
+# self-consistency gate it produced.
+#
+# Measured on this frame (see ACCIDENTAL_RULERS.md, iteration
+# 21): the detector returns ONE box for the laptop prompt,
+# [1115, 1, 1812, 1396] (score 0.289), and it is the external
+# keyboard's box -- it overlaps the hand-picked keyboard box
+# (GT_BBOX[(420, "keyboard")]) at IoU 0.93 and the keyboard
+# prompt's own first box at IoU 0.99.  No box for the laptop
+# itself is returned at all.  That one box's footprint spans
+# (long 0.3616, short 0.1651 relative units) are themselves
+# contaminated by the neighbouring laptop the board touches:
+# against the sensor normaliser the long span reads 0.500 m
+# (the board's true width is 0.4338 m) and the short span
+# 0.229 m (true depth 0.1348 m).  Before iteration 21 the
+# automatic path selected that box for both objects and the
+# solver accepted the cross-pairing (laptop width from the
+# box's long extent, keyboard depth from its short extent,
+# implied scales 0.862 and 0.823) at 0.842 m per unit -- 39
+# percent below the frame's 1.3844 normaliser -- a false
+# consensus built from one region measured once.
+#
+# Iteration 21 adds the self-consistency gate (see
+# AUTO_MAX_SELF_DISAGREEMENT_LOG): a candidate whose own
+# dimensions imply scales spread wider than the ceiling is
+# not usable, on the box route and on the colour-outline
+# fallback alike.  On this frame the laptop pairing of the
+# shared box spreads 0.44 in log space and the keyboard
+# pairing 0.38; the outline attempts spread 0.51 (laptop
+# pairing) and 0.25 (keyboard pairing -- the LSD quadrilateral
+# merges the board with the touching laptop's deck, so its
+# short span is not the board's depth).  The automatic verdict
+# is now an honest rejection with no observations: frame 420's
+# automatic failure is at the detection stage (no distinct
+# laptop box) compounded by the touching-object contamination
+# the iteration-14 note documents, and the hand-picked
+# hugging-outline route in the real-scene tests remains the
+# frame-420 route.  The assertions below pin that outcome.
+# ---------------------------------------------------------------------------
+
+AUTO_OBJECTS_420 = [
+    {"label": "laptop", "object": "MacBook Pro 14-inch (real scene)",
+     "dimensions": [
+         {"dimension": "width", "extent": "long",
+          "lookup": {"source_url": WIKIPEDIA_URL, "target_m": 0.3127}},
+         {"dimension": "depth", "extent": "short",
+          "lookup": {"source_url": WIKIPEDIA_URL, "target_m": 0.2212}},
+     ]},
+    {"label": "keyboard",
+     "object": "Logitech Signature Slim K950 (real scene)",
+     "dimensions": [
+         {"dimension": "width", "extent": "long",
+          "lookup": {"source_url": K950_SUPPORT_URL, "target_m": 0.4338}},
+         {"dimension": "depth", "extent": "short",
+          "lookup": {"source_url": K950_SUPPORT_URL, "target_m": 0.1348}},
+     ]},
+]
+
+
+def test_auto_solve_library_frame420(tmp_path):
+    relative_map, normaliser = _relative_map(420)
+    det = ar.detect_rulers(_frame(420), ["laptop", "keyboard"])
+    assert det["available"], det.get("reason")
+    by_label = {d["label"]: d for d in det["detections"]}
+    # The detection-stage failure, pinned: the laptop prompt's
+    # only box is the keyboard's box.
+    laptop_box = by_label["laptop"]["boxes_xyxy"][0]
+    keyboard_box = by_label["keyboard"]["boxes_xyxy"][0]
+    assert _iou(laptop_box, GT_BBOX[(420, "keyboard")]) >= 0.85
+    assert _iou(laptop_box, keyboard_box) >= 0.9
+
+    rep = ar.auto_solve_rulers(
+        relative_map, det, AUTO_OBJECTS_420,
+        evidence_store=str(tmp_path / "evidence"))
+    assert rep["available"], rep.get("reason")
+    rows = {row["label"]: row for row in rep["objects"]}
+
+    laptop = rows["laptop"]
+    cand = laptop["candidates"][0]
+    assert cand["implied_scale_spread_log"] > 0.35  # measured 0.44
+    assert any("own dimensions disagree" in reason
+               for reason in cand["gate_reasons"])
+    assert laptop["status"] == "no usable candidate box"
+    assert laptop["route"] is None
+    assert laptop["outline"]["used_candidate"] is None
+    assert all(attempt.get("reason")
+               for attempt in laptop["outline"]["attempts"])
+
+    keyboard = rows["keyboard"]
+    kbd = keyboard["candidates"][0]
+    # The keyboard's own box is the right box (IoU above), but
+    # its box footprint is contaminated by the touching
+    # laptop: both spans read far off the board's true size.
+    meas = kbd["measurement"]
+    assert meas["span_long"] * normaliser > 0.4338 * 1.10
+    assert meas["span_short"] * normaliser > 0.1348 * 1.30
+    assert kbd["implied_scale_spread_log"] > 0.30  # measured 0.38
+    assert any("own dimensions disagree" in reason
+               for reason in kbd["gate_reasons"])
+    assert keyboard["status"] == "no usable candidate box"
+    assert keyboard["route"] is None
+    assert keyboard["outline"]["used_candidate"] is None
+    kbd_attempt = next(
+        attempt for attempt in keyboard["outline"]["attempts"]
+        if attempt["box_candidate"] == 0)
+    assert kbd_attempt["implied_scale_spread_log"] > (
+        ar.AUTO_MAX_SELF_DISAGREEMENT_LOG)  # measured 0.25
+
+    # No observations, no solve, an honest rejection -- where
+    # the pre-gate path accepted a scale 39 percent off.
+    assert rep["observations"] == []
+    assert rep["solve"] is None
+    assert rep["verdict"] == "rejected"
+
+
 def test_mcp_ruler_auto_solve_frame250(tmp_path):
     relative_map, normaliser = _relative_map(250)
     map_path = tmp_path / "relative_point_map.npy"

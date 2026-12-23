@@ -1391,6 +1391,52 @@ def test_auto_solve_selects_agreeing_candidate_and_solves():
     assert len(rep["solve"]["leave_one_out"]) == 2
 
 
+def test_auto_solve_self_disagreement_gate_rejects_cross_paired_box():
+    # Iteration 21: one box, two dimensions whose looked-up
+    # sizes imply scales that disagree with each other (here
+    # the depth size is stated at half the panel's true depth,
+    # so the two implied scales spread about 0.69 in log space).
+    # The candidate measures the panel cleanly -- every
+    # measurement-quality gate passes -- but it cannot be a
+    # measurement of an object with those two sizes, so the
+    # self-consistency gate makes it unusable and the object
+    # contributes nothing.  Without the gate this is the
+    # frame-420 failure shape: spans from one region cross-paired
+    # with two objects' sizes reaching a false consensus.
+    point_map, corners, width, depth = _synthetic_rectangle_map(True)
+    detections = {
+        "available": True,
+        "image_size": [320, 240],
+        "detections": [{
+            "label": "panel",
+            "boxes_xyxy": [_loose_box(corners)],
+            "scores": [0.40],
+        }],
+    }
+    objects = [{
+        "label": "panel", "object": "synthetic panel",
+        "dimensions": [
+            {"dimension": "width", "extent": "long",
+             "lookup": {"known_size_m": width, "known_sigma_log": 0.01}},
+            {"dimension": "depth", "extent": "short",
+             "lookup": {"known_size_m": depth / 2.0,
+                        "known_sigma_log": 0.01}},
+        ],
+    }]
+    rep = ar.auto_solve_rulers(point_map, detections, objects)
+    row = rep["objects"][0]
+    cand = row["candidates"][0]
+    assert cand["implied_scale_spread_log"] > (
+        ar.AUTO_MAX_SELF_DISAGREEMENT_LOG)
+    assert cand["usable"] is False
+    assert any("own dimensions disagree" in reason
+               for reason in cand["gate_reasons"])
+    assert row["status"] == "no usable candidate box"
+    assert rep["observations"] == []
+    assert rep["solve"] is None
+    assert rep["verdict"] == "rejected"
+
+
 def test_auto_solve_detector_unavailable_is_honest():
     point_map, _corners, _w, _d = _synthetic_rectangle_map(False)
     rep = ar.auto_solve_rulers(
