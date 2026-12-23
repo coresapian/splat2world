@@ -1052,3 +1052,171 @@ shortfall -- about 5 percent at every gate width -- is
 untouched by either estimator; its cause sits in the
 flattening projection, not the extent rule, and it is now
 the largest single term in that case's error budget.
+
+## Arc-corrected trimmed spans, and the trapezoid diagnosis (iteration 11)
+
+Iteration 10 was diagnosis only. It left two threads: the
+fitted warp surface's arc/chord ratios (width 1.0055, depth
+1.0863 in its probe) almost exactly correct the *trimmed*
+depth span, which the warp-aware mode does not report; and
+the edge-line depth over-measurement (+8.7 percent on the
+rectangle route) comes with fitted edge lines that converge
+trapezoidally in the measurement frame. Iteration 11 took
+both up, diagnosis first.
+
+### The arc-corrected trimmed estimator
+
+The warp-aware trimmed extents are chord lengths: extents
+of the selected points flattened onto the fitted plane.
+Where the warp is a bend -- the surface displaced along its
+normal without stretching -- the object's true extent is
+the arc length of the surface over that chord, larger than
+the chord by the surface's arc/chord ratio along that axis.
+The new estimator scales each warp-aware trimmed span by
+the fitted surface's arc/chord factor for its direction:
+the mean of sqrt(1 + (dw/dt)^2) over the outline, with
+dw/dt the fitted surface's gradient along the direction
+(each surface curve along the direction has arc/chord
+equal to the mean of the same integrand along itself, so
+the outline mean is the average line ratio). The factors
+are computed on a grid over the outline, the domain the
+warp diagnostic already integrates over.
+
+On the full-run mesh the fitted surface (rectangle route)
+bends along the depth axis: the v-squared coefficient
+(+0.0280) dominates the u-squared (+0.0029) and cross
+(-0.0020) terms, and the outline-mean gradients are
+|dw/du| 0.087 against |dw/dv| 0.262. The shipped factors
+are width 1.0046, depth 1.0493 (polygon route, per edge:
+1.0030 / 1.0464 / 1.0036 / 1.0471). Iteration 10's probe
+values (1.0055 / 1.0863) are not reproduced exactly by any
+single evaluation domain tried here -- outline box
+1.0046 / 1.0486, trimmed-extent box 1.0050 / 1.0615,
+wide-gate box 1.0050 / 1.0743, point-weighted 1.0054 /
+1.1286 -- the depth factor is domain-sensitive at the
+second decimal because the gradient grows quadratically
+toward the outline's edge. Every conclusion below is the
+same under all of them, including under iteration 10's own
+factors (spread 1.041, solve +5.7 percent).
+
+The comparison on the full-run mesh (the warp-aware
+protocol: rectangle and polygon width/depth rulers, the
+trajectory reference 0.011639 metres per unit, the
+reference-implied true spans 26.87 width / 19.01 depth):
+
+| estimator | rect spans | implied spread | solved error |
+| --- | --- | --- | --- |
+| trimmed | 25.46 / 16.88 | 1.106 | +9.7 percent |
+| arc-corrected trimmed | 25.58 / 17.71 | 1.061 | +7.4 percent |
+| edge-line | 27.16 / 20.65 | 1.086 | -3.0 percent |
+
+All three solves accept with all four rulers retained.
+The arc correction does exactly the part of the job that
+is an arc effect: the depth trimmed span's shortfall
+shrinks from -11.2 to -6.8 percent (the width's barely
+moves, -5.2 to -4.8, because the width arc factor is
+1.005), the four rulers agree more tightly than under
+either other estimator, and the posterior standard
+deviation is the smallest of the three (0.0327 in log
+space). But the solved scale is worse than the edge-line
+solve's, under every factor definition tried: what
+remains after the arc correction is the outline gate's
+shortfall, a multiplicative loss on both axes from
+clipping the extents against an outline whose corner
+samples sit inboard, and no surface correction restores
+points the gate removed. The edge-line estimator bypasses
+the gate instead of correcting for it, which is why it
+keeps the default.
+
+On the synthetic saddle, where the warp is by construction
+a pure bend and the outline is exact, the estimator does
+what it promises: trimmed -2.4 / -3.4 percent becomes
+-2.1 / -2.8 (factors 1.002 / 1.005 -- a twist's gradients
+are small, and the correction grows with the fitted
+gradient; the rest of the saddle's shortfall is gate and
+selection, not arc).
+
+Policy: the arc-corrected spans are always reported in
+warp-aware mode (`spans_arc_trimmed`, and
+`span_a_arc_trimmed` / `span_b_arc_trimmed` on the
+rectangle route, with `arc_chord_factors`), and
+`estimator="arc-trimmed"` on the library functions and the
+three MCP measure tools selects them. They are never the
+default. In planar mode the fields are None and an
+explicit request falls back to the trimmed extents, as a
+declined edge-line fit does.
+
+### The trapezoid diagnosis: the taper is in the reconstruction
+
+Why do the fitted depth edge lines converge? The fitted
+corners on the full-run mesh, both routes (in-plane units):
+
+| route | fitted edge lengths (width, depth, width, depth) |
+| --- | --- |
+| rectangle | 26.62 / 22.29 / 22.10 / 8.93 |
+| polygon | 27.48 / 21.04 / 19.83 / 9.84 |
+
+The two routes fit different planes from different sample
+sets in different bases, and produce the same shape: the
+front edge line and the hinge edge line are about 20.6
+units apart at the right end and about 8.9 at the left --
+the front-left fitted corner sits at v about -2.8
+(rectangle) / -1.3 (polygon) instead of about +8.9. Two
+different measurement frames agreeing on the same
+distortion already argues against a frame artefact; the
+mesh vertices settle it. Taking the mesh's own vertices
+inside the outline gate and within tolerance of the
+fitted surface (17,405 vertices, no camera render
+involved): the back boundary is straight at v about
+-10.24 across every width band, the width extent per
+depth band is 24-25.5 with no systematic taper, but the
+front boundary reaches v about +7 only in the width band
+u in [7.3, 10.6]; over the left three-quarters of the
+width the deck surface ends at v about 0, and for v above
++0.65 the only on-surface vertices are a few hundred in
+the front-right patch. The rendered point map's selected
+footprint shows the same pattern independently (depth
+extent per width band 8.0-10.9 over the left
+three-quarters, 14.0-17.3 at the right end).
+
+So the reconstruction's deck is genuinely trapezoidal in
+plan: its front-left is absent as on-surface geometry --
+the fused surface gives out roughly halfway from hinge
+to front over most of the width -- and the front edge
+line is fitted to the boundary of that missing region on
+the left and to the true front edge on the right, which
+is what a diagonal fitted line means. The LiDAR control
+makes the contrast: on frame 250's point map of the same
+laptop, where the deck is a true rectangle, the fitted
+edge lengths are 0.3160 / 0.2165 / 0.3105 / 0.2104 metres
+against the true 0.3127 / 0.2212 -- the widths at the two
+ends agree within 1.8 percent, the depths within 2.9
+percent. (Frame 120's edge-line quad is distorted --
+0.336 / 0.161 / 0.311 / 0.242 -- but that is the
+documented planar-mode edge-line failure on a
+misregistered outline; its trimmed spans are +2.1 / -1.9
+percent and edge-line is not the reported estimator in
+planar mode.) No frame fix ships: there is nothing wrong
+with the frame. And no extent rule recovers the missing
+edge -- the honest reading of the full-run case is that
+its depth rulers measure a deck the reconstruction only
+partly built.
+
+The depth over-measurement has a second, smaller
+component at the end where the deck is complete: the
+fitted hinge line sits at v about -11.73, beyond every
+selected point (vertex coverage reaches -10.24, the
+outline's corner samples -8.79), and the fitted front
+line at +8.91 against vertex coverage to +7.19. The
+envelope fit extrapolates past sparse boundary coverage
+-- its per-bin estimate is the outermost point plus half
+a gap, and its final rounds prefer the least-truncated
+bins -- so where the boundary band is thin, the fitted
+lines sit outside the furthest geometry by one to three
+units per side. That, plus the missing front-left, is
+the +8.7 percent rectangle depth span, not a skew
+between the routes' frames: the polygon route's depth
+mean over-measures less (+4.8 percent) because its four
+per-edge spans average the complete right edge (20.65)
+with the truncated left one (19.17 along its own axis),
+not because its frame is truer.

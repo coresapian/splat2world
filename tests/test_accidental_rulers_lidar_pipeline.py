@@ -804,6 +804,22 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     carried is largely removed, at the cost of the depth
     rulers now pulling the centre slightly low instead of
     high.  All four rulers are still retained.
+
+    Iteration 11: the arc-corrected trimmed spans ride
+    alongside (the warp-aware trimmed extents scaled by the
+    fitted surface's arc/chord factor per axis -- 1.0046 on
+    the width, 1.0493 on the depth for the rectangle route:
+    the warp bends along the depth axis).  On this mesh they
+    sit between the trimmed and edge-line spans on both axes,
+    and their four implied scales spread 1.061 end to end --
+    tighter than the trimmed 1.106 and the edge-line 1.086 --
+    but a solve on them centres at +7.4 percent against the
+    trajectory reference, worse than the edge-line solve's
+    -3.0 percent, because the outline gate's shortfall, which
+    the correction does not address, dominates.  They are
+    therefore reported, not defaulted; the assertions below
+    pin the ordering and the spread relation, and the
+    reported estimator stays edge-line.
     """
     ply_path = os.environ.get(
         "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
@@ -948,6 +964,36 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
         PAGE_DEPTH_14IN / float(np.mean([poly_spans[1], poly_spans[3]])),
     ]
     assert max(implied) / min(implied) < 1.15, implied
+    # Iteration 11: the arc-corrected trimmed spans sit between
+    # the trimmed and edge-line spans on both axes, the depth
+    # arc factor exceeds the width one (the warp bends along
+    # the depth axis), and their implied scales agree more
+    # tightly than the trimmed spans' do.
+    assert rect["span_a_arc_trimmed"] is not None
+    assert (rect["span_a_trimmed"] < rect["span_a_arc_trimmed"]
+            < rect["span_a_edge_line"])
+    assert (rect["span_b_trimmed"] < rect["span_b_arc_trimmed"]
+            < rect["span_b_edge_line"])
+    rect_factors = rect["arc_chord_factors"]
+    assert 1.0 < rect_factors[0] < rect_factors[1] < 1.15
+    poly_arc = poly["spans_arc_trimmed"]
+    assert poly_arc is not None
+    implied_arc = [
+        PAGE_WIDTH_14IN / rect["span_a_arc_trimmed"],
+        PAGE_DEPTH_14IN / rect["span_b_arc_trimmed"],
+        PAGE_WIDTH_14IN / float(np.mean([poly_arc[0], poly_arc[2]])),
+        PAGE_DEPTH_14IN / float(np.mean([poly_arc[1], poly_arc[3]])),
+    ]
+    implied_trimmed = [
+        PAGE_WIDTH_14IN / rect["span_a_trimmed"],
+        PAGE_DEPTH_14IN / rect["span_b_trimmed"],
+        PAGE_WIDTH_14IN / float(np.mean(
+            [poly["spans_trimmed"][0], poly["spans_trimmed"][2]])),
+        PAGE_DEPTH_14IN / float(np.mean(
+            [poly["spans_trimmed"][1], poly["spans_trimmed"][3]])),
+    ]
+    assert (max(implied_arc) / min(implied_arc)
+            < max(implied_trimmed) / min(implied_trimmed)), implied_arc
 
     solve = out["solve"]
     assert solve["verdict"] == "accepted", solve["reasons"]
@@ -979,11 +1025,17 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
                                           rect["span_b_trimmed"]],
         "rectangle_spans_edge_line_units": [
             rect["span_a_edge_line"], rect["span_b_edge_line"]],
+        "rectangle_spans_arc_trimmed_units": [
+            rect["span_a_arc_trimmed"], rect["span_b_arc_trimmed"]],
+        "rectangle_arc_chord_factors": rect["arc_chord_factors"],
         "rectangle_estimator": rect["estimator"],
         "rectangle_spans_planar_units": rect["spans_planar"],
         "polygon_spans_units": poly["spans"],
         "polygon_spans_trimmed_units": poly["spans_trimmed"],
         "polygon_spans_edge_line_units": poly["spans_edge_line"],
+        "polygon_spans_arc_trimmed_units": poly["spans_arc_trimmed"],
+        "polygon_arc_chord_factors": poly["arc_chord_factors"],
+        "implied_scales_arc_trimmed_m_per_unit": implied_arc,
         "polygon_estimator": poly["estimator"],
         "polygon_spans_planar_units": poly["spans_planar"],
         "rectangle_warp_rel": rect["warp_rel"],
