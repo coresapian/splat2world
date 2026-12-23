@@ -491,6 +491,42 @@ def test_mcp_measure_rectangle_roundtrip(tmp_path):
     assert out["on_plane_points"] > 1000
 
 
+
+def test_mcp_measure_rectangle_warp_fields(tmp_path):
+    # The flat map of the roundtrip test: no warp, so the warp
+    # diagnostic reports its numbers, stays clear, and both the
+    # auto and the planar-pinned calls return the planar spans and
+    # mode.  Exercises the warp_aware argument through the server.
+    point_map = np.zeros((240, 320, 3))
+    ys, xs = np.mgrid[0:240, 0:320]
+    point_map[:, :, 0] = (xs - 160) / 300.0
+    point_map[:, :, 1] = (ys - 120) / 300.0
+    point_map[:, :, 2] = 1.3
+    point_map[50:191, 60:261, 2] = 1.0
+    map_path = tmp_path / "rect.npy"
+    np.save(map_path, point_map)
+    corners = [[60, 50], [260, 50], [260, 190], [60, 190]]
+
+    async def plan(session):
+        auto = await _call(session, "ruler_measure_rectangle", {
+            "point_map_path": str(map_path), "corners": corners,
+        })
+        pinned = await _call(session, "ruler_measure_rectangle", {
+            "point_map_path": str(map_path), "corners": corners,
+            "warp_aware": False,
+        })
+        return {"auto": auto, "pinned": pinned}
+
+    out = _run_session(tmp_path, plan)
+    for res in (out["auto"], out["pinned"]):
+        assert res["suspect_warp"] is False
+        assert res["warp_mode"] == "planar"
+        assert res["warp_rel"] is not None
+        assert res["warp_residual_reduction"] is not None
+        assert res["span_a"] == pytest.approx(200 / 300.0, rel=0.03)
+        assert res["span_b"] == pytest.approx(140 / 300.0, rel=0.03)
+
+
 def test_mcp_measure_polygon_roundtrip(tmp_path):
     # L-shaped flat ruler on the plane z = 1, background on a parallel
     # plane at z = 1.3: the footprint spans are known exactly, and the

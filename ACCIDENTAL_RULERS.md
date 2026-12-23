@@ -398,6 +398,19 @@ the stronger run -- acceptance on the two width rulers with both
 depth rulers rejected as outliers, at the same 10 percent
 tolerance -- rather than an improvement that did not happen.
 
+Iteration 8 adds: synthetic warp tests (a saddle-warped
+rectangle must be flagged and recovered, a clean rectangle and a
+randomly noised one must not be flagged, and forcing the
+warp-aware mode on an unwarped map must not move its spans); an
+MCP round-trip asserting the warp fields through the server;
+warp assertions in the real-scene frame-250 case (clear, planar)
+and the 98-frame pipeline case (lumpy, not coherent, planar);
+a planar pin (warp_aware=False) in the full-run pipeline case,
+whose recorded outcome is the planar baseline; and a third gated
+pipeline case measuring the full-run mesh in the default auto
+mode, asserting the warp-aware outcome described in the final
+section.
+
 ## Example run: a real scene (iteration 3)
 
 Scene: frame 250 of a real LiDAR capture held outside the
@@ -807,3 +820,93 @@ not a rendering artifact.
 **Closed: the splat PLY is not a measurable surface with these
 render modes.** The TSDF mesh remains the pipeline output this
 module measures, and no splat measurement path is offered.
+
+
+## Warp-aware footprint spans (iteration 8)
+
+Iteration 7 left a measured distinction the module could not
+act on: the plane-residual diagnostic flags the lumpy 98-frame
+deck and the twisted full-run deck identically (residual ratio
+0.058 and 0.060), but only the full-run deck is *coherently*
+warped -- a saddle -- and only it breaks the planar footprint
+(its depth spans over-measure by about a third, and its solve
+accepted only by rejecting both depth rulers). Iteration 8
+adds the distinction to the measurement itself.
+
+Every footprint measurement now also fits a quadratic surface
+(plane plus u-squared, u v, v-squared terms in the fitted
+plane's own coordinates) to the plane-fit samples, robustly
+trimmed on both the plane and the quadratic residuals, and
+reports `warp_rel` (the fitted warp's peak-to-peak deviation
+across the outline, relative to the mean span) and
+`warp_residual_reduction` (the fraction of the plane residual
+the quadratic terms explain). Measured on the laptop deck in
+the three real cases:
+
+| case | warp_rel | reduction | reading |
+| --- | --- | --- | --- |
+| LiDAR point map | 0.009 | 0.04 | planar (true to under a millimetre) |
+| 98-frame mesh | 0.174 | 0.21 | lumpy, not coherent |
+| full-run mesh | 0.113 | 0.38 | coherent saddle warp |
+
+`suspect_warp` requires both numbers past their thresholds
+(0.04 and 0.30): amplitude alone would fire on the lumpy
+98-frame deck, whose large deviations a quadratic cannot
+explain, and reduction alone would fire on a smooth but
+negligible bow. Random noise is likewise not warp: on a
+synthetic rectangle with per-point noise added, the reduction
+stays near zero and the flag stays clear.
+
+The measurement tools take a `warp_aware` option (library
+parameter on all three footprint functions): `None`, the
+default, activates the warp-aware mode exactly when
+`suspect_warp` fires; `True` forces it; `False` pins the
+planar measurement. Auto is the default because the guard
+cases provably do not move under it -- the LiDAR deck's auto
+spans are the planar ones to the last digit, and the 98-frame
+deck's reduction (0.21) keeps it planar -- while the warped
+case activates itself. The warp-aware mode changes three
+things: selection keeps the points within tolerance of the
+fitted quadratic *surface* instead of the plane (a warped
+face is selected whole, not as the band where it crosses the
+plane); spans are extents of the selected points flattened
+onto the plane, i.e. the warp is removed as a normal
+displacement field; and the extents are gated to the outline
+in plane coordinates, expanded by 0.25 -- the planar point-map
+routes select in pixel space and never gate in plane
+coordinates, which on the full-run mesh admits near-plane
+neighbouring surfaces (desk, mat, surfaces seen through mesh
+holes) whose projections land far outside the outline: over
+half of its planar-selected points project outside the
+expanded outline box, and they, not the deck, set the depth
+extent. The planar spans are always computed and, when the
+warp-aware spans replace them, kept under `spans_planar`;
+`warp_mode` records which was reported.
+
+On a synthetic saddle-warped rectangle with a through-hole
+patch (the real failure in miniature), the planar depth span
+errs +21.4 percent; the warp-aware span errs -3.4 percent
+(width -2.4 percent). On the real full-run mesh:
+
+| full-run laptop | planar | warp-aware |
+| --- | --- | --- |
+| rectangle spans (units) | 27.78 / 26.52 | 25.46 / 16.88 |
+| polygon spans (units) | 27.67 / 28.42 / 24.10 / 25.88 | 25.31 / 16.18 / 24.20 / 16.40 |
+| implied scales | 0.0082-0.0121 (about +-20 percent) | 0.0123-0.0136 (about +-5 percent) |
+| solve | accepted at 0.011579 (-0.52 percent) only by rejecting both depth rulers | accepted at 0.01275 (+9.6 percent) with all four rulers retained |
+
+The honest trade is in the last row: the warp-aware solve is
+far more consistent (no rejections, posterior standard
+deviation 0.0325 in log space) but its point estimate is less
+accurate than the planar width-only solve, because the
+outline gate clips both spans against an outline whose corner
+samples sit inboard of the true edges -- a consistent bias of
+about +9.6 percent against the trajectory reference, inside
+the 10 percent tolerance the pipeline cases assert, where the
+planar mode's inconsistent spans happened to leave two
+accurate rulers standing after rejection. Both outcomes are
+kept as separate gated cases; neither replaces the other.
+What the warp-aware mode buys is a measurement whose rulers
+agree with each other on a warped reconstruction, and a
+diagnostic that says *why* a deck like this one should not be
+read as planar.

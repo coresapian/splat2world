@@ -395,6 +395,12 @@ def test_real_scene_frame250_rectangle_refined_scale(tmp_path):
     # The laptop deck is a solid face: the iteration-6 hollow /
     # wrong-plane diagnostic must stay clear on it.
     assert rect["suspect_outline"] is False, rect["suspect_reason"]
+    # Iteration 8 regression guard: the deck is not coherently
+    # warped either (measured warp_rel 0.008, residual reduction
+    # 0.04), so the warp diagnostic stays clear and auto mode
+    # keeps the planar spans exactly.
+    assert rect["suspect_warp"] is False, rect["suspect_warp_reason"]
+    assert rect["warp_mode"] == "planar"
     assert solve["verdict"] == "accepted", solve["reasons"]
     # The iteration-3 baseline on this frame was +4.38 percent; the
     # brief for iteration 4 sets the target at within 2 percent.

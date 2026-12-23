@@ -36,7 +36,11 @@ Tools
   measured as the footprint of its on-plane points on its fitted
   surface plane; far more accurate than corner chords when the
   corner pixels' depth is contaminated, which is the usual case
-  on low-resolution depth maps.
+  on low-resolution depth maps.  The footprint tools also report
+  a coherent-warp diagnostic and accept ``warp_aware`` (default
+  auto): a coherently warped face -- a reconstruction bent into a
+  saddle, which the planar footprint mis-measures -- is then
+  re-measured through its fitted quadratic surface.
 - ``ruler_propose_queries(labels)`` -- the manual-prompt candidate
   path: turn object labels seen in a scene into lookup queries.
   Automatic detection in images is NOT implemented (the repo's
@@ -245,7 +249,9 @@ def ruler_measure_span(
 
 @server.tool()
 def ruler_measure_rectangle(
-    point_map_path: str, corners: list[list[float]]
+    point_map_path: str,
+    corners: list[list[float]],
+    warp_aware: bool | None = None,
 ) -> dict:
     """Measure both spans of a rectangular planar ruler on a point map.
 
@@ -265,11 +271,19 @@ def ruler_measure_rectangle(
     (suspect_outline, plane_residual_rel, fit_on_plane_fraction):
     a suspect verdict means the fitted plane looks like a mixture
     of surfaces -- the outline probably bounds a hollow object --
-    and a solid part outline should be measured instead.
+    and a solid part outline should be measured instead.  It also
+    carries the coherent-warp diagnostic (warp_rel,
+    warp_residual_reduction, suspect_warp): ``warp_aware`` left as
+    None (auto) re-measures through the fitted quadratic surface
+    when a coherent warp is detected, reporting those spans with
+    ``warp_mode`` "warp-aware" and the planar spans under
+    ``spans_planar``; pass True to force that mode or False to pin
+    the planar measurement.
     """
     point_map = np.load(point_map_path)
     result = ar.rectangle_spans_from_point_map(
-        point_map, [(float(c[0]), float(c[1])) for c in corners]
+        point_map, [(float(c[0]), float(c[1])) for c in corners],
+        warp_aware=warp_aware,
     )
     return {"point_map": point_map_path, "corners": corners, **result}
 
@@ -279,6 +293,7 @@ def ruler_measure_polygon(
     point_map_path: str,
     corners: list[list[float]],
     edges: list[list[int]] | None = None,
+    warp_aware: bool | None = None,
 ) -> dict:
     """Measure per-edge spans of a planar polygonal ruler on a point map.
 
@@ -297,12 +312,17 @@ def ruler_measure_polygon(
     looked-up width, height or depth is compared with in
     ruler_solve_scale.  Returns the spans, the raw corner-chord
     lengths for comparison, the plane fit quality and point counts.
+    The result carries the same diagnostics as
+    ruler_measure_rectangle, including the coherent-warp fields;
+    ``warp_aware`` behaves as there (None = auto on detection,
+    True = forced, False = planar pinned).
     """
     point_map = np.load(point_map_path)
     result = ar.polygon_spans_from_point_map(
         point_map,
         [(float(c[0]), float(c[1])) for c in corners],
         edges=[(int(e[0]), int(e[1])) for e in edges] if edges else None,
+        warp_aware=warp_aware,
     )
     return {"point_map": point_map_path, "corners": corners, **result}
 
@@ -312,6 +332,7 @@ def ruler_measure_polygon_ply(
     ply_path: str,
     corners: list[list[float]],
     edges: list[list[int]] | None = None,
+    warp_aware: bool | None = None,
 ) -> dict:
     """Measure per-edge spans of a planar polygonal ruler in a PLY scene.
 
@@ -325,13 +346,16 @@ def ruler_measure_polygon_ply(
     the PLY's points near the outline, and each span is the footprint
     extent of the on-plane points inside the outline along that
     edge's axis.  Returns the spans, the raw corner-chord lengths for
-    comparison, the plane fit quality and point counts.
+    comparison, the plane fit quality and point counts.  The
+    result carries the same diagnostics as ruler_measure_polygon,
+    and ``warp_aware`` behaves as there.
     """
     points = ar.load_ply_points(ply_path)
     result = ar.polygon_spans_from_points(
         points,
         [(float(c[0]), float(c[1]), float(c[2])) for c in corners],
         edges=[(int(e[0]), int(e[1])) for e in edges] if edges else None,
+        warp_aware=warp_aware,
     )
     return {"ply": ply_path, "corners": corners, **result}
 

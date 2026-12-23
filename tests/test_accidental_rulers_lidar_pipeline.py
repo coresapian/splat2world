@@ -56,6 +56,18 @@ reconstruction effort did not make the laptop more measurable --
 the full run's deck is coherently twisted where the 98-frame deck
 is merely lumpy -- and the case records that outcome with the same
 protocol rather than replacing this one.
+
+Iteration 8 adds a third case: the full-run mesh measured with the
+warp-aware footprint (the measurement tools' default auto mode).
+The warp diagnostic separates the two meshes the residual alone
+could not: the 98-frame deck reads warp_rel 0.174 with a residual
+reduction of 0.21 (large but incoherent -- lumpy, not warped, and
+its auto measurement stays planar), while the full-run deck reads
+0.113 with a reduction of 0.38 (a coherent saddle) and is
+re-measured through its fitted quadratic surface.  The full-run
+case from iteration 7 is pinned to the planar measurement
+(warp_aware=False) so its recorded outcome stands; the new case
+asserts what the warp-aware measurement does to the same mesh.
 """
 
 import asyncio
@@ -447,6 +459,14 @@ def test_pipeline_lidar_capture_macbook_scale(tmp_path):
     # LiDAR map (residual ratio 0.003, clear).  Asserted so a
     # future, cleaner reconstruction visibly changes this test.
     assert rect["suspect_outline"] is True, rect
+    # Iteration 8: this deck is lumpy but not coherently warped --
+    # its warp amplitude is the largest of the three real cases
+    # (warp_rel 0.174) yet a quadratic surface explains only 0.21
+    # of its plane residual, under the 0.30 coherence threshold --
+    # so auto mode keeps the planar measurement and the spans
+    # above are the iteration-6 ones, unchanged.
+    assert rect["suspect_warp"] is False, rect["suspect_warp_reason"]
+    assert rect["warp_mode"] == "planar"
     assert out["shrink"] <= 0.05
 
     solve = out["solve"]
@@ -475,6 +495,9 @@ def test_pipeline_lidar_capture_macbook_scale(tmp_path):
         "rectangle_spans_units": [rect["span_a"], rect["span_b"]],
         "polygon_spans_units": poly["spans"],
         "rectangle_plane_residual_rel": rect["plane_residual_rel"],
+        "rectangle_warp_rel": rect["warp_rel"],
+        "rectangle_warp_residual_reduction":
+            rect["warp_residual_reduction"],
         "looked_up_width_m": PAGE_WIDTH_14IN,
         "looked_up_depth_m": PAGE_DEPTH_14IN,
         "solve": solve,
@@ -547,6 +570,11 @@ def test_pipeline_lidar_capture_macbook_scale_full_run(tmp_path):
     exactly that outcome -- acceptance on the two width rulers,
     both depth rulers rejected by name -- so a future reconstruction
     that untwists the deck visibly changes this test.
+
+    Iteration 8: this case pins the planar measurement
+    (warp_aware=False on both measurement calls) so the recorded
+    outcome above stands as the planar baseline.  The warp-aware
+    reading of the same mesh is the separate case below it.
     """
     ply_path = os.environ.get(
         "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
@@ -590,6 +618,7 @@ def test_pipeline_lidar_capture_macbook_scale_full_run(tmp_path):
             try:
                 rect = await _call(session, "ruler_measure_rectangle", {
                     "point_map_path": str(map_path), "corners": quad,
+                    "warp_aware": False,
                 })
             except Exception:
                 continue
@@ -602,6 +631,7 @@ def test_pipeline_lidar_capture_macbook_scale_full_run(tmp_path):
         out["rect"] = rect
         out["poly"] = await _call(session, "ruler_measure_polygon", {
             "point_map_path": str(map_path), "corners": out["quad"],
+            "warp_aware": False,
         })
         page = await _call(session, "ruler_fetch_page", {
             "url": WIKIPEDIA_URL, "max_chars": 400000,
@@ -705,5 +735,218 @@ def test_pipeline_lidar_capture_macbook_scale_full_run(tmp_path):
         "error_vs_reference": scale / reference - 1.0,
     }
     (tmp_path / "lidar_pipeline_full_scale_report.json").write_text(
+        json.dumps(report, indent=2))
+    print(json.dumps(report, indent=2))
+
+
+# ---------------------------------------------------------------------------
+# Iteration 8: the full-run mesh measured through its warp.
+# ---------------------------------------------------------------------------
+
+WARP_OBJECT_NAME = "MacBook Pro 14-inch (lidar pipeline, full run, warp-aware)"
+
+
+def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
+    """The full-run mesh re-measured with the warp-aware footprint.
+
+    Same run output, same outline, same live lookup and solver
+    protocol as the planar full-run case above; the only change
+    is the measurement mode -- the tools' default (auto), which
+    the warp diagnostic activates for this mesh: warp_rel 0.113
+    with a quadratic residual reduction of 0.38, a coherent saddle,
+    where the 98-frame mesh reads 0.174 / 0.21 and stays planar.
+
+    What it does to the measurement (library-verified before this
+    test was written, and asserted below): the planar depth spans
+    (26.52 rectangle, 27.15 polygon mean) are set by near-plane
+    points projecting far outside the outline; the warp-aware
+    spans (surface selection, flattened extents, in-plane outline
+    gate) bring them to 16.88 / 16.29, and the width spans move
+    from 27.78 / 25.88 to 25.46 / 24.75.  The four implied scales
+    tighten from a +-20 percent spread (0.0082-0.0121) to
+    0.0123-0.0136 (about +-5 percent), the solver accepts with
+    all four rulers retained -- no outlier rejection, where the
+    planar solve accepted only by rejecting both depth rulers --
+    and the accepted scale is 0.01275 metres per unit, +9.6
+    percent against the trajectory reference: inside the same
+    10 percent tolerance, but a *less* accurate point estimate
+    than the planar width-only solve (-0.52 percent), because
+    the outline gate clips both spans against an outline whose
+    corner samples sit inboard of the true edges (the gate trades
+    a consistent bias for the planar mode's inconsistent one).
+    Both outcomes stay on record: this case does not replace the
+    planar one.
+    """
+    ply_path = os.environ.get(
+        "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
+    sparse_dir = os.environ.get(
+        "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_SPARSE", FULL_SPARSE)
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(ply_path) or not os.path.exists(
+            os.path.join(sparse_dir, "cameras.bin")):
+        pytest.skip("full-run pipeline output not present on this machine")
+
+    with open(ply_path, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).hexdigest()
+
+    reference, n_frames = _trajectory_reference(sparse_dir, CAPTURE_DIR)
+    assert 0.0110 < reference < 0.0125
+    assert n_frames == 490
+
+    cameras = _read_cameras(os.path.join(sparse_dir, "cameras.bin"))
+    images = _read_images(os.path.join(sparse_dir, "images.bin"))
+    qvec, tvec, cam_id = images[FRAME_NAME]
+    _, width, height, params = cameras[cam_id]
+    verts, faces = _load_mesh(ply_path)
+    point_map = _render_point_map(verts, faces, qvec, tvec, params,
+                                  width, height)
+    map_path = tmp_path / "pipeline_full_warp_point_map.npy"
+    np.save(map_path, point_map)
+    store = tmp_path / "store"
+
+    async def plan(session):
+        out = {}
+        quad0 = np.array(FULL_QUAD, dtype=float)
+        centroid = quad0.mean(axis=0)
+        rect = None
+        for step in range(0, 11):
+            shrink = step / 100.0
+            quad = (quad0 + (centroid - quad0) * shrink)
+            quad = np.round(quad).astype(int).tolist()
+            try:
+                rect = await _call(session, "ruler_measure_rectangle", {
+                    "point_map_path": str(map_path), "corners": quad,
+                })
+            except Exception:
+                continue
+            out["shrink"] = shrink
+            out["quad"] = quad
+            break
+        if rect is None:
+            out["rect"] = None
+            return out
+        out["rect"] = rect
+        out["poly"] = await _call(session, "ruler_measure_polygon", {
+            "point_map_path": str(map_path), "corners": out["quad"],
+        })
+        page = await _call(session, "ruler_fetch_page", {
+            "url": WIKIPEDIA_URL, "max_chars": 400000,
+        })
+        for dimension, target in (("width", PAGE_WIDTH_14IN),
+                                  ("depth", PAGE_DEPTH_14IN)):
+            ext = await _call(session, "ruler_extract_dimensions", {
+                "text": page["text"], "url": WIKIPEDIA_URL,
+                "dimension": dimension,
+            })
+            chosen = [
+                m["value_m"] for m in ext["mentions"]
+                if abs(m["value_m"] - target) / target < 0.006
+            ]
+            out[f"{dimension}_chosen"] = chosen
+            for value in chosen:
+                await _call(session, "ruler_record_evidence", {
+                    "object_name": WARP_OBJECT_NAME,
+                    "dimension": dimension, "value_m": value,
+                    "source_url": WIKIPEDIA_URL,
+                    "note": "live MCP workflow, full-run pipeline "
+                            "reconstruction of the LiDAR capture, "
+                            "warp-aware measurement (iteration 8)",
+                })
+        poly = out["poly"]["spans"]
+        observations = [
+            {"name": "laptop width (rectangle footprint, warp-aware)",
+             "object": WARP_OBJECT_NAME, "dimension": "width",
+             "relative_span": rect["span_a"],
+             "span_rel_uncertainty": 0.05},
+            {"name": "laptop depth (rectangle footprint, warp-aware)",
+             "object": WARP_OBJECT_NAME, "dimension": "depth",
+             "relative_span": rect["span_b"],
+             "span_rel_uncertainty": 0.06},
+            {"name": "laptop width (polygon footprint, warp-aware)",
+             "object": WARP_OBJECT_NAME, "dimension": "width",
+             "relative_span": float(np.mean([poly[0], poly[2]])),
+             "span_rel_uncertainty": 0.06},
+            {"name": "laptop depth (polygon footprint, warp-aware)",
+             "object": WARP_OBJECT_NAME, "dimension": "depth",
+             "relative_span": float(np.mean([poly[1], poly[3]])),
+             "span_rel_uncertainty": 0.08},
+        ]
+        out["observations"] = observations
+        out["solve"] = await _call(session, "ruler_solve_scale", {
+            "observations": observations,
+        })
+        return out
+
+    try:
+        out = _run_session(store, plan)
+    except Exception as exc:
+        pytest.skip(f"live MCP workflow unavailable: {exc}")
+    if out.get("rect") is None:
+        raise AssertionError("rectangle tool failed at every shrink step")
+    if not out["width_chosen"] or not out["depth_chosen"]:
+        pytest.skip("live MacBook Pro page did not yield the 14-inch values")
+
+    rect, poly = out["rect"], out["poly"]
+    assert out["shrink"] == 0.0
+    # The warp diagnostic fires on this deck, and auto mode
+    # re-measured through the fitted surface.
+    assert rect["suspect_warp"] is True, rect
+    assert rect["warp_mode"] == "warp-aware"
+    assert poly["warp_mode"] == "warp-aware"
+    # The planar spans stay on record in the same results, and
+    # the planar depth over-measurement is visible in them.
+    assert rect["spans_planar"][1] > rect["span_b"] * 1.3
+    assert poly["spans_planar"][1] > poly["spans"][1] * 1.3
+    # The four implied scales, which spread over +-20 percent in
+    # the planar case, now agree to within 15 percent end to end.
+    poly_spans = poly["spans"]
+    implied = [
+        PAGE_WIDTH_14IN / rect["span_a"],
+        PAGE_DEPTH_14IN / rect["span_b"],
+        PAGE_WIDTH_14IN / float(np.mean([poly_spans[0], poly_spans[2]])),
+        PAGE_DEPTH_14IN / float(np.mean([poly_spans[1], poly_spans[3]])),
+    ]
+    assert max(implied) / min(implied) < 1.15, implied
+
+    solve = out["solve"]
+    assert solve["verdict"] == "accepted", solve["reasons"]
+    # The point of the exercise: the depth rulers are retained --
+    # the planar solve of this mesh accepted only by rejecting
+    # both of them.
+    assert solve["rulers_rejected"] == [], solve["rulers_rejected"]
+    assert len(solve["leave_one_out"]) == 4
+    scale = solve["scale_m_per_unit"]
+    # Same 10 percent tolerance as the other pipeline cases; the
+    # measured error (+9.6 percent in the pre-test verification)
+    # is printed in the report, not just bounded.
+    assert scale == pytest.approx(reference, rel=0.10)
+
+    scaled_path = tmp_path / "pipeline_full_warp_mesh_scaled.ply"
+    count = ar.scale_ply(ply_path, str(scaled_path), scale)
+    assert count == len(verts)
+    with open(ply_path, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == original_hash
+
+    report = {
+        "scene_ply": ply_path,
+        "frame": FRAME_NAME,
+        "matched_trajectory_frames": n_frames,
+        "trajectory_reference_m_per_unit": reference,
+        "outline_shrink": out["shrink"],
+        "rectangle_spans_units": [rect["span_a"], rect["span_b"]],
+        "rectangle_spans_planar_units": rect["spans_planar"],
+        "polygon_spans_units": poly["spans"],
+        "polygon_spans_planar_units": poly["spans_planar"],
+        "rectangle_warp_rel": rect["warp_rel"],
+        "rectangle_warp_residual_reduction":
+            rect["warp_residual_reduction"],
+        "implied_scales_m_per_unit": implied,
+        "looked_up_width_m": PAGE_WIDTH_14IN,
+        "looked_up_depth_m": PAGE_DEPTH_14IN,
+        "solve": solve,
+        "error_vs_reference": scale / reference - 1.0,
+    }
+    (tmp_path / "lidar_pipeline_full_warp_scale_report.json").write_text(
         json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
