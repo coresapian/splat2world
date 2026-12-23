@@ -2419,3 +2419,124 @@ keyboard's mesh outline span is only good to about
 10 percent. The automatic path's proven ground is unchanged:
 the two LiDAR proof frames, accepted at -0.20 and +0.21
 percent with both objects retained.
+
+
+## Hole-tolerant corner sampling, and the pipeline mesh re-measured (iteration 22)
+
+Iteration 21 recorded the pipeline mesh's outline route failing
+because "the plane fit's SVD does not converge over the mesh's
+holed, lumpy deck samples". Measured precisely, that sentence is
+wrong about which fit fails, and the correction matters:
+
+* The footprint plane fit fits a grid of bilinear samples from
+  inside the outline, finite-filtered before the fit. On this
+  mesh case 344 of the 441 grid samples survive, and the fit's
+  singular values are 113 / 45 / 14 -- well conditioned. The
+  plane fit never had a convergence problem.
+* The failing call is the warp analysis's least-squares fit,
+  and its design matrix is poisoned upstream: the detected
+  outline's corner 1, at (462.7, 1014.7) in the rendered map,
+  has a valid centre pixel but two of its four bilinear
+  neighbours are mesh holes (NaN), so the bilinear corner
+  sample is NaN. The corner points build the in-plane axes, so
+  every projected coordinate is NaN and the least-squares call
+  raises "SVD did not converge in Linear Least Squares". The
+  nearest finite pixel to that corner is 0.80 px away.
+* The hand-picked quad has the same property (its corner at
+  [402, 412] also has a NaN bilinear sample). The hand-picked
+  route survived only because the packaged workflow's shrink
+  ladder moves the corners inward until they sample cleanly.
+
+### The repair
+
+Corner sampling on the point-map footprint routes (rectangle
+and polygon) now goes through a hole-tolerant sampler: the
+bilinear sample is used whenever it is finite -- every
+measurement that succeeded before is computed from exactly the
+same points -- and only when it is not, the nearest finite
+pixel of the sample's own bilinear cell substitutes its point
+(a bilinear sample is poisoned by any hole in its 2x2 cell: a
+NaN neighbour contributes NaN even at zero weight, which is
+also why an exactly-on-pixel corner over a hole edge failed).
+The substitution is reported on the measurement as
+`corner_substitutions` (corner index and distance in pixels);
+a corner whose whole cell is holes raises with that reason
+named. The repair is deliberately confined to the corner's
+own cell, and that confinement is measured: the hand-picked
+outline at zero shrink has a corner whose own pixel is a hole
+and whose nearest finite pixel is 3.0 px away, and repairing
+across that patch reads spans of 27.61 / 28.48 where the
+shrink ladder's clean-corner measurement reads 27.04 /
+20.04 -- so a corner over a hole patch still fails, and
+callers that shrink an outline until its corners sample
+cleanly keep their meaning. The workflow's shrink ladder
+prefers a clean measurement: a step that succeeds only with a
+substitution is kept as the fallback while the ladder keeps
+climbing, and is returned only when no step measures cleanly.
+The packaged hand-picked pipeline case is unchanged to the
+digit under the repair: shrink 0.02 on both rulers, spans
+27.038 / 20.041 (rectangle) and 26.562 / 21.873 / 26.249 /
+20.529 (polygon), scale 0.0113113 m per unit.
+
+### The pipeline mesh, re-run with the repair
+
+The laptop's true-box outline footprint now measures: spans
+10.47 / 25.57 units, the corner-1 substitution recorded at
+0.80 px, and the hollow / wrong-plane diagnostic clear
+(residual ratio 0.037 against the 0.04 threshold). The attempt
+is nevertheless blocked, on two measured grounds:
+
+* The detected outline is flagged truncated at the frame
+  edge, so its long extent is only a lower bound and cannot
+  carry the laptop's width dimension.
+* Underneath that, the spans are not the deck. Read as the
+  laptop, they imply 0.01223 m per unit from the long span
+  and 0.02115 from the short -- a self-disagreement of 0.548
+  in log space against the 0.20 ceiling the iteration-21 gate
+  enforces. The detected quad's own outline, projected into
+  its fitted plane's coordinates, measures 8.7 x 33.3 units:
+  the line selection merged the deck with a neighbouring
+  surface into a sliver, and no extent read from it is the
+  laptop's 27.0 x 20.0.
+
+The keyboard is unchanged: one observation through its own
+colour outline (depth span 10.692 units, implied scale
+0.01261, +9.8 percent against the trajectory reference), and
+its full-frame second candidate now fails its outline attempt
+with the bounded fallback's reason (a corner whose bilinear
+neighbour pixels are all holes). The automatic verdict on the
+mesh is
+still rejected -- one usable ruler, two needed -- no scaled
+PLY is written, and the hand-picked packaged workflow remains
+the pipeline route.
+
+### The suspect-gate question, settled
+
+Iteration 21 raised whether the box route's suspect threshold
+(0.04) should stay a hard gate for mesh inputs, since the
+hand-picked route accepts this mesh with the flag at 0.058.
+Measured directly: with the gate notionally advisory, the box
+route on the laptop's true box would contribute its merged
+spans, 37.40 / 36.98 units against the hand-measured
+27.04 / 20.04 -- implied scales of 0.00836 and 0.00598 m per
+unit, -27 and -48 percent against the trajectory reference,
+and a self-disagreement of 0.33 that the iteration-21 gate
+also rejects. The suspect flag is not the binding constraint
+on the box route here; the box region merges the deck with
+the surfaces around it, and its spans are the merged region's
+whatever the flag says. The hand-picked route's acceptance of
+the same mesh is a different measurement (a tight outline,
+shrunk until its corners are clean), not evidence that the
+box route's flag is miscalibrated. The gate stays a hard gate
+for the box route on every input kind, and the outline route
+is not blocked by it either (its reading on the true-box
+outline is 0.037, clear). No gate changed in this iteration.
+
+What remains open, plainly: the pipeline mesh still has no
+automatic solve -- the detector's outline there is not the
+deck, and the routes that could arbitrate a better outline do
+not exist yet; frame 420's touching objects still defeat
+detection; and the keyboard's mesh outline span is still only
+good to about 10 percent. The automatic path's proven ground
+is unchanged: the two LiDAR proof frames, accepted at -0.20
+and +0.21 percent with both objects retained.

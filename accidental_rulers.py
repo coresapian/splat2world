@@ -1542,6 +1542,76 @@ def _bilinear_sample(point_map: np.ndarray, xy) -> np.ndarray:
     )
 
 
+# ---------------------------------------------------------------------------
+# Hole-tolerant corner sampling (iteration 22)
+#
+# A footprint measurement samples the outline corners bilinearly
+# to build its in-plane axes and its corner outline.  On a rendered
+# mesh point map a corner can sit at the edge of a hole: the centre
+# pixel is a valid surface point, but one of the four bilinear
+# neighbours is a hole (NaN), so the bilinear sample is NaN even
+# though good data is a pixel away.  The NaN propagates into the
+# fitted axes, and the first linear-algebra call downstream (the
+# warp analysis least-squares fit) fails with "SVD did not
+# converge in Linear Least Squares" -- the failure iteration 21
+# recorded for the automatic outline route on the pipeline mesh.
+# The plane fit itself is not the problem: it fits a grid of
+# bilinear samples from inside the outline, finite-filtered before
+# the fit, and on that mesh case it is well conditioned (singular
+# values 113 / 45 / 14).  _corner_point keeps the bilinear sample
+# whenever it is finite -- every measurement that succeeds without
+# the fallback is computed from exactly the same points -- and
+# only when it is not, repairs the sample from the very pixels it
+# reads: a bilinear sample is poisoned by any hole in its 2x2
+# cell (a NaN neighbour contributes NaN even at zero weight), so
+# the nearest finite pixel of that cell substitutes, and the
+# substitution is reported so the measurement can record what
+# was repaired.  The repair is deliberately confined to the
+# corner's own cell: a corner over a hole patch, whose cell is
+# all holes, still raises, as it did before, with the real
+# reason named.  That confinement is measured, not aesthetic --
+# on the pipeline mesh the hand-picked outline at zero shrink
+# has a corner whose own pixel is a hole and whose nearest
+# finite pixel is 3.0 px away; repairing across the patch reads
+# spans of 27.61 / 28.48 where the shrink ladder's clean-corner
+# measurement reads 27.04 / 20.04, so callers that shrink an
+# outline until its corners sample cleanly keep their meaning.
+# ---------------------------------------------------------------------------
+
+
+def _corner_point(point_map: np.ndarray, xy):
+    """Point at pixel ``xy`` with a bounded hole fallback.
+
+    Returns ``(point, substitution_px)``: the bilinear sample and
+    ``None`` when it is finite; otherwise the nearest finite
+    pixel of the sample's own bilinear cell and that pixel's
+    distance from ``xy`` in pixels (0.0 when ``xy`` is exactly a
+    finite pixel whose cell contains a hole).  Raises when every
+    pixel of the cell is a hole.
+    """
+    arr = np.asarray(point_map, dtype=float)
+    point = _bilinear_sample(arr, xy)
+    if np.all(np.isfinite(point)):
+        return point, None
+    x, y = float(xy[0]), float(xy[1])
+    x0, y0 = int(math.floor(x)), int(math.floor(y))
+    x1 = min(x0 + 1, arr.shape[1] - 1)
+    y1 = min(y0 + 1, arr.shape[0] - 1)
+    x0, y0 = max(x0, 0), max(y0, 0)
+    best = None
+    for yy in (y0, y1):
+        for xx in (x0, x1):
+            if np.all(np.isfinite(arr[yy, xx])):
+                dist = math.hypot(xx - x, yy - y)
+                if best is None or dist < best[0]:
+                    best = (dist, xx, yy)
+    if best is None:
+        raise ValueError(
+            "corner falls on an invalid point-map region: none of "
+            "the corner's bilinear neighbour pixels is finite")
+    return arr[best[2], best[1]], float(best[0])
+
+
 def _robust_plane_fit(points: np.ndarray, rounds: int = 3):
     """Least-squares plane through ``points`` with MAD trimming.
 
@@ -2118,7 +2188,14 @@ def rectangle_spans_from_point_map(
                 grid.append(point)
     origin, normal, residual_std = _robust_plane_fit(np.array(grid))
 
-    corner_points = [_bilinear_sample(arr, c) for c in quad]
+    corner_points = []
+    corner_substitutions = []
+    for index, c in enumerate(quad):
+        point, sub_px = _corner_point(arr, c)
+        corner_points.append(point)
+        if sub_px is not None:
+            corner_substitutions.append(
+                {"corner": index, "distance_px": sub_px})
     axis_a = corner_points[1] - corner_points[0]
     axis_a = axis_a - normal * float(np.dot(axis_a, normal))
     axis_a = axis_a / float(np.linalg.norm(axis_a))
@@ -2126,9 +2203,17 @@ def rectangle_spans_from_point_map(
     if float(np.dot(axis_b, corner_points[2] - corner_points[1])) < 0:
         axis_b = -axis_b
 
-    raw_edges = [
-        span_from_point_map(arr, quad[i], quad[(i + 1) % 4]) for i in range(4)
-    ]
+    raw_edges = []
+    for i in range(4):
+        try:
+            raw_edges.append(span_from_point_map(
+                arr, quad[i], quad[(i + 1) % 4]))
+        except ValueError:
+            # The edge endpoint pixel is itself a hole; the
+            # corner-point chord (with any hole substitution
+            # applied) is the only reading available.
+            raw_edges.append(float(np.linalg.norm(
+                corner_points[(i + 1) % 4] - corner_points[i])))
     raw_span_a = (raw_edges[0] + raw_edges[2]) / 2.0
     raw_span_b = (raw_edges[1] + raw_edges[3]) / 2.0
     tol = tol_frac * (raw_span_a + raw_span_b) / 2.0
@@ -2238,6 +2323,7 @@ def rectangle_spans_from_point_map(
         "raw_span_a": float(raw_span_a),
         "raw_span_b": float(raw_span_b),
         "raw_edges": [float(s) for s in raw_edges],
+        "corner_substitutions": corner_substitutions,
         "plane_residual_std": residual_std,
         "plane_tol": float(tol),
         "on_plane_points": used_points,
@@ -3214,7 +3300,14 @@ def polygon_spans_from_point_map(
     if n < 3:
         raise ValueError("corners must contain at least three (x, y) points")
     edge_list = _resolve_edges(edges, n)
-    corner_points = [_bilinear_sample(arr, tuple(c)) for c in poly_px]
+    corner_points = []
+    corner_substitutions = []
+    for index, c in enumerate(poly_px):
+        point, sub_px = _corner_point(arr, tuple(c))
+        corner_points.append(point)
+        if sub_px is not None:
+            corner_substitutions.append(
+                {"corner": index, "distance_px": sub_px})
     raw_edges = [float(np.linalg.norm(corner_points[j] - corner_points[i]))
                  for i, j in edge_list]
 
@@ -3271,6 +3364,7 @@ def polygon_spans_from_point_map(
                              estimator=estimator)
     result["raw_edges"] = raw_edges
     result["plane_residual_std"] = float(residual_std)
+    result["corner_substitutions"] = corner_substitutions
     return result
 
 
@@ -5984,6 +6078,7 @@ def _workflow_measure(spec_input, ruler, point_map, points):
         base = np.array(corners, dtype=float)
         centroid = base.mean(axis=0)
         last_exc: Exception | None = None
+        fallback = None
         for step in range(0, 11):
             shrink = step / 100.0
             trial = base + (centroid - base) * shrink
@@ -5991,9 +6086,23 @@ def _workflow_measure(spec_input, ruler, point_map, points):
                 trial = np.round(trial).astype(int)
             try:
                 measurement, edges = measure(trial.tolist())
-                return measurement, edges, shrink
             except Exception as exc:  # a corner in a hole: shrink and retry
                 last_exc = exc
+                continue
+            if measurement.get("corner_substitutions"):
+                # A corner sat at a hole edge and its sample was
+                # repaired from a neighbouring pixel (iteration
+                # 22).  A shrunken outline whose corners sample
+                # cleanly is still the better measurement, so keep
+                # this one as the fallback and continue up the
+                # ladder; it is returned only when no step measures
+                # cleanly.
+                if fallback is None:
+                    fallback = (measurement, edges, shrink)
+                continue
+            return measurement, edges, shrink
+        if fallback is not None:
+            return fallback
         raise ValueError(
             f"outline measurement failed at every shrink step "
             f"(last error: {last_exc})")

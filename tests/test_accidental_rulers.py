@@ -1794,3 +1794,96 @@ def test_detect_outline_without_environment_is_honest(monkeypatch):
     assert out["available"] is False
     assert out["found"] is False
     assert "not configured" in out["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Hole-tolerant corner sampling (iteration 22)
+#
+# A footprint corner whose bilinear sample touches a point-map
+# hole used to poison the fitted axes with NaN and fail the whole
+# measurement downstream ("SVD did not converge" from the warp
+# analysis), even when the corner's own pixel is valid -- the
+# pipeline mesh's automatic outline failure in iteration 21.
+# _corner_point repairs the sample from the nearest finite
+# pixel of its own bilinear cell and the measurement records
+# the substitution; a corner whose whole cell is holes still
+# raises, and with no hole in a corner's cell the sample is the
+# bilinear one, exactly as before.
+# ---------------------------------------------------------------------------
+
+
+def _flat_map(size=30):
+    ys, xs = np.mgrid[0:size, 0:size]
+    return np.stack([xs * 0.01, ys * 0.01,
+                     np.full_like(xs, 1.0, dtype=float)],
+                    axis=-1).astype(float)
+
+
+def test_corner_point_bilinear_when_finite():
+    point_map = _flat_map()
+    point, sub_px = ar._corner_point(point_map, (10.3, 12.6))
+    assert sub_px is None
+    assert point == pytest.approx(
+        ar._bilinear_sample(point_map, (10.3, 12.6)))
+
+
+def test_corner_point_substitutes_nearest_finite_pixel():
+    point_map = _flat_map()
+    # Two of the four bilinear neighbours of (10.3, 12.6) are
+    # holes; the corner pixel itself and the other neighbours are
+    # valid -- the rendered-mesh failure shape.
+    point_map[12, 11] = np.nan
+    point_map[13, 11] = np.nan
+    assert not np.all(np.isfinite(
+        ar._bilinear_sample(point_map, (10.3, 12.6))))
+    point, sub_px = ar._corner_point(point_map, (10.3, 12.6))
+    # The nearest finite pixel to (10.3, 12.6) is (10, 13).
+    assert sub_px == pytest.approx(0.5)
+    assert point == pytest.approx(point_map[13, 10])
+
+
+def test_corner_point_raises_when_bilinear_cell_is_all_holes():
+    point_map = _flat_map(size=60)
+    point_map[5:55, 5:55] = np.nan
+    with pytest.raises(ValueError, match="bilinear neighbour"):
+        ar._corner_point(point_map, (30.0, 30.0))
+
+
+def test_rectangle_holed_corner_measures_with_substitution():
+    point_map, corners, width, depth = _synthetic_rectangle_map(False)
+    clean = ar.rectangle_spans_from_point_map(point_map, corners)
+    assert clean["corner_substitutions"] == []
+
+    # Move corner 0 to a fractional position and knock out the one
+    # bilinear neighbour its sample leans on diagonally, leaving
+    # the corner pixel itself valid.
+    cx, cy = corners[0]
+    frac_corners = [(cx + 0.4, cy + 0.3)] + list(corners[1:])
+    holed = point_map.copy()
+    holed[cy + 1, cx + 1] = np.nan
+    assert not np.all(np.isfinite(
+        ar._bilinear_sample(holed, frac_corners[0])))
+    result = ar.rectangle_spans_from_point_map(holed, frac_corners)
+    assert result["corner_substitutions"] == [
+        {"corner": 0, "distance_px": pytest.approx(0.5)}]
+    assert result["span_a"] == pytest.approx(width, rel=0.03)
+    assert result["span_b"] == pytest.approx(depth, rel=0.03)
+    # The same fractional outline on the unholed map needs no
+    # substitution and reads the same spans.
+    twin = ar.rectangle_spans_from_point_map(point_map, frac_corners)
+    assert twin["corner_substitutions"] == []
+    assert result["span_a"] == pytest.approx(twin["span_a"], rel=0.01)
+    assert result["span_b"] == pytest.approx(twin["span_b"], rel=0.01)
+
+
+def test_polygon_holed_corner_records_substitution():
+    point_map, corners, width, depth = _synthetic_rectangle_map(False)
+    cx, cy = corners[0]
+    frac_corners = [(cx + 0.4, cy + 0.3)] + list(corners[1:])
+    holed = point_map.copy()
+    holed[cy + 1, cx + 1] = np.nan
+    result = ar.polygon_spans_from_point_map(holed, frac_corners)
+    assert result["corner_substitutions"] == [
+        {"corner": 0, "distance_px": pytest.approx(0.5)}]
+    assert result["spans"][0] == pytest.approx(width, rel=0.04)
+    assert result["spans"][1] == pytest.approx(depth, rel=0.04)
