@@ -45,6 +45,7 @@ mcp = [
 [project.scripts]
 splat2world-rulers = "accidental_rulers:main"
 splat2world-rulers-mcp = "accidental_rulers_mcp:main"
+splat2world-scale = "accidental_rulers:scale_main"
 splat2world = "orchestrator:main"
 splat2world-validate = "validate:main"
 splat2world-4k4world = "fourk4world_adapter:main"
