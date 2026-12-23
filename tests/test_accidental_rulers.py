@@ -1797,6 +1797,130 @@ def test_detect_outline_without_environment_is_honest(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Iteration 23: outline candidate generation and the containment
+# rule.  The fixture below mirrors the segment field measured
+# on the pipeline photograph (see ACCIDENTAL_RULERS.md,
+# iteration 23): one long edge of the object is merged with a
+# collinear neighbour edge into a group so strong that the
+# incumbent's 30-percent qualifying floor discards the object's
+# other long edge (drawn partially, as a weak group between the
+# candidate floor and the qualifying floor), and an interior
+# line parallel to the long edges -- stronger than the weak
+# edge -- becomes the incumbent's second long edge.  The
+# candidate generation must still propose the true pairing.
+# ---------------------------------------------------------------------------
+
+
+def _mesh_pattern_segments(rng):
+    """Segments mirroring the pipeline photograph's field.
+
+    The quad is the full-quad fixture's.  Its long edges are
+    (1, 2) and (3, 0).  Edge (1, 2) is drawn twice at a small
+    offset (the merged neighbour), edge (3, 0) only over its
+    middle stretch (the weak true edge), and an interior line
+    parallel to the long edges at 55 percent of the way across
+    is drawn in full (the interior line the incumbent picks
+    instead).
+    """
+    corners = [(640, 110), (450, 150), (520, 650), (710, 610)]
+    c = [np.array(p, dtype=float) for p in corners]
+    segs = []
+    # The short (end) edges, in full.
+    segs += _edge_segments(corners[0], corners[1], rng, pieces=4)
+    segs += _edge_segments(corners[2], corners[3], rng, pieces=4)
+    # Long edge (1, 2), drawn in four passes, two of them
+    # offset by 4 px along the short direction (the merged
+    # neighbour edge, inside the grouping gap): one group of
+    # about four times the edge's length, and -- as in a real
+    # line detector's output -- many segment endpoints tiling
+    # to the corners.
+    off = (c[0] - c[1]) / np.linalg.norm(c[0] - c[1]) * 4.0
+    for pieces, shift in ((9, 0.0), (7, 0.0), (9, 4.0), (7, 4.0)):
+        o = off * (shift / 4.0)
+        segs += _edge_segments(tuple(c[1] + o), tuple(c[2] + o),
+                               rng, pieces=pieces)
+    # Long edge (3, 0), middle stretch only, two passes: about
+    # 45 percent of the edge's length twice over -- between
+    # the candidate floor and the qualifying floor.
+    a = c[3] + (c[0] - c[3]) * 0.28
+    b = c[3] + (c[0] - c[3]) * 0.73
+    segs += _edge_segments(tuple(a), tuple(b), rng, pieces=4)
+    segs += _edge_segments(tuple(a + off * 0.5), tuple(b + off * 0.5),
+                           rng, pieces=4)
+    # The interior line at 55 percent across, two passes: about
+    # half the merged group's length, comfortably over the
+    # qualifying floor.
+    a = c[1] + (c[0] - c[1]) * 0.55
+    b = c[2] + (c[3] - c[2]) * 0.55
+    segs += _edge_segments(tuple(a), tuple(b), rng, pieces=9)
+    segs += _edge_segments(tuple(a), tuple(b), rng, pieces=7)
+    rng.shuffle(segs)
+    return segs, corners
+
+
+def _quad_set_error(quad, corners):
+    """Worst corner distance between two quads, as sets."""
+    return max(
+        max(min(math.hypot(q[0] - c[0], q[1] - c[1])
+                for c in corners) for q in quad),
+        max(min(math.hypot(q[0] - c[0], q[1] - c[1])
+                for q in quad) for c in corners))
+
+
+def test_outline_candidates_recover_the_true_pairing():
+    rng = np.random.default_rng(23)
+    segs, corners = _mesh_pattern_segments(rng)
+    box = [420, 80, 740, 680]
+    incumbent, reason = dr.select_outline_quad(segs, box, (1000, 700))
+    assert incumbent is not None, reason
+    # The incumbent picks the interior line: its quad is far
+    # from the true corners on that side.
+    assert _quad_set_error(incumbent["quad"], corners) > 30.0
+    candidates, reason = dr.select_outline_quads(
+        segs, box, (1000, 700))
+    assert candidates, reason
+    # The incumbent is always the first candidate, unchanged.
+    assert candidates[0]["quad"] == incumbent["quad"]
+    assert candidates[0]["selection"]["rule"] == "incumbent"
+    # And the true pairing is among the candidates.
+    best = min(_quad_set_error(c["quad"], corners)
+               for c in candidates[1:])
+    assert best < 10.0, [(c["selection"], c["quad"])
+                         for c in candidates]
+
+
+def test_outline_candidates_first_is_incumbent_on_clean_field():
+    rng = np.random.default_rng(20)
+    corners = [(640, 110), (450, 150), (520, 650), (710, 610)]
+    box = [420, 80, 740, 680]
+    segs = _synthetic_outline_segments(corners, rng)
+    incumbent, reason = dr.select_outline_quad(segs, box, (1000, 700))
+    assert incumbent is not None, reason
+    candidates, reason = dr.select_outline_quads(
+        segs, box, (1000, 700))
+    assert candidates, reason
+    assert candidates[0]["quad"] == incumbent["quad"]
+    # No duplicate quadrilaterals.
+    keys = [tuple(tuple(q) for q in c["quad"]) for c in candidates]
+    assert len(keys) == len(set(keys))
+    assert len(candidates) <= dr.MAX_OUTLINE_CANDIDATES
+
+
+def test_quad_coverage_containment():
+    outer = [[0, 0], [100, 0], [100, 100], [0, 100]]
+    inner = [[10, 10], [60, 10], [60, 60], [10, 60]]
+    assert ar._quad_coverage(inner, outer) == pytest.approx(1.0)
+    # Reversed winding on both quads: the same answer.
+    assert ar._quad_coverage(inner[::-1], outer[::-1]) == \
+        pytest.approx(1.0)
+    disjoint = [[200, 200], [260, 200], [260, 260], [200, 260]]
+    assert ar._quad_coverage(disjoint, outer) == pytest.approx(0.0)
+    half = [[50, 10], [150, 10], [150, 60], [50, 60]]
+    assert ar._quad_coverage(half, outer) == pytest.approx(0.5,
+                                                          abs=0.02)
+
+
+# ---------------------------------------------------------------------------
 # Hole-tolerant corner sampling (iteration 22)
 #
 # A footprint corner whose bilinear sample touches a point-map

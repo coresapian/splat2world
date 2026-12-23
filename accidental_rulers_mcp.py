@@ -497,7 +497,12 @@ def ruler_detect_outline(
     (``truncated``).  Returns the quad in image pixels in
     perimeter order (first edge = the object's near end / short
     edge), ready for ruler_measure_rectangle, plus the
-    selection diagnostics.  This is the route ruler_auto_solve
+    selection diagnostics and, since iteration 23, the
+    ``candidates`` list: the alternative quadrilaterals the
+    selection's candidate generation proposes (the incumbent
+    first, each with its ``selection`` record), which
+    ruler_auto_solve measures and arbitrates between.  This is
+    the route ruler_auto_solve
     falls back to for an object whose box measurement
     contributes nothing to its solve -- measured on the real
     capture, the scene keyboard's depth through its found
