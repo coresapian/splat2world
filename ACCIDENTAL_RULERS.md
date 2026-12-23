@@ -338,7 +338,7 @@ picking. The corners are picked by a person, or by an agent, in a
 rendered view of the scene — for `mesh_render`, a render of the
 mesh from the named frame (the tests pick them from the rendered
 depth and the frame photograph) — and written into the
-specification as pixel coordinates in perimeter order. The optional local detector (iteration 16, see Ruler candidates) can propose candidate boxes for a scene, but a box's corners are not the object's corners in perspective, so this picking step remains the honest workflow, stated here rather than glossed over.
+specification as pixel coordinates in perimeter order. The optional local detector (iteration 16, see Ruler candidates) can propose candidate boxes for a scene, but a box's corners are not the object's corners in perspective, so this picking step remains the honest workflow for the `rulers` form, stated here rather than glossed over. Since iteration 17 the specification can instead carry an `auto` block (frame image plus objects; `point_map` and `mesh_render` inputs only), which runs the detector and the box measurement path with no picked corners at all -- see the iteration 17 section.
 
 ### Proof on a real pipeline output
 
@@ -446,7 +446,12 @@ Second, a box is an approximate starting outline only: its
 corners are not the object's corners in perspective, so corners
 are still picked on the object itself before the footprint tools
 measure. Detection proposes; it never measures, and it never
-asserts a size.
+asserts a size. (Iteration 17 adds the alternative to picking
+corners by hand: an automatic path that measures in each box's
+own principal-axis frame and arbitrates between candidate
+boxes -- see the iteration 17 section at the end of this
+document. The picked-corner workflow above remains the
+reference path, and the one the keyboard still needs.)
 
 The smaller `grounding-dino-tiny` model was measured first and
 rejected on evidence: at the same 0.25 threshold it returns no
@@ -1838,3 +1843,171 @@ standard deviation by about a quarter on both frames, which is
 what a second ruler is for. Frame 420's footprint spans are
 pinned in the suite as the identification evidence; it is not
 a solve frame.
+
+## Automatic detection to solve: no hand-picked corners (iteration 17)
+
+Iteration 16 left the loop open: the detector proposed boxes,
+but a human (or an agent viewing the frame) still picked the
+corners the footprint tools measure. This iteration closes it.
+Three pieces were missing, and each is measured below: a way to
+measure a ruler from an axis-aligned detector box, a rule for
+choosing between candidate boxes that is principled rather than
+per-frame hand-tuning, and -- the outcome -- an end-to-end
+automatic solve on the real capture frames, compared against
+the iteration-14 hand-picked baselines (combined solves 1.40388
+on frame 250, +0.02 percent against the sensor reference, and
+1.37588 on frame 120, +0.07 percent; posterior standard
+deviations 0.0185 / 0.0198).
+
+### Box footprint spans
+
+`box_spans_from_point_map(point_map, box)` measures a planar
+ruler from a detector box (point-map pixel coordinates). A
+box's own axes are meaningless -- the object sits rotated
+inside it, and on the proof frames reading the box's axes as
+the object's overstates the laptop's depth by 44 percent -- so
+the measurement works in the object's own frame:
+
+1. fit the surface plane robustly from bilinear grid samples
+   in the box's centre (a detector box is centred on its
+   object, so the centre samples are the object's own);
+2. select the box region's points on that plane;
+3. rotate them into the plane's principal-axis frame and keep
+   the largest dense cluster (a grid-density connected
+   component, dilated by one cell so genuine boundary points
+   survive) -- sparse stray points off the object, desk points
+   the depth filter pulled toward the object's plane near its
+   edges, form small or isolated clusters and drop out;
+4. refit the plane on the cluster, reselect, and read the
+   extents along the principal axes: trimmed quantile ranges
+   and the edge-line estimator's spans, the reported ones
+   (measured better on three of the four laptop spans), with
+   the coverage-supported spans and supports alongside, and
+   the usual hollow / wrong-plane diagnostic.
+
+The longer extent is `span_long`, the shorter `span_short`;
+which physical dimension each is belongs to the caller (a
+laptop's width is its long extent, its depth the short one).
+On the synthetic rectangle fixtures a loose box (the corners'
+bounding box plus margin) recovers the true extents within
++1.0 / +1.3 percent clean and -1.4 / -2.5 percent with
+boundary contamination. Two routes were tried and rejected on
+measurements before this one: reading extents along the box's
+own axes (the 44 percent depth error above), and rotating the
+box by the on-plane set's image-space principal axes and
+handing that quad to the rectangle tool (perspective skews the
+image-space axes against the object's, and the rectangle
+tool's expansion then admits the neighbouring surface: -6 to
+-28 percent implied-scale errors on the true laptop box).
+
+### The selection rule
+
+`auto_solve_rulers(point_map, detections, objects)` takes a
+`detect_rulers` result and, per object, the dimensions to use
+with their lookup routes (the packaged workflow's three
+routes), measures every candidate box, and arbitrates with the
+workflow's own evidence:
+
+1. **Quality gate.** A candidate is usable only when its
+   measurement succeeds, is not flagged `suspect_outline`, has
+   edge-line spans, and -- where coverage spans were computed
+   -- rests on at least 0.35 coverage support on both axes.
+   This gate, not agreement, is what separates the laptop's
+   true box on the proof frames (support 0.80 / 0.81 and
+   0.72 / 0.76) from the keyboard-region box the laptop prompt
+   also returns (support 0.23 / 0.29 on frame 120; on frame
+   250 the edge-line estimator declines on it outright). The
+   gate matters because agreement alone does not separate
+   them: that wrong box's two implied scales for the laptop
+   (1.52 / 1.50 on frame 250) agree with each other at the
+   wrong scale.
+2. **Two-dimension objects first**: the usable candidate whose
+   implied scales (looked-up median over measured extent)
+   agree most tightly in log space wins, and claims its box.
+3. **One-dimension objects** (a keyboard whose long axis
+   leaves the frame contributes only its depth) are scored
+   against the scale the already-selected objects imply;
+   closest wins. A claimed box cannot serve two objects. With
+   nothing selected to anchor to, the detector score is the
+   last-resort order and the report says so.
+4. An object with no usable candidate contributes no
+   observations; the report carries every candidate's
+   diagnostics and gate reasons.
+
+The selected spans go through the gated solver unchanged,
+with a 3 percent span uncertainty (the measured box-span
+error scale).
+
+### Measured outcome on the real frames
+
+Live lookups (the iteration-14 source pages and targets:
+Wikipedia for the laptop, the manufacturer's specification
+page for the keyboard), no hand-picked corner anywhere:
+
+| Frame | Laptop box selected | Automatic solve | Error vs sensor reference | Posterior std | Hand-picked combined (iteration 14) |
+| --- | --- | --- | --- | --- | --- |
+| 250 | candidate 1 (the true box; candidate 0 is the keyboard region, gated out) | 1.39622 | -0.53 percent | 0.0306 | 1.40388 (+0.02 percent, std 0.0185) |
+| 120 | candidate 1 (same pattern) | 1.37952 | +0.33 percent | 0.0306 | 1.37588 (+0.07 percent, std 0.0198) |
+
+Both automatic solves are accepted, within the ~1 percent
+band of the reference, with leave-one-out changes of about
++/- 1.5 percent. The posterior is wider than the hand-picked
+combined solves' -- the price of box outlines and of losing
+the second object:
+
+**The keyboard contributes nothing automatically, on either
+frame, and the reason is measured, not a tuning miss.** Its
+candidate boxes fail the gate: on frame 120 its true box's
+coverage support is 0.23 / 0.29 (the merged-surface signature
+below); on frame 250 the edge-line estimator declines on it;
+the remaining candidate is a whole-frame box. Underneath the
+gate, the box measurement of the keyboard region reads a short
+extent of 0.147 (frame 250) to 0.165 (frame 120) relative
+units against the board's true depth extent of 0.096 / 0.098:
+the board's top sits only about 15 to 20 mm above the desk,
+comparable to the on-plane selection tolerance at this depth
+resolution, and the board is truncated by the frame edge, so
+the box's on-plane set merges board and desk into one band
+whose short-axis extent is the union's width, not the board's
+depth. The tight hand-picked outline remains the route for
+that object; the automatic report states the gate outcome and
+the diagnostics rather than solving from a contaminated span.
+
+### Packaging, and two small fixes
+
+- MCP: `ruler_auto_solve(image_path, point_map_path, objects)`
+  runs the whole loop (detect, measure, arbitrate, solve) and
+  returns the arbitration report plus the verdict.
+- Packaged workflow: a specification may carry an `auto`
+  block (`image` plus `objects`, in the same per-dimension
+  form) instead of `rulers`, for `point_map` and `mesh_render`
+  inputs; the report is the usual one, with the arbitration
+  record under `auto` and the selected candidates as
+  measurement rows. `ply_points` specifications cannot use
+  it -- a bare point cloud has no image to detect in.
+- The workflow's `source_url` lookup route with a stated
+  `target_m` now selects by the target band across all
+  extracted mentions, as the agent route always did, instead
+  of pre-filtering by the extractor's dimension-kind label:
+  manufacturer specification pages state a keyboard's depth
+  inside a combined height-by-width-by-depth line whose
+  mentions carry no "depth" label, and the filtered route
+  found nothing there (the laptop pages the route was built
+  on are unaffected -- their target-band values are the same
+  either way).
+- `detection_check` no longer caches a failure for the life
+  of the process: a failed check is retried after a 60-second
+  negative cache, so a server started before the detector
+  environment existed recovers once it appears. Verified
+  checks are still cached for the process's life.
+
+Tests: unit tests for the box measurement (clean and
+contaminated synthetic maps, the background-decoy box, the
+selection rule preferring agreement over detector score, the
+unavailable-detector report, the negative-cache expiry) in
+`tests/test_accidental_rulers.py`; specification validation
+in `tests/test_accidental_rulers_workflow.py`; and the gated
+real-frame suite in `tests/test_accidental_rulers_detection.py`
+(library on both frames, the MCP tool, and the packaged
+workflow command on frame 250), which skips unless the
+capture and the detector environment are both present.

@@ -1313,3 +1313,134 @@ def test_bent_edge_diagnostic_flags_the_trapezoid_torn_edge():
         assert fits[edge]["bent_edge"] is False
     assert result["estimator"] == "coverage"
     assert result["low_coverage_support"] is True
+
+
+# ---------------------------------------------------------------------------
+# Iteration 17: box footprint spans, the automatic detection-to-solve
+# path, and the detection-check negative cache.
+# ---------------------------------------------------------------------------
+
+
+def _loose_box(corners, margin=12):
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    return [min(xs) - margin, min(ys) - margin,
+            max(xs) + margin, max(ys) + margin]
+
+
+def test_box_spans_clean_and_contaminated_maps():
+    # A detector-style axis-aligned box (the corners' bounding box
+    # plus margin -- the object sits rotated inside it) measures
+    # the rectangle's true extents in its own principal-axis
+    # frame, on the clean map and on the boundary-contaminated
+    # one alike.
+    for contaminate in (False, True):
+        point_map, corners, width, depth = _synthetic_rectangle_map(
+            contaminate)
+        res = ar.box_spans_from_point_map(point_map, _loose_box(corners))
+        assert res["suspect_outline"] is False
+        assert res["estimator"] == "edge-line"
+        assert res["span_long"] == pytest.approx(width, rel=0.03)
+        assert res["span_short"] == pytest.approx(depth, rel=0.035)
+        assert res["coverage_support_long"] > 0.35
+        assert res["coverage_support_short"] > 0.35
+
+
+def test_box_spans_background_box_measures_the_patch():
+    # A box over plain background measures the background patch it
+    # frames (a plausible-looking decoy with self-consistent
+    # spans): the quality gate alone does not reject it -- the
+    # auto path's implied-scale arbitration does (next test).
+    point_map, corners, width, depth = _synthetic_rectangle_map(True)
+    res = ar.box_spans_from_point_map(point_map, [0, 0, 60, 45])
+    assert res["span_long_edge_line"] is not None
+    assert res["span_long"] > 0.2  # the patch, not the rectangle
+
+
+def test_auto_solve_selects_agreeing_candidate_and_solves():
+    point_map, corners, width, depth = _synthetic_rectangle_map(True)
+    detections = {
+        "available": True,
+        "image_size": [320, 240],
+        "detections": [{
+            "label": "panel",
+            # The decoy background box carries the HIGHER detector
+            # score; the true box must win on implied-scale
+            # agreement between the object's own two dimensions.
+            "boxes_xyxy": [[0, 0, 60, 45], _loose_box(corners)],
+            "scores": [0.40, 0.30],
+        }],
+    }
+    objects = [{
+        "label": "panel", "object": "synthetic panel",
+        "dimensions": [
+            {"dimension": "width", "extent": "long",
+             "lookup": {"known_size_m": width, "known_sigma_log": 0.01}},
+            {"dimension": "depth", "extent": "short",
+             "lookup": {"known_size_m": depth, "known_sigma_log": 0.01}},
+        ],
+    }]
+    rep = ar.auto_solve_rulers(point_map, detections, objects)
+    row = rep["objects"][0]
+    assert row["selected_candidate"] == 1
+    assert row["selection_basis"].startswith("implied-scale agreement")
+    assert rep["verdict"] == "accepted"
+    # The contaminated synthetic's box spans err by up to about
+    # 2.5 percent (measured), so the honest tolerance is 3.5.
+    assert rep["solve"]["scale_m_per_unit"] == pytest.approx(1.0, rel=0.035)
+    assert len(rep["solve"]["leave_one_out"]) == 2
+
+
+def test_auto_solve_detector_unavailable_is_honest():
+    point_map, _corners, _w, _d = _synthetic_rectangle_map(False)
+    rep = ar.auto_solve_rulers(
+        point_map,
+        {"available": False, "reason": "detector unavailable",
+         "detections": []},
+        [{"label": "panel", "object": "synthetic panel",
+          "dimensions": [{"dimension": "width", "extent": "long",
+                          "lookup": {"known_size_m": 0.3}}]}],
+    )
+    assert rep["available"] is False
+    assert rep["verdict"] == "rejected"
+    assert rep["solve"] is None
+
+
+def test_detection_check_failure_expires(monkeypatch, tmp_path):
+    # Iteration 17: a failed detector check is cached only for
+    # the negative TTL -- a server started before the detector
+    # environment existed recovers once it appears -- while a
+    # verified check is cached for the life of the process.
+    env_dir = tmp_path / "detect-env"
+    (env_dir / "bin").mkdir(parents=True)
+    (env_dir / "bin" / "python").write_text("", encoding="ascii")
+    monkeypatch.setenv("ACCIDENTAL_RULERS_DETECT_DIR", str(env_dir))
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
+    calls = []
+
+    def failing(args, timeout):
+        calls.append(1)
+        raise ar.DetectionFailure("boom")
+
+    monkeypatch.setattr(ar, "_run_detection_runner", failing)
+    out = ar.detection_check()
+    assert out["verified"] is False and len(calls) == 1
+    out = ar.detection_check()
+    assert out["verified"] is False and len(calls) == 1  # cached failure
+
+    stamp, cached = ar._detection_check_failures[str(env_dir)]
+    ar._detection_check_failures[str(env_dir)] = (
+        stamp - ar.DETECTION_CHECK_NEGATIVE_TTL_S - 1.0, cached)
+
+    def ok(args, timeout):
+        calls.append(1)
+        return {"ok": True, "model": "stub"}
+
+    monkeypatch.setattr(ar, "_run_detection_runner", ok)
+    out = ar.detection_check()
+    assert out["verified"] is True and len(calls) == 2  # retried, recovered
+    out = ar.detection_check()
+    assert out["verified"] is True and len(calls) == 2  # success cached
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
