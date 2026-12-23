@@ -1220,3 +1220,213 @@ mean over-measures less (+4.8 percent) because its four
 per-edge spans average the complete right edge (20.65)
 with the truncated left one (19.17 along its own axis),
 not because its frame is truer.
+
+## Coverage-supported spans (iteration 12)
+
+Iteration 11 closed with a settled diagnosis and an open
+question. The diagnosis: on the full-run pipeline mesh the
+laptop deck is trapezoidal in plan because its front-left
+corner region is absent as surface, so the fitted front
+edge line follows the missing region's boundary over most
+of its length and the corner-extent depth span reads
+20.65 units against a true 19.01 (+8.7 percent). The open
+question: the depth extent is the same at every width
+position, so it should be readable where the deck actually
+exists -- as the separation between the front and hinge
+edge lines over the width range where both lines rest on
+genuine boundary slices -- instead of at fitted corners
+that span the missing region. This iteration builds that
+readout, measures it against every case on record, and
+settles its policy by the standing rule: it becomes the
+warp-aware default only if the full-run solve beats the
+edge-line baseline (-3.0 percent error, implied-scale
+spread 1.086) on error without losing spread.
+
+### What "genuine support" means, measured
+
+The edge-line fit already computes, per edge, a series of
+slice boundary estimates (the outermost selected point of
+each slice of the edge band, plus half the local point
+gap). A slice supports its edge's fitted line when two
+tests both pass:
+
+- Residual band: the slice's estimate sits within
+  [-0.04, +0.075] of the mean span around the fitted line.
+  The band is asymmetric because slice estimates are
+  envelope estimates (outermost point plus half a gap):
+  genuine slices scatter slightly outside the line, while
+  a slice on a truncated boundary falls far inside it.
+- Envelope level: the slice's estimate, detrended by the
+  edge's own fitted slope (clamped to +-0.15, so a
+  compromise line fitted across a tear cannot flatten a
+  genuine slope away), reaches within 0.05 of the mean span
+  of the edge's top-decile detrended level.
+
+Both halves are needed, and the failure of each half
+alone is measured on the full-run mesh. The residual band
+alone fails: the compromise front line passes through the
+tear slices (the slices where the surface ends early sit
+on the line the fit chose through them), and the readout
+collapses to -35.7 percent. The envelope level alone
+gives -2.14 percent. The combined test gives -1.92
+percent (below). On the decisive edge -- the full-run
+front edge -- the combined test supports exactly 2 of its
+14 slices, the two at the complete right-hand end; the
+tear slices sit on the fitted line but 3.7 to 4.4 units
+below the envelope level, and one foreign slice sits 4.6
+units above it. The hinge edge, complete along its whole
+length, supports all 14 of its slices.
+
+### The readout
+
+For each span axis, cross-sections of the fitted outline
+are sampled on a 401-point grid over the fitted corners'
+range along the axis's perpendicular. At each grid
+position the section crosses two outline edges; the
+separation is the distance between those edges' fitted
+lines along the axis. A position is supported when both
+crossed edges have a supporting slice whose
+along-perpendicular interval covers it. The coverage span
+is the median separation over the supported positions;
+the support fraction is the supported share of the whole
+grid. Fewer than 8 supported positions, the span is not
+reported. A non-convex fitted outline returns no coverage
+spans at all (its cross-sections are not single
+intervals).
+
+Measured on the full-run mesh (rectangle route): the
+depth coverage separation is 18.64 against the true
+19.01 (-1.9 percent), where the corner extent reads
+20.65 (+8.7 percent). The support fractions are 0.090
+(depth) and 0.005 (width). The width number inverts the
+expectation this iteration started with: the width span's
+support is even lower than the depth span's, because the
+left side edge's fitted line sits about 1.6 units above
+its own boundary estimates over its middle slices (the
+fit is pulled by the ends), so almost no width position
+has both side edges supported at once. Both axes flag as
+low support on this mesh, which is the honest summary of
+its geometry: only a narrow band of the deck has all four
+edges genuinely present at the same cross-section.
+
+### Policy, settled by the solve
+
+Admission is per axis: an axis takes its coverage span
+when the span exists and its support fraction is at
+least 0.05 (the floor separates the full-run depth's
+0.090 from its width's 0.005); otherwise the axis falls
+back to its edge-line span. The full-run solve under
+this policy -- rectangle coverage with per-axis fallback,
+polygon edge-line as before -- accepts with all four
+rulers retained at -0.6 percent error and an
+implied-scale spread of 1.068, against the edge-line
+solve's -3.0 percent and 1.086. Error improves and
+spread does not worsen, so coverage becomes the
+warp-aware default on the rectangle route, under the
+estimator name "coverage". The low-support warning
+threshold is 0.30, tuned on the measured support
+fractions:
+
+| case | support A | support B |
+| --- | --- | --- |
+| full-run mesh (rectangle) | 0.005 | 0.090 |
+| LiDAR frame 250 | 0.767 | 0.834 |
+| LiDAR frame 120 | 0.321 | 0.709 |
+| synthetic clean rectangle | 0.835 | 0.848 |
+| synthetic contaminated rectangle | 0.674 | 0.829 |
+| synthetic saddle | 0.859 | 0.864 |
+| synthetic trapezoid fixture | 0.468 | 0.242 |
+
+Every complete case sits at or above 0.321; both full-run
+axes and the fixture's torn axis sit below 0.30. The
+warning fires exactly where an edge is missing or
+truncated, and nowhere else on record.
+
+The polygon routes do not compute coverage spans. Their
+span axes are the outline's own edge directions, so a
+cross-section there is not an opposite-edge separation;
+measured on the full-run polygon outline the construction
+returns -14.4 / -59.6 / -18.4 percent and one decline
+against the edge-line spans. The polygon results carry
+the coverage fields as None, and their warp-aware default
+stays edge-line.
+
+### The secondary term: measured, not adopted
+
+Iteration 11's secondary term was the envelope fit
+extrapolating one to three units past sparse boundary
+coverage at the deck's complete end. The candidate fix --
+refitting each edge line on its supported slices only --
+was measured before any adoption: where it can run, it
+does move lines toward the slice coverage (the complete
+end's side edge: line offset 0.39 to a refit 0.54 against
+a coverage limit of 0.56; the sparse end's side edge:
+1.49 toward 1.22, against estimates near 0.91). But on
+the decisive edge it cannot run at all: the front edge
+has 2 supported slices of 14, below any defensible refit
+minimum, and a line refit there would be a two-point
+extrapolation across the tear -- exactly the failure the
+coverage readout exists to avoid. The coverage readout
+already delivers the improvement (its separations are
+read from the lines only at supported positions), so the
+validated line fit is left untouched and the refit is not
+adopted.
+
+### Synthetic validation
+
+A trapezoid fixture reproduces the failure shape: the
+saddle rectangle with its front-left corner region
+removed (the front edge present only over the right 40
+percent of its length, a small remnant disc at the
+missing corner). On it, the edge-line depth reads +9.9
+percent and the coverage depth -5.3 percent, with the
+depth support at 0.242 -- below the warning threshold and
+visibly below the width's 0.479 -- and the width coverage
+span within -2.0 percent of the truth. Two earlier
+fixture designs were tried and rejected on measurement:
+a sloped tear reads as one smooth kinked boundary (no
+separation between the genuine and torn slices for any
+support test to find), and an outline drawn along the
+tear makes the fitted front line parallel to the tear
+rather than to the true edge, for the same reason.
+
+On the complete fixtures the coverage spans stay within
+about a percent of the edge-line spans, as required --
+no regression where nothing is missing:
+
+| fixture | coverage A / B | edge-line A / B |
+| --- | --- | --- |
+| clean rectangle | +0.59 / +0.75 % | +1.28 / +1.86 % |
+| contaminated rectangle | -1.91 / -2.91 % | -1.21 / -2.10 % |
+| saddle (warp-aware) | -2.06 / -2.85 % | -1.99 / -2.53 % |
+
+### Real cases
+
+LiDAR frames 250 and 120 (planar mode, where coverage
+rides alongside and the reported spans are unchanged):
+frame 250 coverage +0.12 / -3.53 percent at supports
+0.767 / 0.834; frame 120 +0.96 / -10.04 percent at
+0.321 / 0.709. Frame 120's depth coverage span is the
+weakest complete-case number on record -- its far slices
+are sparse -- and it is reported-only there, since the
+planar default stays trimmed.
+
+The 98-frame mesh (planar mode): coverage width -10.37
+percent at support 0.124, depth +0.97 percent at 0.094 --
+mixed, and again reported-only; this mesh's warp-aware
+mode does not engage (its warp diagnostic stays clear),
+so the coverage default never applies to it. The honest
+summary is that the coverage readout earns its default
+exactly where it was designed to: warp-aware
+reconstructions with a partly missing edge. On complete
+geometry it agrees with the edge-line spans; on planar
+measurements it is a diagnostic, not the reported span.
+
+The pinned full-run test now asserts the coverage
+readout end to end: reported rectangle depth 18.64 (was
+the edge-line 20.65), estimator "coverage", width fallen
+back to the edge-line span at support 0.005, the
+low-support warning set, the polygon coverage fields
+None, and the solve accepted with all rulers retained
+inside the same 10 percent tolerance (measured -0.6
+percent, spread 1.068).

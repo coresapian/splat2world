@@ -46,10 +46,15 @@ Tools
   selected points, extents taken over the fitted corners) and,
   in warp-aware mode, the arc-corrected trimmed spans (the
   trimmed extents scaled by the fitted surface's arc/chord
-  factors), and accept ``estimator``: by default the edge-line
-  spans are the reported ones in warp-aware mode and the
-  trimmed extents in planar mode, with all of them always
-  present in the result.
+  factors).  The rectangle tool also computes coverage-supported
+  spans (each span read as the separation between the opposite
+  fitted edge lines over the range where both lines rest on
+  genuine boundary slices, with a per-span support fraction),
+  and accept ``estimator``: by default the coverage spans are
+  the reported ones in warp-aware mode (edge-line span as the
+  per-axis fallback), the edge-line spans next, and the trimmed
+  extents in planar mode, with all of them always present in
+  the result.
 - ``ruler_propose_queries(labels)`` -- the manual-prompt candidate
   path: turn object labels seen in a scene into lookup queries.
   Automatic detection in images is NOT implemented (the repo's
@@ -300,12 +305,22 @@ def ruler_measure_rectangle(
     ``span_b_arc_trimmed``, with ``arc_chord_factors``), scales
     the trimmed extents by the fitted surface's arc/chord ratio
     per axis -- the bend correction; they are reported but never
-    the default.  ``estimator`` in the result names the one
-    ``span_a`` / ``span_b`` came from: by default the edge-line
-    spans are reported in warp-aware mode (where the gate clips
-    the trimmed extents) and the trimmed spans in planar mode;
-    pass ``estimator`` as "edge-line", "trimmed" or
-    "arc-trimmed" to override.
+    the default.  A fourth set, the coverage-supported spans
+    (``span_a_coverage`` / ``span_b_coverage``), reads each span
+    as the separation between the two opposite fitted edge lines
+    over the positions where both lines rest on genuine boundary
+    slices, instead of at the fitted corners -- the readout that
+    stays correct when part of an edge is missing from the
+    surface.  Their ``coverage_support_a`` / ``coverage_support_b``
+    fractions say over how much of each span's range that
+    support holds, and ``low_coverage_support`` (with its reason)
+    warns when a fraction is low.  ``estimator`` in the result
+    names the one ``span_a`` / ``span_b`` came from: by default
+    the coverage spans are reported in warp-aware mode (with
+    the edge-line span as the per-axis fallback where coverage
+    declines) and the trimmed spans in planar mode; pass
+    ``estimator`` as "edge-line", "trimmed", "arc-trimmed" or
+    "coverage" to override.
     """
     point_map = np.load(point_map_path)
     result = ar.rectangle_spans_from_point_map(
@@ -349,7 +364,13 @@ def ruler_measure_polygon(
     ``arc_chord_factors``) with ``estimator`` naming the one
     ``spans`` came from, under the same policy as
     ruler_measure_rectangle; ``estimator`` set to "edge-line",
-    "trimmed" or "arc-trimmed" overrides it.
+    "trimmed" or "arc-trimmed" overrides it.  (The policy
+    differs in one respect: coverage-supported spans are a
+    rectangle-route readout only -- this route's span axes
+    are the outline's own edge directions, where the
+    construction does not apply -- so ``spans_coverage`` and
+    ``coverage_support`` are None here and the warp-aware
+    default stays the edge-line spans.)
     """
     point_map = np.load(point_map_path)
     result = ar.polygon_spans_from_point_map(

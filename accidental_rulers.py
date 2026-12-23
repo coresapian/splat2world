@@ -2056,10 +2056,17 @@ def rectangle_spans_from_point_map(
     outline gate's extremes.  Both are reported
     (``span_a_trimmed`` / ``span_a_edge_line`` and the B pair);
     ``estimator`` names the one ``span_a`` / ``span_b`` came
-    from.  The default policy reports the edge-line spans in
-    warp-aware mode (where the gate clips the trimmed extents)
-    and the trimmed spans in planar mode; ``estimator`` set to
-    "edge-line" or "trimmed" overrides the policy.  A third
+    from.  The default policy reports the coverage-supported
+    spans in warp-aware mode (iteration 12: per axis, the
+    separation between the opposite fitted edge lines over the
+    range where both rest on genuine boundary slices --
+    ``span_a_coverage`` / ``span_b_coverage`` with their
+    ``coverage_support`` fractions and the
+    ``low_coverage_support`` warning -- with the edge-line
+    span as the per-axis fallback where coverage declines)
+    and the trimmed spans in planar mode, where the coverage
+    spans ride alongside; ``estimator`` set to "edge-line",
+    "trimmed" or "coverage" overrides the policy.  A third
     estimator, the arc-corrected trimmed spans (iteration 11,
     :func:`_arc_corrected_spans`), is reported alongside in
     warp-aware mode as ``span_a_arc_trimmed`` /
@@ -2170,10 +2177,14 @@ def rectangle_spans_from_point_map(
             if edge_proj_wide is not None:
                 edge_proj = edge_proj_wide
     edge_line = _edge_line_spans(
-        edge_proj, outline_uv, [(1.0, 0.0), (0.0, 1.0)])
+        edge_proj, outline_uv, [(1.0, 0.0), (0.0, 1.0)],
+        coverage=True)
+    coverage = (edge_line["coverage"]
+                if edge_line is not None else None)
     (span_a, span_b), estimator_name = _pick_estimator_spans(
         estimator, warp_mode, [trimmed_a, trimmed_b], edge_line,
-        arc_trimmed=arc_trimmed)
+        arc_trimmed=arc_trimmed, coverage=coverage)
+    low_cov, low_cov_reason = _low_coverage_support(coverage)
     result = {
         "span_a": span_a,
         "span_b": span_b,
@@ -2193,6 +2204,16 @@ def rectangle_spans_from_point_map(
                               if edge_line is not None else None),
         "edge_line_fits": (edge_line["edge_fits"]
                            if edge_line is not None else None),
+        "span_a_coverage": (coverage[0]["span"]
+                            if coverage is not None else None),
+        "span_b_coverage": (coverage[1]["span"]
+                            if coverage is not None else None),
+        "coverage_support_a": (coverage[0]["support"]
+                               if coverage is not None else None),
+        "coverage_support_b": (coverage[1]["support"]
+                               if coverage is not None else None),
+        "low_coverage_support": low_cov,
+        "low_coverage_support_reason": low_cov_reason,
         **diagnostic,
         **warp_info,
         "warp_mode": warp_mode,
@@ -2361,7 +2382,118 @@ EDGE_LINE_MAX_SLOPE = 0.5
 EDGE_LINE_GATE_EXPAND = 0.5
 
 
-def _edge_line_spans(proj, outline2d, span_axes):
+# ---------------------------------------------------------------------------
+# Coverage-supported spans (iteration 12)
+#
+# The edge-line span is the extent of the *fitted corners* along
+# the span axis.  Iteration 11's diagnosis of the full-run
+# pipeline mesh showed what that costs when part of an edge is
+# missing: the deck's front-left is absent as on-surface
+# geometry, the front edge's fitted line is a compromise between
+# the true edge (present over the right-hand band only) and the
+# boundary of the missing region, and the fitted corners --
+# intersections extrapolated over the missing range -- inherit
+# the compromise.  But a rectangle's depth is the same at every
+# width position, so it does not need the missing corner: it can
+# be read as the separation between the two opposite edge lines
+# over the positions where BOTH lines rest on genuine boundary
+# slices, instead of from corners that span the missing range.
+#
+# _coverage_spans (called from _edge_line_spans when the caller
+# asks for it -- the rectangle route, whose spans are extents
+# along the fitted plane's basis axes and so have opposite edge
+# pairs; the polygon routes' spans are extents along the
+# outline's own edge directions, which have no opposite-line
+# separation analogue, and do not compute it) evaluates, on a
+# grid over the fitted corners' range along the axis's
+# perpendicular, the cross-section separation between the two
+# edge lines the section crosses, and reports the median
+# separation over the positions where both crossed edges are
+# supported, plus the support fraction (the supported share of
+# the full range).
+#
+# A slice supports its edge's line when its boundary estimate
+# (a) sits within a band around the fitted line -- not truncated
+# below it (the surface ends before the line there) and not
+# floating above it (foreign points) -- and (b) reaches the
+# edge's envelope level: its estimate, detrended by the fitted
+# slope clamped to COVERAGE_DETREND_MAX_SLOPE, is within
+# COVERAGE_ENV_DROP of the edge's top-decile detrended level.
+# Test (b) is what separates the genuine band from a tear the
+# compromise line was dragged through: on the full-run mesh's
+# front edge the tear slices sit *on* the fitted line (residuals
+# -0.12 to -0.33, against the genuine slices' +0.99 / +1.44) but
+# 3.7 to 4.4 units below the envelope level, while the genuine
+# right-band slices pass both tests and no other slice does.
+# The detrend clamp exists because a compromise slope is itself
+# an artefact of the level mixture: the fixture's front line
+# fits at -0.352 and the real mesh's at -0.198, where the
+# genuine edges' slopes against their picked outlines measure
+# at most 0.09 in every case on record; detrending by the
+# unclamped compromise slope inflates the far tear slices'
+# levels back over the envelope threshold.
+#
+# Measured (iteration 12 diagnosis, see ACCIDENTAL_RULERS.md):
+# on the full-run mesh the coverage depth separation is 18.640
+# against the reference-implied true 19.005 (-1.9 percent),
+# where the corner extent reads 20.653 (+8.7 percent); the
+# width's mutual support collapses to 0.005 (the left side
+# edge's middle slices fail both tests -- its fitted line sits
+# 1.6 units above its own boundary estimates there), so the
+# width coverage span declines and the edge-line span stands.
+# Support fractions: full-run width 0.005 / depth 0.090;
+# 98-frame mesh 0.124 / 0.094 (planar mode, reported only);
+# LiDAR frames 250 and 120: 0.767 / 0.834 and 0.321 / 0.709;
+# synthetic clean / contaminated / saddle fixtures 0.67-0.86.
+# COVERAGE_MIN_SUPPORT (0.05) sits between the full-run
+# depth's 0.090 (admitted, and it is the accurate readout) and
+# the width's 0.005 (declined); COVERAGE_SUPPORT_WARN (0.30)
+# sits below every LiDAR and synthetic fraction (minimum
+# 0.321) and above both full-run fractions, so the warning
+# fires exactly on the mesh whose support is fragmentary.
+#
+# Policy (measured, same discipline as iterations 9 and 11):
+# with coverage spans admitted per axis over the floor, the
+# full-run solve (rectangle coverage depth + edge-line width,
+# polygon edge-line) accepts at -0.6 percent against the
+# trajectory reference with implied-scale spread 1.068,
+# against the edge-line baseline's -3.0 percent and 1.086,
+# all four rulers retained -- so in warp-aware mode the
+# coverage spans are the reported ones on the rectangle
+# route, per axis, with the edge-line span as the per-axis
+# fallback where coverage declines.  In planar mode the
+# trimmed extents stay reported and the coverage spans ride
+# alongside (on the 98-frame mesh and LiDAR frame 120 the
+# planar coverage spans are *worse* than the edge-line ones
+# on one axis each -- the construction is a warp-aware-mode
+# remedy, like the edge-line estimator before it).
+# ``estimator="coverage"`` selects the coverage spans (with
+# the same per-axis fallback) in either mode.
+#
+# The secondary term from the same diagnosis -- refitting an
+# edge's line on its supported slices only, so truncated
+# slices stop anchoring the fit -- was measured and NOT
+# adopted: where a refit can run it moves the line toward the
+# slice coverage at the complete end (full-run side edge:
+# 0.39 to 0.54 against a coverage limit of 0.56), but the
+# decisive front edge has only 2 of 14 supported slices,
+# below any defensible refit minimum, and the coverage
+# readout already delivers the improvement without touching
+# the validated line fit.
+# ---------------------------------------------------------------------------
+
+COVERAGE_RESID_LO = 0.04
+COVERAGE_RESID_HI = 0.075
+COVERAGE_ENV_DROP = 0.05
+COVERAGE_ENV_QUANTILE = 0.90
+COVERAGE_DETREND_MAX_SLOPE = 0.15
+COVERAGE_MIN_SUPPORT = 0.05
+COVERAGE_SUPPORT_WARN = 0.30
+COVERAGE_GRID = 401
+COVERAGE_MIN_POINTS = 8
+
+
+def _edge_line_spans(proj, outline2d, span_axes, *, coverage=False):
     """Estimate footprint spans from fitted edge lines.
 
     ``proj`` is the (N, 2) array of selected footprint points in
@@ -2380,7 +2512,10 @@ def _edge_line_spans(proj, outline2d, span_axes):
     edge's direction against a true depth of 0.161).  Returns a
     dict with ``spans`` (one per axis), ``corners`` (the fitted
     corners as an (n, 2) array) and ``edge_fits``
-    (per-outline-edge diagnostics), or ``None`` when any
+    (per-outline-edge diagnostics) and ``coverage`` (the
+    coverage-supported spans from :func:`_coverage_spans`,
+    computed only when the caller passes ``coverage=True``;
+    otherwise None), or ``None`` when any
     outline edge cannot be fitted -- the estimator is
     all-or-nothing, because every span is an extent over all
     fitted corners, and a silently substituted outline corner
@@ -2462,6 +2597,7 @@ def _edge_line_spans(proj, outline2d, span_axes):
     centroid = _polygon_centroid_2d(outline)
     lines = []
     edge_fits = []
+    edge_data = []
     for e in range(n):
         a = outline[e]
         b = outline[(e + 1) % n]
@@ -2492,6 +2628,7 @@ def _edge_line_spans(proj, outline2d, span_axes):
         bounds = np.linspace(mid - half, mid + half,
                              EDGE_LINE_SLICES + 1)
         est_t, est_s = [], []
+        slice_recs = []
         for k in range(EDGE_LINE_SLICES):
             lo_b, hi_b = bounds[k], bounds[k + 1]
             if k == EDGE_LINE_SLICES - 1:
@@ -2500,9 +2637,17 @@ def _edge_line_spans(proj, outline2d, span_axes):
                 m = (t_b >= lo_b) & (t_b < hi_b)
             ss = np.sort(s_b[m])[::-1]
             if len(ss) < 3:
+                slice_recs.append({"t_lo": float(lo_b),
+                                   "t_hi": float(hi_b),
+                                   "t_c": 0.5 * (lo_b + hi_b),
+                                   "est_s": None})
                 continue
             est_t.append(0.5 * (lo_b + hi_b))
             est_s.append(float(ss[0] + 0.5 * (ss[0] - ss[1])))
+            slice_recs.append({"t_lo": float(lo_b),
+                               "t_hi": float(hi_b),
+                               "t_c": 0.5 * (lo_b + hi_b),
+                               "est_s": float(ss[0] + 0.5 * (ss[0] - ss[1]))})
         if len(est_t) < EDGE_LINE_MIN_SLICES:
             return None
         est_t = np.array(est_t)
@@ -2553,6 +2698,21 @@ def _edge_line_spans(proj, outline2d, span_axes):
             "slices_used": int(len(tt_)),
             "points": int(len(t)),
         })
+        beta_detrend = float(np.clip(beta, -COVERAGE_DETREND_MAX_SLOPE,
+                                     COVERAGE_DETREND_MAX_SLOPE))
+        for rec in slice_recs:
+            if rec["est_s"] is None:
+                rec["resid"] = None
+                rec["val"] = None
+            else:
+                rec["resid"] = float(rec["est_s"]
+                                     - (alpha + beta * rec["t_c"]))
+                rec["val"] = float(rec["est_s"]
+                                   - beta_detrend * rec["t_c"])
+        edge_data.append({
+            "line_n": line_n, "line_k": line_k, "a": a, "d": d,
+            "nrm": nrm, "slices": slice_recs,
+        })
     corners_fit = []
     for i in range(n):
         m1, k1 = lines[i - 1]
@@ -2572,35 +2732,173 @@ def _edge_line_spans(proj, outline2d, span_axes):
             return None
         vals = corners_fit @ (axis / norm)
         spans.append(float(vals.max() - vals.min()))
+    coverage_spans = None
+    if coverage:
+        coverage_spans = _coverage_spans(
+            edge_data, corners_fit, span_axes, float(np.mean(spans)))
+        if coverage_spans is not None:
+            for fit, cov in zip(edge_fits, _edge_support_counts(
+                    edge_data, float(np.mean(spans)))):
+                fit["slices_supported"] = cov
     return {"spans": spans, "corners": corners_fit,
-            "edge_fits": edge_fits}
+            "edge_fits": edge_fits, "coverage": coverage_spans}
+
+
+def _edge_support_counts(edge_data, mean_span):
+    """Per-edge count of slices passing the coverage support test."""
+    counts = []
+    for ed in edge_data:
+        vals = [rec["val"] for rec in ed["slices"]
+                if rec["est_s"] is not None]
+        if not vals:
+            counts.append(0)
+            continue
+        env_ref = float(np.quantile(vals, COVERAGE_ENV_QUANTILE))
+        counts.append(int(sum(
+            1 for rec in ed["slices"]
+            if _slice_supported(rec, env_ref, mean_span))))
+    return counts
+
+
+def _slice_supported(rec, env_ref, mean_span):
+    """Whether one edge slice genuinely supports its fitted line.
+
+    The combined test of the coverage section header: the
+    slice's boundary estimate sits within the residual band
+    around the fitted line (not truncated below it, not foreign
+    above it) and reaches the edge's envelope level (its
+    slope-detrended estimate within COVERAGE_ENV_DROP of the
+    edge's top-decile detrended level, ``env_ref``).
+    """
+    if rec["est_s"] is None:
+        return False
+    if not (-COVERAGE_RESID_LO * mean_span <= rec["resid"]
+            <= COVERAGE_RESID_HI * mean_span):
+        return False
+    return rec["val"] >= env_ref - COVERAGE_ENV_DROP * mean_span
+
+
+def _coverage_spans(edge_data, corners, span_axes, mean_span):
+    """Coverage-supported spans from fitted edge lines.
+
+    For each span axis, sample cross-sections of the fitted
+    outline on a grid over the fitted corners' range along the
+    axis's perpendicular: at each grid position the section
+    crosses two outline edges, and the separation is the
+    distance between those edges' fitted lines along the axis.
+    A position is supported when both crossed edges have a
+    supporting slice (see :func:`_slice_supported`) whose
+    along-perpendicular interval covers it.  Returns a list,
+    one entry per axis, of ``{"span": ..., "support": ...}``:
+    the median separation over the supported positions (None
+    when too few positions are supported) and the supported
+    fraction of the full range.  Returns None when the fitted
+    outline is not convex -- a concave outline's
+    cross-sections are not single intervals and the
+    construction does not apply.  See the coverage section
+    header for the measured basis.
+    """
+    corners = np.asarray(corners, dtype=float)
+    n = len(corners)
+    turns = []
+    for i in range(n):
+        e1 = corners[(i + 1) % n] - corners[i]
+        e2 = corners[(i + 2) % n] - corners[(i + 1) % n]
+        turns.append(float(e1[0] * e2[1] - e1[1] * e2[0]))
+    turns = np.array(turns)
+    scale = float(np.max(np.abs(corners))) if len(corners) else 0.0
+    if np.any(turns > 1e-9 * max(scale, 1.0)) and np.any(
+            turns < -1e-9 * max(scale, 1.0)):
+        return None
+    out = []
+    for axis in span_axes:
+        axis = np.asarray(axis, dtype=float)
+        axis = axis / float(np.linalg.norm(axis))
+        perp = np.array([-axis[1], axis[0]])
+        sup = []
+        for ed in edge_data:
+            vals = [rec["val"] for rec in ed["slices"]
+                    if rec["est_s"] is not None]
+            env_ref = (float(np.quantile(vals, COVERAGE_ENV_QUANTILE))
+                       if vals else None)
+            ivs = []
+            if env_ref is not None:
+                for rec in ed["slices"]:
+                    if not _slice_supported(rec, env_ref, mean_span):
+                        continue
+                    p_est = (ed["a"] + rec["t_c"] * ed["d"]
+                             + rec["est_s"] * ed["nrm"])
+                    pc = float(p_est @ perp)
+                    hw = (0.5 * (rec["t_hi"] - rec["t_lo"])
+                          * abs(float(ed["d"] @ perp)))
+                    ivs.append((pc - hw, pc + hw))
+            sup.append(ivs)
+        cp = corners @ perp
+        grid = np.linspace(float(cp.min()), float(cp.max()),
+                           COVERAGE_GRID)
+        seps = []
+        n_supported = 0
+        for p in grid:
+            crossed = []
+            for e in range(n):
+                c0, c1 = cp[e], cp[(e + 1) % n]
+                if c0 == c1:
+                    continue
+                if (c0 - p) * (c1 - p) <= 0:
+                    crossed.append(e)
+            if len(crossed) != 2:
+                continue
+            ws = []
+            for e in crossed:
+                nn = edge_data[e]["line_n"]
+                denom = float(nn @ axis)
+                if abs(denom) < 1e-9:
+                    ws = None
+                    break
+                ws.append((edge_data[e]["line_k"]
+                           - p * float(nn @ perp)) / denom)
+            if ws is None:
+                continue
+            if all(any(a_ <= p <= b_ for a_, b_ in sup[e])
+                   for e in crossed):
+                n_supported += 1
+                seps.append(abs(ws[1] - ws[0]))
+        support = n_supported / len(grid)
+        span = (float(np.median(seps))
+                if n_supported >= COVERAGE_MIN_POINTS else None)
+        out.append({"span": span, "support": float(support)})
+    return out
 
 
 def _pick_estimator_spans(estimator, warp_mode, trimmed, edge_line,
-                          arc_trimmed=None):
+                          arc_trimmed=None, coverage=None):
     """Choose the reported spans between the span estimators.
 
     Returns ``(spans, estimator_name)``.  An explicit
-    ``estimator`` ("edge-line", "trimmed" or "arc-trimmed")
-    wins; the default policy (``None``) reports the edge-line
-    spans in warp-aware mode -- where the outline gate clips
-    the trimmed extents (iteration 8's +9.6 percent bias) --
-    and the trimmed spans in planar mode, where they are the
-    validated ones.  The arc-corrected trimmed spans
-    (iteration 11) are never the default: on the full-run
-    pipeline mesh they agree with each other more tightly
-    than the edge-line spans but solve less accurately (see
-    :func:`_arc_corrected_spans`).  When the requested
-    estimator is unavailable -- the edge-line estimator
-    declined, or the arc-corrected spans do not exist
-    outside warp-aware mode -- the trimmed spans are reported
-    either way.
+    ``estimator`` ("edge-line", "trimmed", "arc-trimmed" or
+    "coverage") wins; the default policy (``None``) reports
+    the coverage spans in warp-aware mode where they are
+    admitted (per axis over the support floor, the edge-line
+    span as the per-axis fallback -- iteration 12's measured
+    policy, see the coverage section header), else the
+    edge-line spans in warp-aware mode -- where the outline
+    gate clips the trimmed extents (iteration 8's +9.6
+    percent bias) -- and the trimmed spans in planar mode,
+    where they are the validated ones.  The arc-corrected
+    trimmed spans (iteration 11) are never the default: on
+    the full-run pipeline mesh they agree with each other
+    more tightly than the edge-line spans but solve less
+    accurately (see :func:`_arc_corrected_spans`).  When the
+    requested estimator is unavailable -- the edge-line
+    estimator declined, or the arc-corrected spans do not
+    exist outside warp-aware mode -- the trimmed spans are
+    reported either way.
     """
     if estimator is not None and estimator not in (
-            "edge-line", "trimmed", "arc-trimmed"):
+            "edge-line", "trimmed", "arc-trimmed", "coverage"):
         raise ValueError(
             f"unknown estimator {estimator!r}: expected "
-            "'edge-line', 'trimmed' or 'arc-trimmed'")
+            "'edge-line', 'trimmed', 'arc-trimmed' or 'coverage'")
     if estimator == "trimmed":
         return trimmed, "trimmed"
     if estimator == "edge-line":
@@ -2611,9 +2909,67 @@ def _pick_estimator_spans(estimator, warp_mode, trimmed, edge_line,
         if arc_trimmed is not None:
             return list(arc_trimmed), "arc-trimmed"
         return trimmed, "trimmed"
+    if estimator == "coverage" or (
+            estimator is None and warp_mode == "warp-aware"):
+        spans, used = _coverage_pick(coverage, edge_line, trimmed)
+        if used:
+            return spans, "coverage"
+        if estimator == "coverage":
+            return spans, ("edge-line" if edge_line is not None
+                           else "trimmed")
     if warp_mode == "warp-aware" and edge_line is not None:
         return edge_line["spans"], "edge-line"
     return trimmed, "trimmed"
+
+
+def _coverage_pick(coverage, edge_line, trimmed):
+    """Per-axis coverage spans with edge-line / trimmed fallback.
+
+    An axis takes its coverage span when one was computed and
+    its support fraction clears COVERAGE_MIN_SUPPORT;
+    otherwise it falls back to the edge-line span (or the
+    trimmed span when the edge-line estimator declined).
+    Returns ``(spans, used_coverage)``.
+    """
+    spans = []
+    used = False
+    for i in range(len(trimmed)):
+        cov = coverage[i] if coverage is not None else None
+        if (cov is not None and cov["span"] is not None
+                and cov["support"] >= COVERAGE_MIN_SUPPORT):
+            spans.append(cov["span"])
+            used = True
+        elif edge_line is not None:
+            spans.append(edge_line["spans"][i])
+        else:
+            spans.append(trimmed[i])
+    return spans, used
+
+
+def _low_coverage_support(coverage):
+    """(flag, reason) for coverage support below the warn floor.
+
+    ``coverage`` is the per-axis list from
+    :func:`_coverage_spans` (or None).  The flag fires when any
+    axis's support fraction is under COVERAGE_SUPPORT_WARN --
+    on the measured cases that is exactly the full-run
+    pipeline mesh (0.005 / 0.090), never the LiDAR maps or the
+    synthetic fixtures (minimum 0.321).
+    """
+    if coverage is None:
+        return False, None
+    low = [(i, cov["support"]) for i, cov in enumerate(coverage)
+           if cov["support"] < COVERAGE_SUPPORT_WARN]
+    if not low:
+        return False, None
+    detail = ", ".join(f"axis {i} support {s:.3f}" for i, s in low)
+    return True, (
+        f"coverage support is low ({detail}; warning threshold "
+        f"{COVERAGE_SUPPORT_WARN}): over most of the span's range "
+        "the opposite edge lines do not both rest on genuine "
+        "boundary slices -- part of an edge is missing or "
+        "truncated -- so the support fraction, not just the "
+        "span value, should be trusted accordingly")
 
 
 def _footprint_core(region_points, outline2d, origin, normal, basis_u,
@@ -2707,14 +3063,20 @@ def _footprint_core(region_points, outline2d, origin, normal, basis_u,
     edge_line = _edge_line_spans(
         edge_proj, outline2d,
         [outline2d[j] - outline2d[i] for i, j in edges])
+    coverage = (edge_line["coverage"]
+                if edge_line is not None else None)
     spans, estimator_name = _pick_estimator_spans(
         estimator, warp_mode, trimmed, edge_line,
-        arc_trimmed=arc_trimmed)
+        arc_trimmed=arc_trimmed, coverage=coverage)
     result = {
         "spans": spans,
         "spans_trimmed": trimmed,
         "spans_edge_line": (edge_line["spans"]
                             if edge_line is not None else None),
+        "spans_coverage": ([cov["span"] for cov in coverage]
+                           if coverage is not None else None),
+        "coverage_support": ([cov["support"] for cov in coverage]
+                             if coverage is not None else None),
         "spans_arc_trimmed": arc_trimmed,
         "arc_chord_factors": arc_factors,
         "estimator": estimator_name,

@@ -940,6 +940,23 @@ def test_edge_line_spans_reported_alongside_planar():
         assert result["span_b_edge_line"] == pytest.approx(depth, rel=tol)
         assert result["edge_line_corners"] is not None
         assert len(result["edge_line_fits"]) == 4
+        # Iteration 12: the coverage spans ride alongside in
+        # planar mode too, within ~1 percent of the edge-line
+        # spans on these complete fixtures (nothing is
+        # missing), with high support and no warning; an
+        # explicit request selects them in either mode.
+        assert result["span_a_coverage"] == pytest.approx(
+            result["span_a_edge_line"], rel=0.015)
+        assert result["span_b_coverage"] == pytest.approx(
+            result["span_b_edge_line"], rel=0.015)
+        assert result["coverage_support_a"] > 0.6
+        assert result["coverage_support_b"] > 0.6
+        assert result["low_coverage_support"] is False
+        forced = ar.rectangle_spans_from_point_map(
+            point_map, corners, estimator="coverage")
+        assert forced["estimator"] == "coverage"
+        assert forced["span_a"] == forced["span_a_coverage"]
+        assert forced["span_b"] == forced["span_b_coverage"]
 
 
 def test_edge_line_estimator_override():
@@ -954,15 +971,32 @@ def test_edge_line_estimator_override():
             point_map, corners, estimator="bogus")
 
 
-def test_edge_line_is_default_in_warp_aware_mode():
+def test_coverage_is_default_in_warp_aware_mode():
+    # Iteration 12 policy: in warp-aware mode the reported
+    # spans are the coverage-supported ones where admitted
+    # (the saddle's support is high, so both axes take them),
+    # with the edge-line spans reported alongside and still
+    # selectable.  Iterations 8-11 had the edge-line spans as
+    # the warp-aware default; the coverage default is pinned
+    # by the full-run pipeline mesh solve in
+    # tests/test_accidental_rulers_lidar_pipeline.py.
     point_map, corners, width, depth = _synthetic_warped_rectangle_map()
     auto = ar.rectangle_spans_from_point_map(point_map, corners)
     assert auto["warp_mode"] == "warp-aware"
-    assert auto["estimator"] == "edge-line"
-    assert auto["span_a"] == auto["span_a_edge_line"]
-    assert auto["span_b"] == auto["span_b_edge_line"]
+    assert auto["estimator"] == "coverage"
+    assert auto["span_a"] == auto["span_a_coverage"]
+    assert auto["span_b"] == auto["span_b_coverage"]
     assert auto["span_a"] == pytest.approx(width, rel=0.05)
     assert auto["span_b"] == pytest.approx(depth, rel=0.05)
+    assert auto["coverage_support_a"] > 0.6
+    assert auto["coverage_support_b"] > 0.6
+    assert auto["low_coverage_support"] is False
+    assert auto["span_a_edge_line"] == pytest.approx(width, rel=0.05)
+    assert auto["span_b_edge_line"] == pytest.approx(depth, rel=0.05)
+    pinned_el = ar.rectangle_spans_from_point_map(
+        point_map, corners, estimator="edge-line")
+    assert pinned_el["estimator"] == "edge-line"
+    assert pinned_el["span_a"] == pinned_el["span_a_edge_line"]
     # The trimmed warp-aware spans stay available, and pinning
     # the estimator reports them instead.
     pinned = ar.rectangle_spans_from_point_map(
@@ -1110,10 +1144,12 @@ def test_arc_trimmed_beats_trimmed_on_saddle():
         assert result[arc_key] is not None
         assert (abs(result[arc_key] / true - 1)
                 < abs(result[trimmed_key] / true - 1))
-    # The default policy is unchanged: edge-line stays the
-    # reported estimator in warp-aware mode.
-    assert result["estimator"] == "edge-line"
-    assert result["span_a"] == result["span_a_edge_line"]
+    # The arc-corrected spans are still never the default:
+    # since iteration 12 the warp-aware default is the
+    # coverage estimator (see
+    # test_coverage_is_default_in_warp_aware_mode).
+    assert result["estimator"] == "coverage"
+    assert result["span_a"] == result["span_a_coverage"]
 
 
 def test_arc_trimmed_polygon_route_on_saddle():
@@ -1154,3 +1190,69 @@ def test_arc_trimmed_estimator_override_and_planar_fallback():
     assert poly["warp_mode"] == "planar"
     assert poly["spans_arc_trimmed"] is None
     assert poly["arc_chord_factors"] is None
+
+
+# ---------------------------------------------------------------------------
+# Coverage-supported spans (iteration 12)
+#
+# A fourth span estimator, rectangle route only: for each axis,
+# the separation between the two opposite fitted edge lines,
+# read over the positions where BOTH lines rest on genuine
+# boundary slices (the combined residual-band and envelope-level
+# support test in the library), instead of at the fitted
+# corners.  Built for the full-run pipeline mesh's failure
+# shape (iteration 11's diagnosis): the laptop deck's
+# front-left corner region is absent as surface, so the fitted
+# front edge line follows the missing region's boundary over
+# most of its length and the corner-extent depth overshoots by
+# +8.7 percent, while the coverage readout over the supported
+# right-hand band lands at -1.9 percent.  Measured policy
+# (ACCIDENTAL_RULERS.md, iteration 12): with per-axis fallback
+# to the edge-line span where coverage declines, the full-run
+# solve improves from -3.0 percent / spread 1.086 to -0.6
+# percent / spread 1.068, so coverage is the warp-aware
+# default; planar reporting stays trimmed.  The fixture below
+# reproduces the failure shape synthetically: the saddle
+# rectangle with its front-left corner region removed.
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_trapezoid_map():
+    point_map, corners, width, depth = _synthetic_warped_rectangle_map()
+    pm = point_map.copy()
+    ys, xs = np.mgrid[0:pm.shape[0], 0:pm.shape[1]]
+    pm[(xs < 175) & (ys > 138)] = np.nan
+    # A small remnant of deck at the missing corner itself, so
+    # the outline's raw chord endpoints stay valid (the real
+    # mesh keeps isolated geometry near its missing corner
+    # too); the front edge survives only over the right ~40
+    # percent of its length.
+    disc = (xs - 85) ** 2 + (ys - 170) ** 2 <= 3 ** 2
+    pm[disc] = point_map[disc]
+    return pm, corners, width, depth
+
+
+def test_coverage_recovers_depth_with_missing_corner():
+    point_map, corners, width, depth = _synthetic_trapezoid_map()
+    result = ar.rectangle_spans_from_point_map(point_map, corners)
+    assert result["warp_mode"] == "warp-aware"
+    assert result["estimator"] == "coverage"
+    assert result["span_b"] == result["span_b_coverage"]
+    # The corner-extent edge-line depth is pulled well off by
+    # the missing corner; the coverage depth, read over the
+    # supported band, recovers most of the error.
+    err_cov = abs(result["span_b_coverage"] / depth - 1)
+    err_el = abs(result["span_b_edge_line"] / depth - 1)
+    assert err_cov < 0.065
+    assert err_cov < 0.75 * err_el
+    # The support diagnostic flags the affected span: the
+    # depth support is low in absolute terms and visibly below
+    # the width support, and the warning fires.
+    assert result["coverage_support_b"] < 0.30
+    assert result["coverage_support_b"] < result["coverage_support_a"]
+    assert result["low_coverage_support"] is True
+    assert "coverage support is low" in (
+        result["low_coverage_support_reason"])
+    # The width span is barely affected (its edges are
+    # complete); its coverage span stays close to the truth.
+    assert result["span_a_coverage"] == pytest.approx(width, rel=0.03)
