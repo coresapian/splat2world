@@ -470,6 +470,44 @@ def test_live_workflow_lidar_pipeline_mesh(tmp_path):
 # neighbour pixels is finite).  The verdict below is
 # unchanged: rejected, one keyboard observation, no scaled
 # PLY.
+#
+# Iteration 23 replaced the outline selection's fixed rules
+# with candidate generation plus measurement arbitration (the
+# diagnosis and the candidate table are in
+# ACCIDENTAL_RULERS.md).  On this photograph the segment field
+# explains the sliver: the deck's hinge-side long edge is
+# merged with the screen's bezel edge into one group of 3138
+# px of segment length, whose 30-percent qualifying floor
+# (941 px) discards the deck's true right long edge (748 px),
+# while an interior line (1025 px, the keyboard well's right
+# boundary) qualifies and becomes the sliver's second long
+# edge; and the deck's far end edge has no qualifying group on
+# its own line -- its support is split between a group 35 px
+# inside the deck (413 px) and a group on the line (141 px)
+# sitting 62 px outside the end tolerance, neither reaching
+# half the merged front group's 1072 px.  The candidate
+# generation proposes the discarded pairings, and on the true
+# box the arbitration's winner is the deck candidate (the
+# weak true edge paired with the merged group, the on-line
+# far group as the second end): spans 25.38 / 20.31 units
+# against the hand outline's 27.04 / 20.04, implied-scale
+# spread 0.121 against the 0.20 ceiling (the incumbent
+# sliver's is 0.548).  The winner is then blocked by the
+# suspect-outline diagnostic (plane residual ratio 0.062
+# against the 0.04 threshold -- the hand-picked outline reads
+# 0.058 on this mesh; the deck is lumpy, which is the mesh's
+# known property, not the selection's).  So the blocking
+# stage is now a measurement property: the selection finds
+# the deck, and the mesh's own diagnostic refuses it.  One
+# guard the iteration added matters on the laptop's other
+# box (the external keyboard's): every interior candidate
+# there lies wholly inside the incumbent outline (a
+# sub-region of the board), and a sub-region candidate does
+# not take part in the arbitration -- without that rule one
+# keycap-region sub-rectangle reads a self-consistent
+# 0.13-spread against the laptop's size on the wrong object's
+# box.  The verdict below is unchanged again: rejected, one
+# keyboard observation, no scaled PLY.
 # * The keyboard contributes exactly one observation through
 #   its own colour outline (depth span 10.692 units; implied
 #   scale 0.01261, +9.8 percent against the trajectory
@@ -592,26 +630,64 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
         laptop["candidates"],
         key=lambda c: _box_iou(c["box_image"], LAPTOP_GT_BOX_246))
     assert _box_iou(true_box["box_image"], LAPTOP_GT_BOX_246) >= 0.7
-    # Iteration 22: the true box's outline footprint now
-    # measures (hole-tolerant corner sampling repaired the
-    # iteration-21 non-convergence), records its corner
-    # substitution, and is blocked by the truncation flag --
-    # and, underneath that, its spans are self-inconsistent,
-    # so the self-consistency gate would stop it next.
+    # Iteration 23: the true box's outline attempt now carries
+    # the candidate table.  The incumbent (candidate 0) is the
+    # sliver of iterations 20-22 -- it still measures 25.57 /
+    # 10.47, self-inconsistent at 0.548 -- but the arbitration's
+    # winner is the deck candidate: the weak true long-edge
+    # group paired with the merged hinge-side group, closed by
+    # the on-line far end group.  Its footprint measures the
+    # deck (25.38 / 20.31 against the hand outline's 27.04 /
+    # 20.04), its implied scales agree (spread 0.121, under the
+    # ceiling), its corner substitution is recorded -- and the
+    # attempt is blocked by the suspect-outline diagnostic, a
+    # measurement property of this lumpy mesh (the hand-picked
+    # outline reads the same flag at 0.058), not by the
+    # selection.
     true_attempt = next(
         attempt for attempt in laptop["outline"]["attempts"]
         if attempt["box_candidate"] == true_box["index"])
-    assert "truncated" in true_attempt["reason"]
-    t_meas = true_attempt["measurement"]
-    assert t_meas is not None
-    assert t_meas["corner_substitutions"], t_meas
-    assert t_meas["suspect_outline"] is False
-    t_long = max(t_meas["span_a"], t_meas["span_b"])
-    t_short = min(t_meas["span_a"], t_meas["span_b"])
-    assert 24.0 < t_long < 27.0, t_meas
-    assert 9.0 < t_short < 12.0, t_meas
-    spread = abs(np.log((0.3127 / t_long) / (0.2212 / t_short)))
-    assert spread > ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
+    assert "suspect outline" in true_attempt["reason"]
+    entries = true_attempt["candidates"]
+    incumbent = entries[0]
+    assert incumbent["selection"]["rule"] == "incumbent"
+    i_meas = incumbent["measurement"]
+    i_long = max(i_meas["span_a"], i_meas["span_b"])
+    i_short = min(i_meas["span_a"], i_meas["span_b"])
+    assert 24.0 < i_long < 27.0, i_meas
+    assert 9.0 < i_short < 12.0, i_meas
+    i_spread = abs(np.log((0.3127 / i_long) / (0.2212 / i_short)))
+    assert i_spread > ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
+    winner = next(e for e in entries if e["winner"])
+    assert winner["selection"]["rule"] == "candidate"
+    assert winner["selection"]["long_group_indices"] == [0, 7]
+    assert winner["selection"]["far_group_index"] == 0
+    assert winner["implied_scale_spread_log"] < \
+        ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
+    w_meas = winner["measurement"]
+    assert w_meas["corner_substitutions"], w_meas
+    assert w_meas["suspect_outline"] is True
+    w_long = max(w_meas["span_a"], w_meas["span_b"])
+    w_short = min(w_meas["span_a"], w_meas["span_b"])
+    assert 24.0 < w_long < 27.0, w_meas
+    assert 19.0 < w_short < 21.5, w_meas
+    # The attempt's headline measurement is the winner's.
+    assert true_attempt["measurement"]["span_a"] == \
+        w_meas["span_a"]
+    # The laptop's other box is the external keyboard's, and
+    # there the containment rule is what stands between the
+    # arbitration and a false consensus: every non-incumbent
+    # candidate is a sub-region of the board's own outline and
+    # is excluded, so the attempt falls back to the incumbent
+    # and its truncation block, exactly as before iteration 23.
+    other_attempt = next(
+        attempt for attempt in laptop["outline"]["attempts"]
+        if attempt["box_candidate"] != true_box["index"])
+    assert "truncated" in other_attempt["reason"]
+    for entry in other_attempt["candidates"][1:]:
+        assert entry["incumbent_coverage"] >= \
+            ar.OUTLINE_CANDIDATE_MAX_INCUMBENT_COVERAGE, entry
+        assert "sub-region" in entry["reason"], entry
     # The mesh's known diagnostic, firing on the true box.
     assert true_box["measurement"]["suspect_outline"] is True
     assert any("suspect outline" in reason
@@ -621,6 +697,18 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
     keyboard = rows["keyboard"]
     assert keyboard["route"] == "colour-outline"
     assert keyboard["outline"]["used_candidate"] is not None
+    # Iteration 23: the keyboard's contributing attempt is won
+    # by its incumbent outline, as before -- the arbitration
+    # does not move the keyboard's measurement (its interior
+    # candidates are sub-regions of the board and excluded).
+    used_attempt = next(
+        attempt for attempt in keyboard["outline"]["attempts"]
+        if attempt["box_candidate"]
+        == keyboard["outline"]["used_candidate"])
+    used_winner = next(e for e in used_attempt["candidates"]
+                       if e["winner"])
+    assert used_winner["index"] == 0
+    assert used_winner["selection"]["rule"] == "incumbent"
     # The keyboard's full-frame second candidate reaches a
     # corner with no finite pixel inside the hole-tolerant
     # search radius, and the attempt records that reason.

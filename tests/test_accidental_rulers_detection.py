@@ -817,6 +817,47 @@ def test_detect_outline_keyboard_frame120():
     assert max(errs[2], errs[3]) <= 65.0, errs
 
 
+def test_detect_outline_candidates_mesh_photograph():
+    # Iteration 23: candidate generation on the pipeline
+    # photograph (frame 246 of the capture) inside the laptop's
+    # true detector box.  The incumbent -- the first candidate,
+    # and the detect_outline result itself -- is the sliver the
+    # iterations 20-22 record (the strip between an interior
+    # line and the merged hinge-side edge group, truncated, its
+    # corners far from the deck's).  Among the alternatives is
+    # the deck's true outline: the candidate pairing the weak
+    # true long-edge group (below the incumbent's qualifying
+    # floor) with the merged group and a far end group the
+    # incumbent rules set aside.  Its corners match the
+    # hand-picked quad (the workflow tests' quad, converted
+    # from the rendered map's pixels to the photograph's)
+    # within the measured 9 to 45 px by position; the set
+    # distance asserted here is 55 px.
+    hand = [[460 * 1920 / 1934, 990 * 1440 / 1445],
+            [402 * 1920 / 1934, 412 * 1440 / 1445],
+            [789 * 1920 / 1934, 301 * 1440 / 1445],
+            [894 * 1920 / 1934, 942 * 1440 / 1445]]
+
+    def set_error(quad):
+        return max(
+            max(min(math.hypot(q[0] - c[0], q[1] - c[1])
+                    for c in hand) for q in quad),
+            max(min(math.hypot(q[0] - c[0], q[1] - c[1])
+                    for q in quad) for c in hand))
+
+    out = ar.detect_outline(_frame(246), box=[389, 291, 881, 1022])
+    assert out["available"] and out["found"], out.get("reason")
+    cands = out["candidates"]
+    assert len(cands) >= 5
+    assert cands[0]["quad"] == out["quad"]
+    assert cands[0]["selection"]["rule"] == "incumbent"
+    errors = [set_error(c["quad"]) for c in cands]
+    assert errors[0] > 55.0, errors
+    assert min(errors[1:]) <= 55.0, errors
+    best = cands[1 + int(np.argmin(errors[1:]))]
+    assert best["truncated"] is False
+
+
 def test_mcp_ruler_detect_outline_frame250(tmp_path):
     box = list(GT_BBOX[(250, "keyboard")])
 

@@ -2284,6 +2284,29 @@ def rectangle_spans_from_point_map(
         coverage=True)
     coverage = (edge_line["coverage"]
                 if edge_line is not None else None)
+    # Support distribution (iteration 23): the share of the
+    # selected points in the emptiest of eight bins along each
+    # axis, over the span's own trimmed range.  A solid object
+    # fills its outline along both axes; an outline that bounds
+    # a sliver or a neighbouring surface leaves whole bins
+    # nearly empty.  Reported per axis as the minimum bin
+    # share (a uniform distribution reads 0.125); the outline
+    # arbitration in auto_solve_rulers uses it as a late
+    # tiebreak, behind span self-consistency and anchor
+    # agreement.
+    support_min_share = []
+    for axis in range(2):
+        vals = active_proj[:, axis]
+        share = None
+        if len(vals) >= 50:
+            lo_q = float(np.quantile(vals, trim))
+            hi_q = float(np.quantile(vals, 1.0 - trim))
+            if hi_q > lo_q:
+                hist, _ = np.histogram(vals, bins=8,
+                                       range=(lo_q, hi_q))
+                if hist.sum() > 0:
+                    share = float(hist.min() / hist.sum())
+        support_min_share.append(share)
     (span_a, span_b), estimator_name = _pick_estimator_spans(
         estimator, warp_mode, [trimmed_a, trimmed_b], edge_line,
         arc_trimmed=arc_trimmed, coverage=coverage)
@@ -2311,6 +2334,8 @@ def rectangle_spans_from_point_map(
                             if coverage is not None else None),
         "span_b_coverage": (coverage[1]["span"]
                             if coverage is not None else None),
+        "support_min_share_a": support_min_share[0],
+        "support_min_share_b": support_min_share[1],
         "coverage_support_a": (coverage[0]["support"]
                                if coverage is not None else None),
         "coverage_support_b": (coverage[1]["support"]
@@ -4288,6 +4313,78 @@ def detect_rulers(image_path, prompts, threshold: float = DETECTION_THRESHOLD) -
 
 OUTLINE_EXPAND = 0.03
 
+# Iteration 23: a non-incumbent outline candidate whose quad
+# lies (nearly) wholly inside the incumbent outline's quad is
+# a sub-region of the incumbent's object -- an interior
+# rectangle bounded by texture lines -- not an alternative
+# outline of the object, and it does not take part in the
+# measurement arbitration.  Measured on the pipeline
+# photograph's external-keyboard box, where the laptop prompt
+# also returns a box: every interior candidate the generation
+# proposed there is 100 percent covered by the incumbent (the
+# board's own outline), and one of them -- a keycap-region
+# sub-rectangle -- reads implied scales spread 0.13 in log
+# space against the laptop's stated size, inside the
+# self-consistency ceiling, so without this rule it wins the
+# arbitration on the wrong object's box and its scale poisons
+# the anchor for the keyboard's own attempt.  On the same
+# photograph's true laptop box, the deck candidates the
+# iteration exists for are only about 55 percent covered by
+# the incumbent sliver -- they extend beyond it -- so the rule
+# leaves them rankable.
+OUTLINE_CANDIDATE_MAX_INCUMBENT_COVERAGE = 0.90
+
+
+def _quad_coverage(inner, outer) -> float:
+    """Fraction of one quad's area covered by another quad.
+
+    Sutherland-Hodgman clipping of ``inner`` against ``outer``'s
+    half-planes (``outer`` taken as convex, either winding);
+    both are [x, y] corner lists in perimeter order.  Returns
+    0.0 for a degenerate inner quad.
+    """
+    def _area(poly):
+        return abs(sum(
+            poly[i][0] * poly[(i + 1) % len(poly)][1]
+            - poly[(i + 1) % len(poly)][0] * poly[i][1]
+            for i in range(len(poly)))) / 2.0
+
+    inner = [[float(x), float(y)] for x, y in inner]
+    outer = [[float(x), float(y)] for x, y in outer]
+    inner_area = _area(inner)
+    if inner_area <= 0.0 or len(outer) < 3:
+        return 0.0
+    signed = sum(
+        outer[i][0] * outer[(i + 1) % len(outer)][1]
+        - outer[(i + 1) % len(outer)][0] * outer[i][1]
+        for i in range(len(outer)))
+    orient = 1.0 if signed >= 0 else -1.0
+    poly = inner
+    for i in range(len(outer)):
+        if not poly:
+            break
+        ax, ay = outer[i]
+        bx, by = outer[(i + 1) % len(outer)]
+        ex, ey = bx - ax, by - ay
+
+        def _side(p):
+            return orient * (ex * (p[1] - ay) - ey * (p[0] - ax))
+
+        clipped = []
+        for j in range(len(poly)):
+            cur, nxt = poly[j], poly[(j + 1) % len(poly)]
+            sc, sn = _side(cur), _side(nxt)
+            if sc >= 0:
+                clipped.append(cur)
+            if (sc >= 0) != (sn >= 0):
+                t = sc / (sc - sn)
+                clipped.append([cur[0] + t * (nxt[0] - cur[0]),
+                                cur[1] + t * (nxt[1] - cur[1])])
+        poly = clipped
+    if len(poly) < 3:
+        return 0.0
+    return min(1.0, _area(poly) / inner_area)
+
 
 def detect_outline(image_path, box=None, prompt=None) -> dict:
     """Find one object's outline from its colour-image edge lines.
@@ -4300,7 +4397,12 @@ def detect_outline(image_path, box=None, prompt=None) -> dict:
     the quad in image pixels, in the perimeter order the
     footprint tools expect (first edge = the object's near end /
     short edge), whether the far side is truncated at the box
-    boundary, and the selection diagnostics.  When the detector
+    boundary, and the selection diagnostics.  Iteration 23 adds
+    ``candidates``: the alternative quadrilaterals the runner's
+    candidate generation proposes alongside the incumbent
+    (which remains the top-level ``quad``), each with its
+    ``selection`` record, for callers that arbitrate between
+    outlines by measuring them.  When the detector
     environment is not configured or the runner fails, returns
     ``available: False`` with the reason; when the runner runs
     but no quadrilateral can be selected, returns
@@ -4340,6 +4442,7 @@ def detect_outline(image_path, box=None, prompt=None) -> dict:
         "image_size": out.get("image_size"),
         "quad": out.get("quad"),
         "truncated": out.get("truncated"),
+        "candidates": out.get("candidates"),
         "opencv": out.get("opencv"),
         "segments_detected": out.get("segments_detected"),
         "segments_used": out.get("segments_used"),
@@ -5171,7 +5274,16 @@ def auto_solve_rulers(point_map, detections, objects, *,
     records per object which route produced its spans
     (``route``: "box" or "colour-outline", with the outline
     attempt under ``outline``).  Objects the box route served
-    are never re-measured.
+    are never re-measured.  Iteration 23 widens the fallback:
+    each box's outline is a small set of candidate
+    quadrilaterals (the incumbent selection plus the pairings
+    and far-end choices its fixed rules discard), every
+    candidate is measured, and the measurement arbitrates --
+    the winner is ranked by its own dimensions' implied-scale
+    spread, then agreement with the contributing objects, then
+    the footprint's support distribution -- before the gates
+    judge it as before; every candidate's measurement and
+    rank are recorded in the attempt.
     """
     arr = np.asarray(point_map, dtype=float)
     if arr.ndim != 3 or arr.shape[2] != 3:
@@ -5439,64 +5551,174 @@ def auto_solve_rulers(point_map, detections, objects, *,
                         "reason", "no outline selected")
                     attempts.append(attempt)
                     continue
-                attempt["quad_image"] = outline["quad"]
-                attempt["truncated"] = outline["truncated"]
-                quad_map = [
-                    [min(max(qx * scale_x, 0.0), arr.shape[1] - 1.0),
-                     min(max(qy * scale_y, 0.0), arr.shape[0] - 1.0)]
-                    for qx, qy in outline["quad"]]
-                attempt["quad_map"] = quad_map
-                try:
-                    meas = rectangle_spans_from_point_map(
-                        arr, quad_map, expand=OUTLINE_EXPAND)
-                except Exception as exc:  # one bad outline must
-                    # not sink the other objects' solve
+                # Iteration 23: the outline for this box is no
+                # longer a single quadrilateral.  The runner
+                # proposes candidates -- the incumbent selection
+                # first, then the pairings and far-end choices
+                # its fixed rules discard -- and every candidate
+                # is MEASURED on the point map; the winner is
+                # the candidate whose measurement is most
+                # self-consistent, ranked by (1) the implied-
+                # scale spread between the object's own
+                # dimensions (the iteration-21 measure), (2)
+                # agreement with the contributing objects'
+                # scale, (3) the footprint's support
+                # distribution (the emptiest bin's share, higher
+                # wins), (4) generation order.  One eligibility
+                # rule runs before the ranking: a candidate
+                # lying inside the incumbent outline is a
+                # sub-region of the incumbent's object, not an
+                # alternative outline of it (see
+                # OUTLINE_CANDIDATE_MAX_INCUMBENT_COVERAGE).
+                # The gates then judge the WINNER exactly as
+                # they judged the
+                # single outline before (suspect outline, the
+                # spread ceiling, truncation): a rejection names
+                # the most consistent measurement's blocking
+                # property, and the attempt records every
+                # candidate's measurement and rank under
+                # ``candidates``.  A candidate that cannot serve
+                # all the object's dimensions (a truncated
+                # outline cannot carry a long-extent dimension;
+                # a dimension without a size distribution) is
+                # recorded with its reason and does not rank.
+                quad_specs = outline.get("candidates") or [{
+                    "quad": outline["quad"],
+                    "truncated": outline["truncated"],
+                    "selection": {"rule": "incumbent"}}]
+                incumbent_quad = None
+                if (quad_specs[0].get("selection") or {}).get(
+                        "rule") == "incumbent":
+                    incumbent_quad = quad_specs[0]["quad"]
+                cand_entries: list[dict] = []
+                ranked: list[tuple[tuple, dict, list]] = []
+                for cand_index, quad_spec in enumerate(quad_specs):
+                    entry: dict = {
+                        "index": cand_index,
+                        "quad_image": quad_spec["quad"],
+                        "truncated": quad_spec["truncated"],
+                        "selection": quad_spec.get("selection"),
+                        "measurement": None, "error": None,
+                        "reason": None, "winner": False}
+                    quad_map = [
+                        [min(max(qx * scale_x, 0.0),
+                             arr.shape[1] - 1.0),
+                         min(max(qy * scale_y, 0.0),
+                             arr.shape[0] - 1.0)]
+                        for qx, qy in quad_spec["quad"]]
+                    entry["quad_map"] = quad_map
+                    try:
+                        meas = rectangle_spans_from_point_map(
+                            arr, quad_map, expand=OUTLINE_EXPAND)
+                    except Exception as exc:  # one bad outline
+                        # must not sink the other objects' solve
+                        entry["error"] = str(exc)
+                        cand_entries.append(entry)
+                        continue
+                    entry["measurement"] = meas
+                    if (incumbent_quad is not None
+                            and cand_index > 0):
+                        covered = _quad_coverage(
+                            quad_spec["quad"], incumbent_quad)
+                        entry["incumbent_coverage"] = covered
+                        if (covered
+                                >= OUTLINE_CANDIDATE_MAX_INCUMBENT_COVERAGE):
+                            entry["reason"] = (
+                                "candidate outline lies inside "
+                                "the incumbent outline "
+                                f"({covered:.0%} covered): a "
+                                "sub-region of the same object, "
+                                "not an alternative outline of "
+                                "it (iteration 23)")
+                            cand_entries.append(entry)
+                            continue
+                    span_long = max(meas["span_a"], meas["span_b"])
+                    span_short = min(meas["span_a"], meas["span_b"])
+                    new_obs: list[RulerObservation] = []
+                    blocked = None
+                    for dim in row["dimensions"]:
+                        if dim["distribution"] is None:
+                            blocked = ("a dimension has no size "
+                                       "distribution")
+                            break
+                        if (quad_spec["truncated"]
+                                and dim["extent"] == "long"):
+                            blocked = ("outline is truncated at the "
+                                       "frame edge, so the long "
+                                       "extent is only a lower bound")
+                            break
+                        span = (span_long if dim["extent"] == "long"
+                                else span_short)
+                        obs = RulerObservation(
+                            name=f"{row['object']} {dim['dimension']} "
+                                 f"(colour outline)",
+                            query=row["object"],
+                            dimension=dim["dimension"],
+                            relative_span=float(span),
+                            span_rel_uncertainty=float(
+                                span_rel_uncertainty),
+                        )
+                        obs.size = dim["distribution"]
+                        new_obs.append(obs)
+                    if blocked is not None or not new_obs:
+                        entry["reason"] = (blocked
+                                           or "no usable dimension")
+                        cand_entries.append(entry)
+                        continue
+                    spread = _implied_scale_spread_log({
+                        obs.dimension: (obs.size.median_m
+                                        / obs.relative_span)
+                        for obs in new_obs
+                        if obs.size is not None
+                        and obs.relative_span > 0})
+                    entry["implied_scale_spread_log"] = spread
+                    agreement = 0.0
+                    if anchor is not None:
+                        agreement = sum(
+                            abs(math.log(
+                                o.size.median_m / o.relative_span)
+                                - anchor)
+                            for o in new_obs)
+                    entry["agreement"] = float(agreement)
+                    shares = [s for s in (
+                        meas.get("support_min_share_a"),
+                        meas.get("support_min_share_b"))
+                        if s is not None]
+                    support = min(shares) if shares else None
+                    entry["support_min_share"] = support
+                    rank = (spread if spread is not None else 0.0,
+                            float(agreement),
+                            -(support if support is not None
+                              else -1.0),
+                            float(cand_index))
+                    entry["rank"] = [float(v) for v in rank]
+                    cand_entries.append(entry)
+                    ranked.append((rank, entry, new_obs))
+                attempt["candidates"] = cand_entries
+                if not ranked:
                     attempt["reason"] = (
-                        f"footprint measurement failed: {exc}")
+                        cand_entries[0].get("reason")
+                        or cand_entries[0].get("error")
+                        or "no candidate outline could be measured")
                     attempts.append(attempt)
                     continue
-                attempt["measurement"] = meas
+                ranked.sort(key=lambda t: t[0])
+                _rank, winner, new_obs = ranked[0]
+                winner["winner"] = True
+                attempt["quad_image"] = winner["quad_image"]
+                attempt["truncated"] = winner["truncated"]
+                attempt["quad_map"] = winner["quad_map"]
+                attempt["measurement"] = winner["measurement"]
+                attempt["implied_scale_spread_log"] = winner.get(
+                    "implied_scale_spread_log")
+                meas = winner["measurement"]
                 if meas["suspect_outline"]:
                     attempt["reason"] = (
                         "suspect outline: "
                         + str(meas["suspect_reason"]))
                     attempts.append(attempt)
                     continue
-                span_long = max(meas["span_a"], meas["span_b"])
-                span_short = min(meas["span_a"], meas["span_b"])
-                new_obs: list[RulerObservation] = []
-                blocked = None
-                for dim in row["dimensions"]:
-                    if dim["distribution"] is None:
-                        blocked = "a dimension has no size distribution"
-                        break
-                    if outline["truncated"] and dim["extent"] == "long":
-                        blocked = ("outline is truncated at the frame "
-                                   "edge, so the long extent is only a "
-                                   "lower bound")
-                        break
-                    span = (span_long if dim["extent"] == "long"
-                            else span_short)
-                    obs = RulerObservation(
-                        name=f"{row['object']} {dim['dimension']} "
-                             f"(colour outline)",
-                        query=row["object"],
-                        dimension=dim["dimension"],
-                        relative_span=float(span),
-                        span_rel_uncertainty=float(
-                            span_rel_uncertainty),
-                    )
-                    obs.size = dim["distribution"]
-                    new_obs.append(obs)
-                if blocked is not None or not new_obs:
-                    attempt["reason"] = blocked or "no usable dimension"
-                    attempts.append(attempt)
-                    continue
-                spread = _implied_scale_spread_log({
-                    obs.dimension: obs.size.median_m / obs.relative_span
-                    for obs in new_obs
-                    if obs.size is not None and obs.relative_span > 0})
-                attempt["implied_scale_spread_log"] = spread
+                spread = winner.get("implied_scale_spread_log")
                 if (spread is not None
                         and spread > AUTO_MAX_SELF_DISAGREEMENT_LOG):
                     attempt["reason"] = (
@@ -5508,16 +5730,11 @@ def auto_solve_rulers(point_map, detections, objects, *,
                         f"object (iteration 21)")
                     attempts.append(attempt)
                     continue
-                agreement = 0.0
-                if anchor is not None:
-                    agreement = sum(
-                        abs(math.log(o.size.median_m / o.relative_span)
-                            - anchor)
-                        for o in new_obs)
-                attempt["agreement"] = float(agreement)
+                attempt["agreement"] = winner["agreement"]
                 attempt["used"] = False
                 attempts.append(attempt)
-                successes.append((agreement, cand["index"], new_obs))
+                successes.append(
+                    (winner["agreement"], cand["index"], new_obs))
             row["outline"] = {"attempts": attempts,
                               "used_candidate": None}
             if not successes:

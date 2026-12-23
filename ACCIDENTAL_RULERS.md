@@ -2540,3 +2540,166 @@ detection; and the keyboard's mesh outline span is still only
 good to about 10 percent. The automatic path's proven ground
 is unchanged: the two LiDAR proof frames, accepted at -0.20
 and +0.21 percent with both objects retained.
+
+## Measurement-arbitrated outline selection (iteration 23)
+
+Iteration 22 closed with the outline selection named as the
+pipeline mesh's remaining defect: on the run's photograph the
+fixed rules return a sliver, not the deck. This iteration
+diagnosed that segment field, then replaced the single-quad
+selection with candidate generation plus measurement
+arbitration.
+
+### The segment field on the pipeline photograph
+
+Inside the laptop's true detector box ([389, 291, 881, 1022]
+on frame_000246.jpg), the line detector returns 724 segments,
+72 of them long enough to consider. Grouped along the dominant
+long direction (81.3 degrees), the long-edge groups are:
+
+| group | offset | total length | what it is |
+|---|---|---|---|
+| L7 | -300 | 3138 px | the deck's hinge-side edge merged with the screen's bezel edge (nearly collinear, chained into one group) |
+| L1 | -537 | 1025 px | an interior line: the keyboard well's right boundary |
+| L0 | -710 | 748 px | the deck's true right long edge (its six segments tile the hand edge cleanly) |
+| L6 | -360 | 466 px | a line just inside the hinge-side edge |
+| L2-L5 | -496..-394 | 400..94 px | interior fan lines |
+
+The end-edge groups: the near (front) edge's group is the
+strongest at 1072 px but is merged with the desk's front edge
+(its fitted line sits about 25 px low at the left end); the
+deck's far edge has no group of its own -- its support is
+split between a group of 413 px lying about 35 px inside the
+deck (the hinge strip line) and a group of 141 px on the
+deck's own line whose offset sits 62 px outside the
+selection's end tolerance.
+
+The fixed rules picked the sliver for two stated reasons.
+First, the merged hinge-side group's 3138 px sets the
+30-percent qualifying floor at 941 px, which discards the
+deck's true right edge (748 px), while the interior line
+(1025 px) qualifies and, as the outermost qualifying group on
+its side, becomes the second long edge -- the sliver is the
+strip between that interior line and the merged group.
+Second, the far end is declared missing (truncated) because
+neither of the deck's far-edge groups reaches half the merged
+front group's length (413 and 141 against a 536 threshold),
+even though the deck does not leave the frame.
+
+### Candidate generation and arbitration
+
+The selection now generates candidates (at most 9 per box).
+Candidate 0 is always the incumbent construction, unchanged.
+Alternatives come from long-edge groups down to 20 percent of
+the strongest group's length (the true edge sits at 24
+percent), paired under the incumbent's own separation
+plausibility window, strongest pairs first; for each pair the
+far end is tried in the order: the incumbent's second end if
+it has one, the far-side groups nearest that side's extreme
+(down to 10 percent of the strongest end group; the on-line
+far group sits at 13 percent), then truncated. The near end
+stays the incumbent's end group. The generation is pure
+segment logic in the detector-side runner, testable in the
+repository environment; the runner returns the candidate list
+alongside the incumbent result, and `ruler_detect_outline`
+passes it through.
+
+Arbitration happens in `auto_solve_rulers`, which has the
+point map and the object's stated sizes: every candidate is
+measured, and the winner is ranked by (1) the implied-scale
+spread between the object's own dimensions (the iteration-21
+measure), (2) agreement with the contributing objects' scale
+when an anchor exists, (3) the footprint's on-plane support
+distribution (the emptiest of eight bins along each span;
+recorded on every rectangle footprint as
+`support_min_share_a/b`), and (4) generation order. The
+existing gates (suspect outline, truncation, the spread
+ceiling) then judge the winner exactly as they judged the
+single outline before. Support distribution is recorded but
+decided nothing on the measured cases: on this lumpy mesh the
+sliver's support profile is more even than the hand outline's
+(axis minima 0.065/0.029 against 0.029/0.005) -- self-
+consistency is the discriminator that separates them (0.548
+against 0.12), and the ranking says so by construction.
+
+One eligibility rule runs before the ranking, and it was
+forced by a measured failure of the first cut: a candidate
+whose quad lies (nearly) wholly inside the incumbent outline
+is a sub-region of the incumbent's object -- an interior
+rectangle bounded by texture lines -- not an alternative
+outline of it, and it does not take part in the arbitration
+(threshold: 90 percent of the candidate's area covered by the
+incumbent's quad). On the photograph's other laptop box --
+the external keyboard's box, which the laptop prompt also
+returns -- every generated candidate is 100 percent covered by
+the incumbent (the board's own outline), and one of them, a
+keycap-region sub-rectangle, reads implied scales spread 0.13
+in log space against the laptop's stated size: inside the
+self-consistency ceiling, on the wrong object's box, with no
+anchor yet to contradict it. Without the rule it wins that
+box's arbitration and its scale poisons the anchor for the
+keyboard's own attempt; the combined solve is then stopped
+only by the posterior-uncertainty gate at its threshold.
+With the rule, that box's attempt falls back to the incumbent
+and its truncation block, exactly as before this iteration.
+On the true laptop box the deck candidates are only about 55
+percent covered by the incumbent sliver -- they extend beyond
+it -- so the rule leaves them rankable.
+
+### The mesh case, re-run
+
+The true box's candidate table (footprint spans on the
+rendered mesh point map; the hand-picked outline measures
+27.04 / 20.04 units on the same map):
+
+| candidate | spans | spread | suspect | outcome |
+|---|---|---|---|---|
+| incumbent (interior + merged groups, truncated) | 25.57 / 10.47 | 0.548 | clear (0.035) | truncated, and self-inconsistent |
+| deck, far end = hinge-strip group | 23.76 / 20.30 | 0.186 | fires (0.065) | ranked third |
+| deck, far end = on-line group | 25.38 / 20.31 | 0.121 | fires (0.062) | **winner** |
+| deck, truncated | 23.98 / 20.30 | -- | fires (0.065) | cannot carry the width |
+| interior pair (merged group's neighbour), far = on-line | 24.75 / 15.38 | 0.132 | fires (0.066) | ranked second |
+
+The winner's depth span (20.31) matches the hand value
+(20.04) to 1.3 percent; its width span (25.38) reads 6
+percent short of the hand value (27.04) for a stated reason:
+the true edge's segments follow the base's front face line at
+about 78.2 degrees while the deck's front edge runs at 80.7
+degrees in the image, so the fitted line cuts a wedge off the
+deck's corner. The winner is then blocked by the suspect
+diagnostic (residual ratio 0.062 against the 0.04 threshold).
+That is the mesh's known lumpiness, not the selection: the
+hand-picked outline reads the same flag at 0.058 on this mesh
+and is accepted only because the hand-picked route reports
+the flag instead of gating on it (iteration 22 settled that
+the automatic gates stay as they are). The blocking stage is
+therefore now a measurement property: the selection finds the
+deck, and the mesh's own diagnostic refuses it. The verdict
+is unchanged -- rejected, the keyboard's single observation
+only (+9.8 percent implied, as before), no scaled PLY, mesh
+untouched -- and the hand-picked packaged workflow remains
+the pipeline route.
+
+### The proven ground does not move
+
+On the LiDAR proof frames the arbitration's winners are the
+incumbent outlines on every contributing attempt (corner
+deltas zero): frame 250 accepts at -0.20 percent and frame
+120 at +0.21 percent, posterior standard deviation 0.0232 on
+both, the keyboard retained through the colour outline, its
+interior candidates excluded as sub-regions of the board.
+Frame 420 is unchanged: the detector's single box per prompt
+generates only its incumbent, both objects report no usable
+candidate, the verdict is rejected.
+
+What remains open, plainly: the pipeline mesh still has no
+automatic solve -- the outline now measures the deck, and the
+suspect diagnostic is the block, which is the reconstruction
+quality speaking; the width read on the winning deck outline
+is 6 percent short for the front-face-line reason above;
+frame 420's touching objects still defeat detection; the
+keyboard's mesh outline span is still only good to about 10
+percent; and the candidate generation's floors (20 percent
+long groups, 10 percent end groups, the 90 percent
+containment threshold) are set from this photograph's segment
+field plus the synthetic fixtures, not from a broad survey.
