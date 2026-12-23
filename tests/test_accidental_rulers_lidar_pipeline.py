@@ -820,6 +820,30 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     therefore reported, not defaulted; the assertions below
     pin the ordering and the spread relation, and the
     reported estimator stays edge-line.
+
+    Iteration 12: the reported rectangle spans are now the
+    coverage-supported estimator's.  Iteration 11's diagnosis
+    (ACCIDENTAL_RULERS.md) found the deck's front-left corner
+    region absent as surface on this mesh, so the fitted
+    front edge line follows the missing region's boundary and
+    the corner-extent depth (20.65) overshoots the true 19.01
+    by +8.7 percent.  The coverage readout -- the front/hinge
+    line separation over the width range where both lines
+    rest on genuine boundary slices -- reads 18.64 (-1.9
+    percent) with a support fraction of 0.090; the width axis
+    declines (support 0.005: the left side edge's own middle
+    slices fail the support test) and falls back to the
+    edge-line span, so the reported pair is (27.16 coverage-
+    declined / edge-line, 18.64 coverage).  The solve improves
+    from -3.0 percent / implied spread 1.086 to -0.6 percent /
+    1.068 with all four rulers retained, which is what earns
+    coverage the warp-aware default under the standing
+    measure-first policy; the low-support warning fires on
+    this mesh, as the diagnostic intends.  The polygon route
+    keeps the edge-line default (its span axes are the
+    outline's own edge directions, where the coverage
+    construction does not apply -- its coverage fields are
+    None).
     """
     ply_path = os.environ.get(
         "ACCIDENTAL_RULERS_TEST_LIDAR_PIPELINE_FULL_PLY", FULL_PLY)
@@ -938,12 +962,29 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
     assert rect["suspect_warp"] is True, rect
     assert rect["warp_mode"] == "warp-aware"
     assert poly["warp_mode"] == "warp-aware"
-    # Iteration 9: in warp-aware mode the reported spans are the
-    # edge-line estimator's (each edge's position fitted from the
-    # boundary band of the surface-selected points, extents over
-    # the fitted corners), not the trimmed extents.
-    assert rect["estimator"] == "edge-line", rect["estimator"]
+    # Iteration 9 made the edge-line estimator the warp-aware
+    # default; iteration 12 supersedes it for the rectangle
+    # route: the reported spans are the coverage-supported
+    # estimator's where admitted (see the docstring).  The
+    # polygon route keeps the edge-line default.
+    assert rect["estimator"] == "coverage", rect["estimator"]
     assert poly["estimator"] == "edge-line", poly["estimator"]
+    # Iteration 12 coverage readout on this mesh: the depth
+    # span is the coverage span (18.64, against the edge-line
+    # corner extent 20.65 and the true 19.01), admitted at a
+    # support of 0.090; the width axis declines at 0.005 and
+    # the reported width is the edge-line fallback; the
+    # low-support warning fires; the polygon route reports no
+    # coverage spans.
+    assert rect["span_b"] == rect["span_b_coverage"]
+    assert rect["span_b"] == pytest.approx(18.64, rel=0.02)
+    assert rect["span_b_coverage"] < rect["span_b_edge_line"]
+    assert rect["span_a"] == rect["span_a_edge_line"]
+    assert rect["coverage_support_a"] < 0.05
+    assert 0.05 < rect["coverage_support_b"] < 0.30
+    assert rect["low_coverage_support"] is True
+    assert poly["spans_coverage"] is None
+    assert poly["coverage_support"] is None
     # The planar spans stay on record in the same results, and
     # the planar depth over-measurement is visible in them.  The
     # factor was 1.57 against the iteration-8 trimmed warp span
@@ -1028,6 +1069,12 @@ def test_pipeline_lidar_capture_macbook_scale_full_run_warp_aware(tmp_path):
         "rectangle_spans_arc_trimmed_units": [
             rect["span_a_arc_trimmed"], rect["span_b_arc_trimmed"]],
         "rectangle_arc_chord_factors": rect["arc_chord_factors"],
+        "rectangle_spans_coverage_units": [
+            rect["span_a_coverage"], rect["span_b_coverage"]],
+        "rectangle_coverage_support": [
+            rect["coverage_support_a"], rect["coverage_support_b"]],
+        "rectangle_low_coverage_support":
+            rect["low_coverage_support"],
         "rectangle_estimator": rect["estimator"],
         "rectangle_spans_planar_units": rect["spans_planar"],
         "polygon_spans_units": poly["spans"],

@@ -418,6 +418,16 @@ def test_real_scene_frame250_rectangle_refined_scale(tmp_path):
     refined_b_err = abs(rect["span_b"] * out["normaliser"]
                         / PAGE_DEPTH_14IN - 1)
     assert refined_b_err < raw_b_err / 3
+    # Iteration 12: the coverage spans ride alongside on this
+    # complete real deck with high support on both axes
+    # (measured 0.77 / 0.83), no low-support warning, and the
+    # planar reporting above is unchanged -- coverage is the
+    # warp-aware default only.
+    assert rect["estimator"] == "trimmed"
+    assert rect["span_a_coverage"] is not None
+    assert rect["coverage_support_a"] > 0.25
+    assert rect["coverage_support_b"] > 0.25
+    assert rect["low_coverage_support"] is False
 
 
 @pytest.mark.skipif(
@@ -435,3 +445,14 @@ def test_real_scene_frame120_rectangle_refined_scale(tmp_path):
         PAGE_WIDTH_14IN, rel=0.035)
     assert rect["span_b"] * out["normaliser"] == pytest.approx(
         PAGE_DEPTH_14IN, rel=0.035)
+    # Iteration 12 coverage fields on the second frame:
+    # supports measured 0.32 / 0.71 (the width support is the
+    # lowest of any complete case -- the far corner's slices
+    # are sparse on this frame -- but still clear of the
+    # warning threshold), no warning, planar reporting
+    # unchanged.
+    assert rect["estimator"] == "trimmed"
+    assert rect["span_a_coverage"] is not None
+    assert rect["coverage_support_a"] > 0.25
+    assert rect["coverage_support_b"] > 0.25
+    assert rect["low_coverage_support"] is False
