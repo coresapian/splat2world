@@ -2703,3 +2703,101 @@ percent; and the candidate generation's floors (20 percent
 long groups, 10 percent end groups, the 90 percent
 containment threshold) are set from this photograph's segment
 field plus the synthetic fixtures, not from a broad survey.
+
+## Multi-frame automatic solving on the pipeline mesh (iteration 24)
+
+Everything automatic before this iteration ran on one frame.
+The pipeline mesh's block, as iteration 23 left it, is the
+suspect-outline diagnostic on an outline that measures the
+deck -- and that diagnostic is a property of the samples under
+one outline from one viewpoint. A pipeline run has 98
+viewpoints, so the mesh_render automatic path now tries a
+deterministic spread of them: every 12th frame of the COLMAP
+model order plus the specification's own frame, capped at 10
+(`frame_spread_every` / `frame_spread_max` in the auto
+section, or an explicit `frames` list; a model with a single
+frame keeps the single-frame path, and point_map inputs are
+unchanged). Each frame runs the single-frame path untouched --
+same gates, same arbitration -- and the report carries a
+per-frame table (detection outcome, box candidates with their
+gate reasons and headline diagnostics, outline winners with
+spans, self-consistency, suspect and warp diagnostics and
+corner substitutions, and the observations produced).
+
+Pooling rule, stated plainly because it decides the verdict:
+repeated measurements of the same object dimension across
+frames are repeated measurements of ONE ruler, not
+independent rulers. They share the object's looked-up size
+distribution exactly, and on one reconstruction they share
+its systematic error as well. Each (object, dimension) group
+is therefore combined first -- median span, at the
+single-measurement span uncertainty -- and the solver counts
+groups. The naive alternative is measured, not hypothetical:
+feeding this mesh's nine keyboard repeats to the solver as
+independent rulers accepts at 0.012604 m per unit, +9.8
+percent against the trajectory reference, posterior standard
+deviation 0.013, on the keyboard alone -- a confident wrong
+scale, the false-consensus shape of iteration 21 returning
+through repetition.
+
+### The ten frames, measured
+
+Laptop: no usable candidate box, no contribution, on every
+frame. Keyboard: one depth observation per frame through the
+colour outline, except frame 421 (nothing).
+
+| frame | mesh coverage | laptop outcome | keyboard span |
+|---|---|---|---|
+| frame_000001.jpg | 0.850 | keyboard's box only; its outline truncated | 10.601 |
+| frame_000061.jpg | 0.873 | keyboard's box only; its outline truncated | 10.665 |
+| frame_000121.jpg | 0.898 | true box gated (suspect 0.041, spread 0.34); its outline finds too few long-edge groups | 10.702 |
+| frame_000181.jpg | 0.906 | keyboard's box only; its outline truncated | 10.725 |
+| frame_000241.jpg | 0.906 | true box gated (suspect 0.043, spread 0.33); deck outline winner 25.43 / 20.28, spread 0.118, **suspect 0.0624** | 10.696 |
+| frame_000246.jpg | 0.906 | true box gated (suspect 0.043, spread 0.33); deck outline winner 25.38 / 20.31, spread 0.121, **suspect 0.0621** | 10.692 |
+| frame_000301.jpg | 0.908 | keyboard's box only; its outline truncated | 10.706 |
+| frame_000361.jpg | 0.897 | keyboard's box only; its outline truncated | 10.792 |
+| frame_000421.jpg | 0.810 | both boxes fail measurement (corners in mesh holes at this angle) | -- |
+| frame_000481.jpg | 0.903 | keyboard's box only; its outline attempt finds no end-edge group | 21.471 |
+
+Three findings:
+
+- **The suspect flag is a property of the reconstruction,
+  not the viewpoint.** The two viewpoints that find the deck
+  read its residual ratio at 0.0624 and 0.0621 -- the same
+  value, three decimal places apart, from independent
+  viewpoints -- and wherever the detector returns the true
+  box, the box route reads the merged region and trips the
+  same diagnostic at 0.041-0.043 with the same
+  self-disagreement (0.33-0.34). No frame in the spread
+  comes close to the 0.04 threshold on any laptop route.
+- **Detection is the second wall.** The laptop prompt returns
+  the external keyboard's box as its only candidate in 6 of
+  10 frames; the true box appears in 4. Frame 421's viewpoint
+  puts every candidate corner in a mesh hole.
+- **The keyboard is metronomic, and that is the problem.**
+  Eight of its nine spans sit between 10.60 and 10.79 units
+  (implied +8.8 to +10.8 percent); the ninth (frame 481)
+  reads double and the group median (10.702, implied +9.7
+  percent) is unmoved by it. The consistency is the
+  reconstruction's systematic error repeating, not independent
+  confirmation -- which is exactly why the repeats count once.
+
+The pooled solve therefore holds exactly one ruler and the
+verdict is **rejected** ("only 1 usable ruler(s); need at
+least 2"), no scaled PLY written, the mesh verified
+unchanged. The full default spread takes 219 seconds end to
+end in the packaged workflow (about 22 seconds per frame:
+10 rendering, 5 detection, 7 measurement and arbitration);
+the gated workflow test states a reduced spread (every 24th
+frame plus the primary, 6 frames, 140 seconds) and pins the
+same stages there.
+
+What remains open, plainly: the pipeline mesh still has no
+automatic solve, and the multi-frame route now closes with
+data -- the laptop's blocking diagnostics are uniform across
+viewpoints, so no frame choice fixes them; the hand-picked
+packaged workflow remains the pipeline route. Frame 420's
+touching objects still defeat detection. The pooled 355 ml
+can still rests on one source. A stronger reconstruction of
+this scene (or a new capture) is the input that would change
+the mesh numbers; the gates stay as they are.

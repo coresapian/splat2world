@@ -517,6 +517,41 @@ def test_live_workflow_lidar_pipeline_mesh(tmp_path):
 # The hand-picked workflow above therefore remains the
 # pipeline route; this case pins the automatic outcome so a
 # future change to any stage has to reckon with it.
+# Iteration 24 ran the automatic path over a spread of the
+# run's frames (the mesh_render auto path now tries a
+# deterministic frame spread whenever the run's model holds
+# more than one frame; this test states a reduced spread --
+# every 24th frame plus the primary, 6 frames -- while the
+# shipped default is every 12th, capped at 10).  The suspect
+# diagnostic is a property of the samples under one outline
+# from one viewpoint; the spread tests whether another
+# viewpoint clears it.  It does not: the laptop contributes
+# nothing on ANY of the ten default-spread frames.  Where the
+# detector returns the true box at all (4 of 10 frames) the
+# box route reads the merged region and is gated the same way
+# every time (suspect 0.041-0.043, self-disagreement
+# 0.33-0.34); the outline route finds the deck from two
+# viewpoints (frames 241 and 246) and both winners read the
+# suspect ratio at 0.062 -- the same value from independent
+# viewpoints, so the flag is a property of the
+# reconstruction, not of the viewpoint.  In the other frames
+# the laptop prompt's only box is the keyboard's, whose
+# outline is truncated, or detection fails to measure at all
+# (frame 421: every corner in a mesh hole at that angle).
+# The keyboard contributes its depth on 9 of 10 frames
+# (implied +8.8 to +10.8 percent, tightly clustered; frame
+# 481's outline reads double, 21.471 units, implied -45
+# percent).  Pooling treats repeats of one (object,
+# dimension) as ONE ruler -- median span, single-measurement
+# uncertainty -- because the repeats share the looked-up
+# size distribution and the reconstruction's systematic
+# error: fed to the solver as independent rulers they
+# ACCEPT at +9.8 percent on the keyboard alone (8 used,
+# posterior std 0.013), a confident wrong scale.  Combined
+# honestly, the pool holds exactly one ruler, and the
+# verdict below is unchanged a fourth time: rejected, no
+# scaled PLY.  The multi-frame route closes with this data;
+# the hand-picked workflow above remains the pipeline route.
 # ---------------------------------------------------------------------------
 
 K950_SUPPORT_URL = (
@@ -574,6 +609,11 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
         "reference_m_per_unit": reference,
         "auto": {
             "image": os.path.join(CAPTURE_DIR, "rgb", FRAME_NAME),
+            # Iteration 24: a reduced stated spread for the
+            # test (every 24th frame plus the primary); the
+            # shipped default is every 12th, capped at 10.
+            "frame_spread_every": 24,
+            "frame_spread_max": 6,
             "objects": [
                 {"label": "laptop",
                  "object": "MacBook Pro 14-inch (real scene)",
@@ -607,7 +647,8 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
         pytest.skip(f"live web unavailable for the lookups: {statuses}")
 
     # The verdict: rejected, no scale, no scaled PLY, and the
-    # original mesh untouched.
+    # original mesh untouched -- unchanged from iterations
+    # 21-23, now reached through the multi-frame pool.
     assert code == 2, report["reasons"]
     assert report["verdict"] == "rejected"
     assert report["scale_m_per_unit"] is None
@@ -616,115 +657,84 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
     assert report["input"]["unchanged"] is True
     with open(PIPELINE_PLY, "rb") as fh:
         assert hashlib.sha256(fh.read()).hexdigest() == original_hash
-
-    auto = report["auto"]
-    rows = {row["label"]: row for row in auto["objects"]}
-
-    laptop = rows["laptop"]
-    assert laptop["status"] == "no usable candidate box"
-    assert laptop["route"] is None
-    assert laptop["outline"]["used_candidate"] is None
-    assert all(attempt.get("reason")
-               for attempt in laptop["outline"]["attempts"])
-    true_box = max(
-        laptop["candidates"],
-        key=lambda c: _box_iou(c["box_image"], LAPTOP_GT_BOX_246))
-    assert _box_iou(true_box["box_image"], LAPTOP_GT_BOX_246) >= 0.7
-    # Iteration 23: the true box's outline attempt now carries
-    # the candidate table.  The incumbent (candidate 0) is the
-    # sliver of iterations 20-22 -- it still measures 25.57 /
-    # 10.47, self-inconsistent at 0.548 -- but the arbitration's
-    # winner is the deck candidate: the weak true long-edge
-    # group paired with the merged hinge-side group, closed by
-    # the on-line far end group.  Its footprint measures the
-    # deck (25.38 / 20.31 against the hand outline's 27.04 /
-    # 20.04), its implied scales agree (spread 0.121, under the
-    # ceiling), its corner substitution is recorded -- and the
-    # attempt is blocked by the suspect-outline diagnostic, a
-    # measurement property of this lumpy mesh (the hand-picked
-    # outline reads the same flag at 0.058), not by the
-    # selection.
-    true_attempt = next(
-        attempt for attempt in laptop["outline"]["attempts"]
-        if attempt["box_candidate"] == true_box["index"])
-    assert "suspect outline" in true_attempt["reason"]
-    entries = true_attempt["candidates"]
-    incumbent = entries[0]
-    assert incumbent["selection"]["rule"] == "incumbent"
-    i_meas = incumbent["measurement"]
-    i_long = max(i_meas["span_a"], i_meas["span_b"])
-    i_short = min(i_meas["span_a"], i_meas["span_b"])
-    assert 24.0 < i_long < 27.0, i_meas
-    assert 9.0 < i_short < 12.0, i_meas
-    i_spread = abs(np.log((0.3127 / i_long) / (0.2212 / i_short)))
-    assert i_spread > ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
-    winner = next(e for e in entries if e["winner"])
-    assert winner["selection"]["rule"] == "candidate"
-    assert winner["selection"]["long_group_indices"] == [0, 7]
-    assert winner["selection"]["far_group_index"] == 0
-    assert winner["implied_scale_spread_log"] < \
-        ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
-    w_meas = winner["measurement"]
-    assert w_meas["corner_substitutions"], w_meas
-    assert w_meas["suspect_outline"] is True
-    w_long = max(w_meas["span_a"], w_meas["span_b"])
-    w_short = min(w_meas["span_a"], w_meas["span_b"])
-    assert 24.0 < w_long < 27.0, w_meas
-    assert 19.0 < w_short < 21.5, w_meas
-    # The attempt's headline measurement is the winner's.
-    assert true_attempt["measurement"]["span_a"] == \
-        w_meas["span_a"]
-    # The laptop's other box is the external keyboard's, and
-    # there the containment rule is what stands between the
-    # arbitration and a false consensus: every non-incumbent
-    # candidate is a sub-region of the board's own outline and
-    # is excluded, so the attempt falls back to the incumbent
-    # and its truncation block, exactly as before iteration 23.
-    other_attempt = next(
-        attempt for attempt in laptop["outline"]["attempts"]
-        if attempt["box_candidate"] != true_box["index"])
-    assert "truncated" in other_attempt["reason"]
-    for entry in other_attempt["candidates"][1:]:
-        assert entry["incumbent_coverage"] >= \
-            ar.OUTLINE_CANDIDATE_MAX_INCUMBENT_COVERAGE, entry
-        assert "sub-region" in entry["reason"], entry
-    # The mesh's known diagnostic, firing on the true box.
-    assert true_box["measurement"]["suspect_outline"] is True
-    assert any("suspect outline" in reason
-               for reason in true_box["gate_reasons"])
-    assert all(cand["gate_reasons"] for cand in laptop["candidates"])
-
-    keyboard = rows["keyboard"]
-    assert keyboard["route"] == "colour-outline"
-    assert keyboard["outline"]["used_candidate"] is not None
-    # Iteration 23: the keyboard's contributing attempt is won
-    # by its incumbent outline, as before -- the arbitration
-    # does not move the keyboard's measurement (its interior
-    # candidates are sub-regions of the board and excluded).
-    used_attempt = next(
-        attempt for attempt in keyboard["outline"]["attempts"]
-        if attempt["box_candidate"]
-        == keyboard["outline"]["used_candidate"])
-    used_winner = next(e for e in used_attempt["candidates"]
-                       if e["winner"])
-    assert used_winner["index"] == 0
-    assert used_winner["selection"]["rule"] == "incumbent"
-    # The keyboard's full-frame second candidate reaches a
-    # corner with no finite pixel inside the hole-tolerant
-    # search radius, and the attempt records that reason.
-    assert any("bilinear neighbour" in (attempt.get("reason") or "")
-               for attempt in keyboard["outline"]["attempts"])
-    assert len(auto["observations"]) == 1
-    obs = auto["observations"][0]
-    assert "K950" in obs["name"] and obs["dimension"] == "depth"
-    median = keyboard["lookups"]["depth"]["distribution"]["median_m"]
-    implied = median / obs["relative_span"]
-    # Measured: implied 0.01261 against the trajectory
-    # reference -- about +10 percent, and on its own it is one
-    # ruler short of a solve either way.
-    assert 0.04 < implied / reference - 1.0 < 0.17
     assert report["accepted"] is False
     assert report["rulers_used"] == []
+    assert any("only 1 usable ruler" in reason
+               for reason in report["reasons"])
+
+    auto = report["auto"]
+    assert auto["multiframe"] is True
+    spread = ["frame_000001.jpg", "frame_000121.jpg",
+              "frame_000241.jpg", "frame_000246.jpg",
+              "frame_000361.jpg", "frame_000481.jpg"]
+    assert report["detection"]["frames"] == spread
+    table = {row["frame"]: row for row in auto["frames"]}
+    assert sorted(table) == spread
+
+    # The laptop contributes on no frame: status and route are
+    # the same everywhere, and no frame row carries a laptop
+    # observation.
+    for row in table.values():
+        laptop = row["objects"]["laptop"]
+        assert laptop["status"] == "no usable candidate box"
+        assert laptop["route"] is None
+        assert laptop["observations"] == []
+
+    # Frames 241 and 246: the outline arbitration finds the
+    # deck (the iteration-23 winner), and the winner is blocked
+    # by the suspect diagnostic at the same ratio from both
+    # viewpoints -- a property of the reconstruction.
+    for frame_name in ("frame_000241.jpg", "frame_000246.jpg"):
+        laptop = table[frame_name]["objects"]["laptop"]
+        winners = [attempt["winner"]
+                   for attempt in laptop["outline_attempts"]
+                   if attempt["winner"] is not None]
+        assert winners, laptop
+        winner = max(
+            winners,
+            key=lambda w: w["spans_long_short"][0])
+        long_span, short_span = winner["spans_long_short"]
+        assert 24.0 < long_span < 27.0, winner
+        assert 19.0 < short_span < 21.5, winner
+        assert winner["spread_log"] < \
+            ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
+        assert winner["suspect_outline"] is True
+        assert 0.05 < winner["plane_residual_rel"] < 0.075
+        assert winner["corner_substitutions"] >= 1
+    # Frame 246's true box still reads the merged region on the
+    # box route and trips the same diagnostic there.
+    laptop246 = table["frame_000246.jpg"]["objects"]["laptop"]
+    true_box = max(
+        laptop246["boxes"],
+        key=lambda c: _box_iou(c["box_image"], LAPTOP_GT_BOX_246))
+    assert _box_iou(true_box["box_image"],
+                    LAPTOP_GT_BOX_246) >= 0.7
+    assert true_box["measurement"]["suspect_outline"] is True
+    assert true_box["usable"] is False
+
+    # The pool holds exactly one ruler group: the keyboard's
+    # depth, contributed by all six frames, combined by median
+    # span.  Frame 481's wild repeat (span 21.471, implied -45
+    # percent) is recorded in the group and does not move the
+    # median.
+    assert len(auto["ruler_groups"]) == 1
+    group = auto["ruler_groups"][0]
+    assert "K950" in group["object"]
+    assert group["dimension"] == "depth"
+    assert group["frames"] == spread
+    assert max(group["spans"]) > 20.0
+    assert 10.4 < group["median_span"] < 11.0
+    median = group["distribution"]["median_m"]
+    implied = median / group["median_span"]
+    # Measured: implied about +10 percent against the
+    # trajectory reference, as on the single frame -- and on
+    # its own it is one ruler short of a solve either way.
+    assert 0.04 < implied / reference - 1.0 < 0.17
+    assert len(auto["observations"]) == 1
+    assert "multi-frame median" in auto["observations"][0]["name"]
+    assert len(report["measurements"]) == 1
+    assert report["measurements"][0]["outline"].startswith(
+        "multi-frame median")
 
 
 # ---------------------------------------------------------------------------
@@ -768,6 +778,30 @@ def test_workflow_auto_spec_rejects_ply_points(tmp_path):
                          encoding="utf-8")
     with pytest.raises(ValueError, match="point_map or mesh_render"):
         ar.load_ruler_spec(str(spec_path))
+
+
+def test_workflow_auto_spec_frame_spread_options(tmp_path):
+    # Iteration 24: the multi-frame options load when well
+    # formed and are rejected when not.
+    spec = _auto_spec(tmp_path)
+    spec["auto"].update({"frames": ["frame_000001.jpg"],
+                         "frame_spread_every": 24,
+                         "frame_spread_max": 6,
+                         "image_dir": "/tmp/frames"})
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    loaded = ar.load_ruler_spec(str(spec_path))
+    assert loaded["auto"]["frame_spread_max"] == 6
+    for bad in ({"frames": "frame_000001.jpg"}, {"frames": []},
+                {"frames": ["frame_000001.jpg", 3]},
+                {"frame_spread_every": 0},
+                {"frame_spread_max": True},
+                {"image_dir": 7}):
+        spec = _auto_spec(tmp_path)
+        spec["auto"].update(bad)
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        with pytest.raises(ValueError):
+            ar.load_ruler_spec(str(spec_path))
 
 
 def test_workflow_auto_spec_rejects_bad_extent(tmp_path):
