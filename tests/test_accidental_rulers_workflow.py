@@ -1208,6 +1208,298 @@ def test_live_outline_strip_diagnosis_mesh(tmp_path, monkeypatch):
     for (_d1, m1), (_d2, m2) in zip(p241["far"], p246["far"]):
         assert abs(m1 - m2) < 0.25, (m1, m2)
 
+
+
+# ---------------------------------------------------------------------------
+# Iteration 28: the far end edge is already on the image
+# boundary (diagnosis only, no library change).
+#
+# Iteration 27 closed the point-map side (the deck's far
+# boundary is not a surface event there) and named the
+# colour image as the remaining route: the boundary exists
+# in the photograph as the hinge line, but iteration 23
+# recorded that the deck's far edge has no LSD segment
+# group on its own line.  The proposed build was an
+# end-edge relocation driven by an image gradient-ridge
+# scan: scan outward from the winner outline's far end
+# edge along its normal, and relocate the edge to a ridge
+# at a positive offset.  Measured on frames 246 and 241,
+# there is no such ridge:
+#
+# * The winner's far end edge already sits on the deck's
+#   visible far boundary (the base's aluminium side
+#   against the dark desk mat): the mean Sobel gradient
+#   magnitude along the edge is 29.4 / 29.7 (frames 246 /
+#   241) at offset 0, against a background of 4 to 14
+#   everywhere else in the -10..+50 px window, and the
+#   two-sided intensity step across it is 0.36, against
+#   at most 0.11 at any offset from +4 on.  At +25 px --
+#   where iteration 26's point-map shift recovers span --
+#   both statistics read pure background (gradient about
+#   9.5, step about 0.00 to 0.02), on the full edge and in
+#   each of its thirds (third peaks at offset 0: 31.8 /
+#   22.6 / 33.7 on frame 246).  The only other feature in
+#   the window is a rise at +42..+50 in the middle third
+#   only (gradient about 23): a cable on the desk behind
+#   the laptop, beyond the hole-band limit iteration 26
+#   measured, spanning a third of the edge.
+# * The controls behave as controls should.  The winner's
+#   near end edge carries only its own soft boundary
+#   (gradient at most 11.4 anywhere in the window, step at
+#   most 0.28 at +3..+5 px) -- no ridge at a positive
+#   offset.  An interior line through the deck (the far
+#   edge shifted to the quad's centroid) reads diffuse
+#   texture: gradient at most 14.2 with no sharp peak,
+#   step at most 0.14.  And the hand outline's far edge
+#   -- the control that was expected to sit on the ridge
+#   -- sits on no ridge at all (gradient 6.3 at its own
+#   position): relative to the winner's far line its
+#   corners lie at +18.3 and -26.6 px, so the hand line
+#   is rotated about 6 degrees against the winner's and
+#   crosses it; it was picked on the rendered point map,
+#   where the surface the mesh renders extends past the
+#   image silhouette, and it does not follow the image
+#   boundary.
+#
+# So the winner's far edge is not inset from any image
+# line: it is on the only boundary the colour image has
+# there, and what iteration 26's +25 px shift recovers in
+# the point map is surface beyond that boundary, which no
+# image criterion can locate.  A relocation rule keyed to
+# a strong ridge at a positive offset would fire nowhere
+# on these frames; the brief's stop rule (no separating
+# criterion, no build) applies.  The scan helpers are
+# test-local, as iterations 26 and 27's were; the scan
+# itself runs in the detector environment (the only place
+# with an image library), driven by a small program this
+# test writes and executes there.  No library code
+# changed in iteration 28.
+# ---------------------------------------------------------------------------
+
+_RIDGE_SCANNER = r'''
+import json
+import sys
+
+import cv2
+import numpy as np
+
+
+def scan(gray, mag, a, b, centroid, t0, t1, count):
+    a = np.array(a, dtype=float)
+    b = np.array(b, dtype=float)
+    d = b - a
+    dn = d / np.linalg.norm(d)
+    n = np.array([-dn[1], dn[0]])
+    if np.dot(n, (a + b) / 2.0
+              - np.array(centroid, dtype=float)) < 0:
+        n = -n
+    ts = np.linspace(t0, t1, count)
+    base = a[None, :] + ts[:, None] * d[None, :]
+
+    def sample(img, pts):
+        xs = pts[:, 0].astype(np.float32).reshape(1, -1)
+        ys = pts[:, 1].astype(np.float32).reshape(1, -1)
+        return cv2.remap(img, xs, ys, cv2.INTER_LINEAR,
+                         borderMode=cv2.BORDER_REPLICATE).ravel()
+
+    grad, step = [], []
+    for off in range(-10, 51):
+        line = base + n * off
+        grad.append(float(np.mean(sample(mag, line))))
+        inner = np.mean([sample(gray, base + n * (off - k))
+                         for k in (2, 3, 4, 5, 6)], axis=0)
+        outer = np.mean([sample(gray, base + n * (off + k))
+                         for k in (2, 3, 4, 5, 6)], axis=0)
+        mi, mo = float(np.mean(inner)), float(np.mean(outer))
+        step.append(abs(mi - mo) / max(1.0, 0.5 * (mi + mo)))
+    return {"grad": grad, "step": step}
+
+
+def main():
+    with open(sys.argv[1]) as fh:
+        req = json.load(fh)
+    img = cv2.imread(req["image"])
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy) / 8.0
+    out = {}
+    for name, edge in req["edges"].items():
+        out[name] = scan(gray, mag, edge["a"], edge["b"],
+                         edge["centroid"], edge["t0"], edge["t1"],
+                         edge["count"])
+    with open(sys.argv[2], "w") as fh:
+        json.dump(out, fh)
+
+
+main()
+'''
+
+
+def _ridge_profiles(tmp_path, python, image, edges):
+    """Run the test-local ridge scanner in the detector
+    environment.  ``edges`` maps a name to (a, b, centroid,
+    t0, t1, count); returns {name: {"grad": [...], "step":
+    [...]}} indexed by offset + 10 (offset -10 first)."""
+    import subprocess
+    scanner = tmp_path / "ridge_scanner.py"
+    scanner.write_text(_RIDGE_SCANNER, encoding="utf-8")
+    req_path = tmp_path / "ridge_request.json"
+    out_path = tmp_path / "ridge_profiles.json"
+    req_path.write_text(json.dumps({
+        "image": image,
+        "edges": {name: {"a": a, "b": b, "centroid": c,
+                         "t0": t0, "t1": t1, "count": n}
+                  for name, (a, b, c, t0, t1, n) in edges.items()},
+    }), encoding="utf-8")
+    subprocess.run([python, str(scanner), str(req_path),
+                    str(out_path)], check=True,
+                   capture_output=True, text=True, timeout=600)
+    return json.loads(out_path.read_text(encoding="utf-8"))
+
+
+def _edge_entry(quad, i0, i1, t0=0.08, t1=0.92, count=160):
+    a = [float(v) for v in quad[i0]]
+    b = [float(v) for v in quad[i1]]
+    cen = np.mean(np.array(quad, dtype=float), axis=0)
+    return (a, b, [float(cen[0]), float(cen[1])], t0, t1, count)
+
+
+def _third_entry(quad, i0, i1, t0, t1):
+    a = np.array(quad[i0], dtype=float)
+    b = np.array(quad[i1], dtype=float)
+    cen = np.mean(np.array(quad, dtype=float), axis=0)
+    p = a + t0 * (b - a)
+    q = a + t1 * (b - a)
+    return ([float(p[0]), float(p[1])], [float(q[0]), float(q[1])],
+            [float(cen[0]), float(cen[1])], 0.0, 1.0, 60)
+
+
+def test_live_outline_ridge_diagnosis_mesh(tmp_path, monkeypatch):
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(PIPELINE_PLY) or not os.path.exists(
+            os.path.join(PIPELINE_SPARSE, "cameras.bin")):
+        pytest.skip("lidar-desk pipeline output not present on this machine")
+    detector_python = os.path.join(DETECT_DIR, "bin", "python")
+    if not os.path.isfile(detector_python):
+        pytest.skip("detector environment not present on this machine")
+    monkeypatch.setenv("ACCIDENTAL_RULERS_DETECT_DIR", DETECT_DIR)
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
+
+    objects = [
+        {"label": "laptop",
+         "object": "MacBook Pro 14-inch (real scene)",
+         "dimensions": [
+             {"dimension": "width", "extent": "long",
+              "lookup": {"known_size_m": 0.3127}},
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"known_size_m": 0.2212}}]},
+        {"label": "keyboard",
+         "object": "Logitech Signature Slim K950 (real scene)",
+         "dimensions": [
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"known_size_m": 0.1348}}]},
+    ]
+    at = 10  # profiles are indexed by offset + 10
+
+    def window(profile, lo, hi):
+        return profile[lo + at:hi + at + 1]
+
+    for frame in ("frame_000246.jpg", "frame_000241.jpg"):
+        point_map, _render = ar.render_mesh_point_map(
+            PIPELINE_PLY, PIPELINE_SPARSE, frame)
+        image = os.path.join(CAPTURE_DIR, "rgb", frame)
+        det = ar.detect_rulers(image, ["laptop", "keyboard"])
+        assert det["available"], det.get("reason")
+        rep = ar.auto_solve_rulers(
+            point_map, det, objects, offline=True,
+            evidence_store=str(tmp_path / "evidence"))
+        row = next(r for r in rep["objects"] if r["label"] == "laptop")
+        winner = None
+        for attempt in (row["outline"] or {}).get("attempts", []):
+            for cand in attempt.get("candidates", []):
+                if cand.get("winner"):
+                    winner = cand
+        assert winner is not None, row
+        quad = winner["quad_image"]
+        edges = {
+            "far": _edge_entry(quad, 2, 3),
+            "near": _edge_entry(quad, 0, 1),
+            "far_third0": _third_entry(quad, 2, 3, 0.02, 0.35),
+            "far_third1": _third_entry(quad, 2, 3, 0.35, 0.68),
+            "far_third2": _third_entry(quad, 2, 3, 0.68, 0.98),
+        }
+        if frame == "frame_000246.jpg":
+            img_w, img_h = (float(v) for v in det["image_size"])
+            hand = [[x * img_w / point_map.shape[1],
+                     y * img_h / point_map.shape[0]]
+                    for x, y in QUAD]
+            edges["hand_far"] = _edge_entry(hand, 1, 2)
+            cen = np.mean(np.array(quad, dtype=float), axis=0)
+            a = np.array(quad[2], dtype=float)
+            b = np.array(quad[3], dtype=float)
+            shift = cen - (a + b) / 2.0
+            ia, ib = a + shift, b + shift
+            edges["interior"] = (
+                [float(ia[0]), float(ia[1])],
+                [float(ib[0]), float(ib[1])],
+                [float(cen[0] + shift[0]), float(cen[1] + shift[1])],
+                0.08, 0.92, 160)
+            # The hand far line crosses the winner far line:
+            # its corners' outward offsets from the winner's
+            # line straddle zero (+18.3 / -26.6 measured), so
+            # the hand edge is not an outward shift of the
+            # winner's and cannot be its relocation target.
+            d = b - a
+            dn = d / np.linalg.norm(d)
+            n = np.array([-dn[1], dn[0]])
+            if np.dot(n, (a + b) / 2.0 - cen) < 0:
+                n = -n
+            offs = [float(np.dot(np.array(hand[i], dtype=float) - a, n))
+                    for i in (1, 2)]
+            assert max(offs) > 10.0, offs
+            assert min(offs) < -10.0, offs
+        prof = _ridge_profiles(tmp_path, detector_python, image, edges)
+
+        far_g = prof["far"]["grad"]
+        far_s = prof["far"]["step"]
+        # The far edge already sits on the boundary: a sharp
+        # gradient peak and the window's only strong step,
+        # both at offset 0 (measured 29.4 / 29.7 and 0.36).
+        assert far_g[at] >= 25.0, (frame, far_g[at])
+        assert far_s[at] >= 0.30, (frame, far_s[at])
+        # Nothing at a positive offset is a ridge: the
+        # gradient falls to background and the step vanishes
+        # (+25 px, where the point-map shift recovers span,
+        # included).
+        assert max(window(far_g, 8, 40)) <= 0.55 * far_g[at], frame
+        assert max(window(far_g, 20, 30)) <= 0.55 * far_g[at], frame
+        assert max(window(far_s, 8, 40)) <= 0.15, frame
+        # The same holds per third of the edge, so no
+        # partial ridge is hiding in the full-edge average
+        # (third peaks at offset 0 measured 22.6 to 33.8).
+        for third in ("far_third0", "far_third1", "far_third2"):
+            tg = prof[third]["grad"]
+            assert tg[at] >= 20.0, (frame, third, tg[at])
+            assert max(window(tg, 20, 30)) <= 0.60 * tg[at], (
+                frame, third)
+        # The near edge control: no comparable ridge
+        # anywhere in its window (gradient at most 11.4
+        # measured, its own soft boundary at +3..+5 px).
+        near_g = prof["near"]["grad"]
+        assert max(near_g) <= 15.0, (frame, max(near_g))
+        assert max(window(near_g, 8, 40)) <= 12.0, frame
+        if frame == "frame_000246.jpg":
+            # The hand far edge sits on no ridge (6.3 at its
+            # own position measured).
+            assert prof["hand_far"]["grad"][at] <= 10.0
+            # The interior control: diffuse texture only.
+            assert max(prof["interior"]["grad"]) <= 20.0
+            assert max(prof["interior"]["step"]) <= 0.20
+
+
 # ---------------------------------------------------------------------------
 # Iteration 17: "auto" specification validation (offline -- these
 # tests only load specifications; the automatic run itself is
