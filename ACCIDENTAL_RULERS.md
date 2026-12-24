@@ -3073,3 +3073,129 @@ at +6.04 percent, the hand-picked packaged workflow
 remains the more accurate route on this reconstruction,
 frame 420 still defeats detection, and the pooled 355 ml
 can still rests on one source.
+
+## The far end edge has no surface break to read (iteration 27)
+
+Iteration 26 closed by naming the far end edge's placement
+as the next lever and asking what in the point map marks
+the deck's far edge. This iteration ran that diagnosis --
+an end-edge extension driven by surface continuation was
+the proposed build -- and the answer is that nothing in
+the point map marks it, by any of the strip statistics
+measured. The iteration stops at the diagnosis, by its
+own stop rule: the statistic does not separate an inset
+end edge from a true one. No library code changed.
+
+### The proposed statistic, and the control that decides it
+
+The proposal: for each end edge of the winner outline,
+fit a local surface to the interior band just inside the
+edge, extrapolate it across the strip just outside, and
+extend the edge while the strip continues the surface
+(finite-sample density present, residuals at the interior
+level). The deck's far edge should continue (the winner's
+edge is inset by about 25 px of deck); the near edge,
+correctly placed, should refuse (its strip is the
+neighbouring surface).
+
+Three forms of the statistic were measured on the
+rendered point maps of frames 241 and 246, against the
+winner outlines the automatic path selects there (long
+spans 25.425 / 25.384):
+
+- A single plane over the whole interior band (25 px
+  deep): both edges' strips depart from it immediately --
+  the near strips' median residuals run -0.54, -0.83,
+  -1.03 units across the 0-12, 12-25, 25-40 px bands, the
+  far strips' +0.64, +1.06, +1.55 (frame 246; frame 241
+  the same). The deck's warp is several units against any
+  one plane (iteration 26), so a plane is the wrong local
+  model; this form separates nothing.
+- Per-bin local planes (the edge split in eight along its
+  length, a plane per bin): the interior profile is flat
+  (median residuals within 0.08), but the outside
+  profiles are smooth ramps on both edges, and the hand
+  outline's near edge -- a true edge, desk beyond it --
+  produces the same kind of smooth ramp (-0.20 to -0.99).
+  A smooth departure is what any two distinct planes do;
+  it does not certify the same surface.
+- Trend extrapolation: a quadratic height field fitted
+  over the interior band (residual scale about 0.27
+  units), extrapolated across the strip; the strip's
+  median departure from that extrapolation is the
+  statistic. This is the faithful form of "the surface
+  continues", and the control decides it: on frame 246
+  the hand outline's far edge is the deck's true edge,
+  about 25 px outside the winner's, so the two edges'
+  strips sample the same physical region's two sides.
+
+| strip band (px) | winner far (inset) | hand far (true) | winner near | hand near (true) |
+|---|---|---|---|---|
+| 0-5 | +0.48 | +0.48 | -0.54 | -0.52 |
+| 5-10 | +0.65 | +0.61 | -0.75 | -0.70 |
+| 10-15 | +0.86 | +0.79 | -0.93 | -0.89 |
+| 15-20 | +1.04 | +0.96 | -1.09 | -1.08 |
+| 20-25 | +1.22 | +1.14 | -1.25 | -1.29 |
+| 25-30 | +1.40 | +1.31 | -1.48 | -1.60 |
+| 30-35 | +1.59 | +1.50 | -1.86 | -2.33 |
+| 35-40 | +1.78 | +1.69 | -2.20 | -3.38 |
+| 40-45 | +1.99 | +1.88 | -2.83 | -4.37 |
+
+(Median departure in mesh units from the interior band's
+extrapolated quadratic trend, frame 246. Frame 241's
+winner profiles match frame 246's to within 0.01 on the
+far edge and 0.36 on the near.)
+
+The inset far edge and the true far edge read the same
+profile to within 0.11 units in every band, densities
+alike (0.55 to 0.77 across the winner's bands, no
+collapse anywhere within 45 px; the hand edge's first
+band dips to 0.35, its remaining bands read 0.48 to
+0.77); the two near edges likewise share a profile. The reason
+is the reconstruction: the mesh renders deck and hinge
+as one continuous warped surface, so the surface rises
+smoothly through the winner's edge and through the true
+edge alike. The deck's far boundary is a feature of the
+colour image (the hinge line the hand outline was picked
+on); in the point map it is not a surface event -- no
+break, no density cliff, no trend change at either edge.
+An extension rule driven by surface continuation would
+therefore extend nothing on this mesh: it refuses the
+near edge, correctly, and the far edge with it, because
+by every strip statistic measured the far edge's strip
+departs from the deck's local trend exactly as a true
+edge's strip does.
+
+### What this does and does not change
+
+Iteration 26's perturbation facts stand untouched: the
++25 px outward shift of the winner's far edge recovers
+about 1.35 units of long span and tightens the spread,
+and the near edge's shift degrades both. What this
+iteration rules out is the local-continuation
+explanation of that recovery: the strip the shift adds
+is not deck surface continuing the local trend (it
+departs from the trend by +0.5 units within 5 px, like
+the true edge's strip); the recovery runs through the
+footprint's own global fit and on-plane selection over
+the enlarged region, whose tolerance is loose against
+the whole deck's warp in a way no 25 px band's local
+model is. A gated test pins the strip profiles on frames
+246 and 241 so the attribution is not re-litigated.
+
+What remains open, plainly: the far end edge's placement
+is not recoverable from the point map's local surface
+behaviour on this reconstruction. A future route would
+have to work from the colour image (where the boundary
+exists) or from a criterion referenced to the footprint's
+global fit rather than the local band -- and iteration
+26's near-edge perturbation is the standing warning for
+the second kind: a shift chosen by the measurement's own
+response has no surface signal to stop it at the true
+edge on the near side. Everything else from iterations
+25 and 26 stands: the automatic mesh solve is accepted
+at +6.04 percent with the keyboard's +9.8 percent
+systematic its larger term, the hand-picked packaged
+workflow remains the more accurate route on this
+reconstruction, frame 420 still defeats detection, and
+the pooled 355 ml can still rests on one source.
