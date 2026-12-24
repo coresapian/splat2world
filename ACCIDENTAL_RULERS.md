@@ -3199,3 +3199,119 @@ systematic its larger term, the hand-picked packaged
 workflow remains the more accurate route on this
 reconstruction, frame 420 still defeats detection, and
 the pooled 355 ml can still rests on one source.
+
+## The far end edge is already on the image boundary (iteration 28)
+
+Iteration 27 closed the point-map side of the far end
+edge's placement and named the colour image as the
+remaining route: the deck's far boundary exists in the
+photograph, but iteration 23 recorded that it has no LSD
+segment group on its own line, so the selection never
+sees it as an edge.  The proposed build was an end-edge
+relocation driven by an image gradient-ridge scan: scan
+outward from the winner outline's far end edge along its
+normal, profile the boundary strength, and relocate the
+edge to a ridge at a positive offset.  Measured on frames
+246 and 241, there is no such ridge: the winner's far
+edge already sits on the boundary, and the scan's stop
+rule (no separating criterion, no build) applies.  No
+library code changed.
+
+### The scan and its controls
+
+For each end edge, offsets from -10 to +50 px along the
+edge's outward normal; at each offset, two statistics
+along the line parallel to the edge (inset 8 percent at
+each end): the mean Sobel gradient magnitude on the line,
+and a two-sided intensity step (the absolute difference
+of the mean intensities in the bands 2-6 px inside and
+2-6 px outside the line, divided by their mean).  The
+winner outlines are the automatic path's own selections
+on the two frames (long spans 25.38 / 25.43 units, as
+iterations 23-27 measured them).  Controls: the winner's
+near end edge, scanned the same way; an interior line
+(the far edge shifted to the quad's centroid) on frame
+246; and the hand outline's far edge on frame 246, the
+control the proposal expected to sit on the ridge.
+
+### What the profiles show
+
+The winner's far end edge, both frames (gradient at
+offset 0, background elsewhere in the window 4 to 14):
+
+| offset (px) | -4 | -2 | 0 | +2 | +10 | +25 | +40 | +50 |
+|---|---|---|---|---|---|---|---|---|
+| gradient, frame 246 | 2.1 | 6.6 | **29.4** | 10.4 | 8.1 | 9.5 | 12.4 | 12.1 |
+| gradient, frame 241 | 2.2 | 6.9 | **29.7** | 9.7 | 8.6 | 8.8 | 12.7 | 12.0 |
+| step, frame 246 | 0.17 | 0.33 | **0.36** | 0.28 | 0.09 | 0.01 | 0.05 | 0.00 |
+| step, frame 241 | 0.18 | 0.33 | **0.36** | 0.28 | 0.09 | 0.01 | 0.06 | 0.01 |
+
+The edge sits on the deck's visible far boundary -- the
+base's aluminium side against the dark desk mat -- with
+the window's only sharp gradient peak and its only
+strong intensity step, both at offset 0.  From +4 px on,
+the step is at most 0.11 and the gradient is background;
+at +25 px, where iteration 26's point-map shift recovers
+span, both statistics read background (gradient about
+9, step about 0.00 to 0.02).  Per third of the edge the
+same holds (peaks at offset 0 of 31.8 / 22.6 / 33.7 on
+frame 246, 31.4 / 23.1 / 33.8 on frame 241; at +20 to
++30 px every third reads background), so no partial
+ridge hides in the full-edge average.  The only other
+feature in the window is a rise at +42 to +50 px in the
+middle third only (gradient about 23) -- a cable lying
+on the desk behind the laptop, beyond the hole-band
+limit iteration 26 measured, spanning a third of the
+edge; no edge criterion could use it.
+
+The controls:
+
+- The winner's near end edge carries only its own soft
+  boundary (gradient at most 10.1 / 11.4 anywhere in the
+  window, step at most 0.26 / 0.28 peaking at +3 to
+  +5 px) -- no ridge at a positive offset, and nothing
+  comparable to the far edge's peak.
+- The interior line reads diffuse deck texture:
+  gradient at most 14.2 with no sharp peak, step at
+  most 0.14.
+- The hand outline's far edge sits on no ridge at all:
+  gradient 6.3 at its own position, step 0.07.  Relative
+  to the winner's far line, its corners lie at +18.3 and
+  -26.6 px -- the hand line is rotated about 6 degrees
+  against the winner's and crosses it, so it is not an
+  outward shift of the winner's edge and cannot serve as
+  the relocation target the proposal imagined.  It was
+  picked on the rendered point map (iteration 6), where
+  the surface the mesh renders extends past the image
+  silhouette; it does not follow the image boundary.
+
+### What this closes
+
+The far end edge's placement is now closed from every
+side the project has approached it.  The long-edge line
+is not the term (iteration 26); the point map carries
+no surface break at the deck's far edge (iteration 27);
+and the colour image has no boundary beyond the one the
+winner's edge already sits on (this iteration).  What
+iteration 26's +25 px shift recovers is surface the
+mesh renders past the image silhouette of the base --
+real surface in the point map, bounded by the far-edge
+hole band, but marked by no line in the photograph, so
+no image-driven relocation can find where it ends.  A
+relocation rule keyed to a strong ridge at a positive
+offset would fire nowhere on these frames; keyed to the
+ridge at offset 0, it would move nothing.  The automatic
+width shortfall on this mesh therefore stands where
+iterations 25-27 left it: the expand term the hand route
+alone can afford, the rendered surface past the
+silhouette, and the keyboard's +9.8 percent systematic
+as the solve's larger term.  A gated test pins the scan
+profiles on both frames so the attribution is not
+re-litigated.
+
+Everything else stands as at iteration 27: the
+automatic mesh solve is accepted at +6.04 percent, the
+hand-picked packaged workflow remains the more accurate
+route on this reconstruction, frame 420 still defeats
+detection, and the pooled 355 ml can still rests on one
+source.
