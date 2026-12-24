@@ -1594,6 +1594,194 @@ def test_multiframe_unavailable_frame_is_recorded_not_fatal():
 
 
 
+# ---------------------------------------------------------------------------
+# Iteration 25: the suspect override on the colour-outline
+# route.  The fixture is a panel whose surface carries a
+# smooth bump (the pipeline mesh's lumpiness, in miniature):
+# both footprint routes trip the suspect diagnostic at a
+# residual ratio of about 0.057 while their spans stay
+# accurate and self-consistent, so the ONLY gate between the
+# panel and a solve is the suspect flag.  detect_outline is
+# stubbed to the panel's true corners -- the stub stands in
+# for the detector environment so the pooling rule can be
+# unit-tested offline; the live gated tests exercise the real
+# outline path unmocked.
+# ---------------------------------------------------------------------------
+
+def _lumpy_panel_map(seed=0, amp=0.045):
+    """_synthetic_rectangle_map with a smooth surface bump.
+
+    The bump follows the fixture's own plane coordinates (zero
+    at the edges, ``amp`` at the centre, displaced along the
+    plane normal, object points only), so the footprint spans
+    survive while the plane residual ratio rises to about
+    0.057 -- the pipeline mesh's reading.
+    """
+    point_map, corners, width, depth = _synthetic_rectangle_map(
+        True, seed=seed)
+    th_y, th_x = np.radians(20), np.radians(28)
+    rot_y = np.array([[np.cos(th_y), 0, np.sin(th_y)], [0, 1, 0],
+                      [-np.sin(th_y), 0, np.cos(th_y)]])
+    rot_x = np.array([[1, 0, 0], [0, np.cos(th_x), -np.sin(th_x)],
+                      [0, np.sin(th_x), np.cos(th_x)]])
+    rot = rot_y @ rot_x
+    axis_u = rot @ np.array([1.0, 0, 0])
+    axis_v = rot @ np.array([0, 1.0, 0])
+    normal = rot @ np.array([0, 0, 1.0])
+    centre = np.array([0.0, 0.02, 0.85])
+    rel = point_map - centre
+    pu, pv = rel @ axis_u, rel @ axis_v
+    on_obj = np.abs(rel @ normal) < 0.15
+    bump = amp * np.sin(np.pi * np.clip(pu / width + 0.5, 0, 1)) \
+        * np.sin(np.pi * np.clip(pv / depth + 0.5, 0, 1))
+    return (point_map + np.where(on_obj[..., None],
+                                 normal * bump[..., None], 0.0),
+            corners, width, depth)
+
+
+def _stub_outline(corners):
+    def fake_detect_outline(image_path, box=None, prompt=None):
+        return {"available": True, "found": True,
+                "quad": corners, "truncated": False,
+                "candidates": [{"quad": corners,
+                                "truncated": False,
+                                "selection": {"rule": "incumbent"}}]}
+    return fake_detect_outline
+
+
+def _lumpy_frame(name, seed=0, scale=1.0):
+    point_map, corners, _w, _d = _lumpy_panel_map(seed=seed)
+    detections = {
+        "available": True,
+        "image": "lumpy-frame.jpg",
+        "image_size": [320, 240],
+        "detections": [{
+            "label": "panel",
+            "boxes_xyxy": [_loose_box(corners)],
+            "scores": [0.40],
+        }],
+    }
+    return {"frame": name, "point_map": point_map * scale,
+            "detections": detections}, corners
+
+
+def test_suspect_override_single_frame_still_rejected(monkeypatch):
+    frame, corners = _lumpy_frame("frame_000001.jpg")
+    monkeypatch.setattr(ar, "detect_outline",
+                        _stub_outline(corners))
+    rep = ar.auto_solve_rulers(frame["point_map"],
+                               frame["detections"],
+                               _panel_objects())
+    # Both routes measure the panel; both trip the suspect
+    # flag; the single-frame path has no repeat evidence and
+    # the outcome is the honest rejection it has always been,
+    # with the blocked winner recorded and the reason naming
+    # the missing repeat.
+    assert rep["verdict"] == "rejected"
+    assert rep["observations"] == []
+    row = rep["objects"][0]
+    attempt = row["outline"]["attempts"][0]
+    blocked = attempt["suspect_blocked"]
+    assert blocked["spans"]["width"] == pytest.approx(0.30,
+                                                     rel=0.03)
+    assert blocked["spans"]["depth"] == pytest.approx(0.20,
+                                                     rel=0.04)
+    assert blocked["implied_scale_spread_log"] < 0.05
+    assert blocked["plane_residual_rel"] > ar.SUSPECT_RESIDUAL_REL
+    assert "repeat rule" in attempt["reason"]
+    assert "no repeat evidence" in attempt["reason"]
+    # And through the multi-frame entry point with one frame,
+    # the override evaluation records the refusal.
+    multi = ar.auto_solve_rulers_multiframe([frame],
+                                            _panel_objects())
+    assert multi["verdict"] == "rejected"
+    assert multi["ruler_groups"] == []
+    record = multi["outline_suspect_overrides"][0]
+    assert record["applied"] is False
+    assert "repeats on 1 frame" in record["reason"]
+
+
+def test_suspect_override_repeated_frames_solve(monkeypatch):
+    frames = []
+    corners = None
+    for i, seed in enumerate((0, 1)):
+        frame, corners = _lumpy_frame(f"frame_00000{i + 1}.jpg",
+                                      seed=seed)
+        frames.append(frame)
+    monkeypatch.setattr(ar, "detect_outline",
+                        _stub_outline(corners))
+    rep = ar.auto_solve_rulers_multiframe(frames,
+                                          _panel_objects())
+    record = rep["outline_suspect_overrides"][0]
+    assert record["applied"] is True, record
+    assert record["frames"] == [f["frame"] for f in frames]
+    assert all(v < ar.OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG
+               for v in record["span_agreement_log"].values())
+    groups = {(g["object"], g["dimension"]): g
+              for g in rep["ruler_groups"]}
+    assert set(groups) == {("synthetic panel", "width"),
+                           ("synthetic panel", "depth")}
+    for group in groups.values():
+        override = group["suspect_override"]
+        assert override is not None
+        assert override["frames"] == record["frames"]
+        assert group["routes"] == ["colour-outline"]
+    assert rep["verdict"] == "accepted", rep["solve"]
+    assert rep["solve"]["scale_m_per_unit"] == pytest.approx(
+        1.0, rel=0.04)
+    assert all("suspect outline overridden"
+               in obs["name"] for obs in rep["observations"])
+    # The per-frame table marks the attempts the override used.
+    for row in rep["frames"]:
+        attempts = row["objects"]["panel"]["outline_attempts"]
+        assert any(att.get("suspect_overridden")
+                   for att in attempts)
+
+
+def test_suspect_override_disagreeing_repeats_refused(monkeypatch):
+    frames = []
+    corners = None
+    for name, scale in (("frame_000001.jpg", 1.0),
+                        ("frame_000002.jpg", 1.1)):
+        frame, corners = _lumpy_frame(name, seed=0, scale=scale)
+        frames.append(frame)
+    monkeypatch.setattr(ar, "detect_outline",
+                        _stub_outline(corners))
+    rep = ar.auto_solve_rulers_multiframe(frames,
+                                          _panel_objects())
+    record = rep["outline_suspect_overrides"][0]
+    assert record["applied"] is False
+    assert "repeats disagree" in record["reason"]
+    assert rep["ruler_groups"] == []
+    assert rep["verdict"] == "rejected"
+
+
+def test_suspect_override_inconsistent_winner_refused(monkeypatch):
+    # The depth size is stated at 0.85 of the panel's true
+    # depth, so each frame's winner implies scales spread
+    # about 0.15 in log space: under the iteration-21 ceiling
+    # (the suspect flag is what blocks it in the single-frame
+    # path) but above the override's tighter bound.  Repetition
+    # cannot rescue a winner that does not agree with itself.
+    frames = []
+    corners = None
+    for i, seed in enumerate((0, 1)):
+        frame, corners = _lumpy_frame(f"frame_00000{i + 1}.jpg",
+                                      seed=seed)
+        frames.append(frame)
+    monkeypatch.setattr(ar, "detect_outline",
+                        _stub_outline(corners))
+    objects = _panel_objects()
+    objects[0]["dimensions"][1]["lookup"] = {
+        "known_size_m": 0.20 * 0.85, "known_sigma_log": 0.01}
+    rep = ar.auto_solve_rulers_multiframe(frames, objects)
+    record = rep["outline_suspect_overrides"][0]
+    assert record["applied"] is False
+    assert "above the override bound" in record["reason"]
+    assert rep["ruler_groups"] == []
+    assert rep["verdict"] == "rejected"
+
+
 def test_detection_check_failure_expires(monkeypatch, tmp_path):
     # Iteration 17: a failed detector check is cached only for
     # the negative TTL -- a server started before the detector

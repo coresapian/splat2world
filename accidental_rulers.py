@@ -5712,13 +5712,37 @@ def auto_solve_rulers(point_map, detections, objects, *,
                 attempt["implied_scale_spread_log"] = winner.get(
                     "implied_scale_spread_log")
                 meas = winner["measurement"]
+                spread = winner.get("implied_scale_spread_log")
                 if meas["suspect_outline"]:
+                    # Iteration 25: the blocked winner is
+                    # recorded in full under ``suspect_blocked``
+                    # -- the multi-frame pooling
+                    # (auto_solve_rulers_multiframe) is the one
+                    # place that can set this flag aside, under
+                    # the repeat rule stated in its section, and
+                    # it works from this payload.  A single frame
+                    # cannot satisfy that rule, so the
+                    # single-frame outcome here is unchanged:
+                    # the attempt fails, with the reason naming
+                    # the missing repeat evidence.
+                    attempt["suspect_blocked"] = {
+                        "spans": {
+                            obs.dimension: float(obs.relative_span)
+                            for obs in new_obs},
+                        "implied_scale_spread_log": spread,
+                        "plane_residual_rel": meas.get(
+                            "plane_residual_rel"),
+                        "suspect_reason": meas["suspect_reason"],
+                        "box_candidate": cand["index"],
+                    }
                     attempt["reason"] = (
                         "suspect outline: "
-                        + str(meas["suspect_reason"]))
+                        + str(meas["suspect_reason"])
+                        + " (set aside only by the multi-frame "
+                        "repeat rule, iteration 25; one frame "
+                        "carries no repeat evidence)")
                     attempts.append(attempt)
                     continue
-                spread = winner.get("implied_scale_spread_log")
                 if (spread is not None
                         and spread > AUTO_MAX_SELF_DISAGREEMENT_LOG):
                     attempt["reason"] = (
@@ -6019,6 +6043,163 @@ def _representative_measurement(obj_row, route):
     return None
 
 
+# ---------------------------------------------------------------------------
+# The suspect gate on the colour-outline route (iteration 25)
+#
+# Iteration 24 left the pipeline mesh blocked by exactly one
+# gate: the deck's outline winners measure self-consistently
+# (spread 0.118 / 0.121) and repeat across two viewpoints with
+# spans agreeing to about 0.2 percent, but their plane residual
+# ratio reads 0.062 against the suspect threshold 0.04, and the
+# automatic path's quality gate treats the flag as absolute.
+# The hand-picked route never has: it reports the flag and
+# accepts this same mesh at 0.058 (packaged solve -1.49
+# percent).  This iteration settles what the flag may and may
+# not do on the colour-outline route, from the measurements on
+# record (the full table is in ACCIDENTAL_RULERS.md):
+#
+# * Right but flagged: the hand-picked mesh deck (0.058,
+#   accepted at -1.31 / -1.49 percent; the full-run deck at
+#   0.060, accepted on its width rulers) and the mesh outline
+#   winners (0.062, spread 0.12, spans inside the hand case's
+#   spread, repeated twice).  Every right-but-flagged reading
+#   sits at or below 0.062.
+# * Wrong and flagged, where the flag's verdict was the
+#   correct one: the cooler whole front (0.115) and grille
+#   band (0.094) -- mixed-surface fits whose spans are not one
+#   face.
+# * Wrong outline candidates on the mesh photograph: the
+#   hinge-strip deck (0.065, spread 0.186), the interior pair
+#   (0.066, spread 0.132) -- both flagged AND self-inconsistent
+#   past the bound below.
+# * Wrong but NOT flagged: the sliver (0.035, spread 0.548) --
+#   the suspect flag was never the thing that separated it;
+#   self-consistency was.
+# * The box route's merged region (0.041-0.043, spread
+#   0.33-0.34, implied -27 / -48 percent, and it repeats
+#   across frames): repeatability alone rescues nothing, and
+#   iteration 22's settlement stands -- this rule is for the
+#   colour-outline route only, and the box route is untouched.
+#
+# The separating rule the table supports is a conjunction.
+# The suspect flag alone does not block a colour-outline
+# measurement in the multi-frame pool when ALL of these hold:
+#
+# (a) self-consistency: the winner's own dimensions imply
+#     scales spread at most
+#     OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG (0.125) in log
+#     space.  The honest flagged winners sit at 0.118-0.121;
+#     every wrong flagged candidate sits at 0.130 or above
+#     (the keycap sub-rectangle at 0.13, the interior pair at
+#     0.132).  The gap is narrow and the docs say so; that is
+#     why (a) never acts alone.
+# (b) repetition: the same object, measured by the same route,
+#     on at least OUTLINE_SUSPECT_OVERRIDE_MIN_FRAMES (2)
+#     independent frames, with every dimension's spans
+#     agreeing within OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG
+#     (0.03) in log space.  The deck winners repeat at 0.002.
+#     A single frame can never satisfy this, so every
+#     single-frame behaviour -- the LiDAR proof frames, frame
+#     420 -- is unchanged by construction.
+# (c) the solver still arbitrates: the pooled observations go
+#     through solve_scale with its posterior gate and outlier
+#     rejection exactly as before.
+#
+# The override is evaluated once, at pool level, only for an
+# object that contributed nothing through any gate-passing
+# route (an object already measured cleanly is never
+# re-measured under a relaxed rule).  Every evaluation --
+# applied or refused, with its reason -- is recorded in the
+# report under ``outline_suspect_overrides``, the pooled
+# groups carry the evidence under ``suspect_override``, and
+# the per-frame table marks the attempts it touched.  Nothing
+# about the override is silent.
+# ---------------------------------------------------------------------------
+
+OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG = 0.125
+OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG = 0.03
+OUTLINE_SUSPECT_OVERRIDE_MIN_FRAMES = 2
+
+
+def _suspect_override_evaluation(object_name, label, payloads,
+                                 contributed):
+    """Judge one object's suspect-blocked outline winners.
+
+    ``payloads`` holds one entry per frame (that frame's most
+    self-consistent suspect-blocked winner for the object, as
+    recorded under ``suspect_blocked`` by the single-frame
+    path).  Returns ``(applied, record)``: the record is the
+    report's account of the judgement, applied or refused.
+    """
+    dims = sorted({d for p in payloads for d in p["spans"]})
+    record = {
+        "object": object_name,
+        "label": label,
+        "frames": [p["frame"] for p in payloads],
+        "applied": False,
+        "reason": None,
+        "spans": {dim: [p["spans"][dim] for p in payloads
+                        if dim in p["spans"]] for dim in dims},
+        "span_agreement_log": {},
+        "implied_scale_spread_log": [
+            p["implied_scale_spread_log"] for p in payloads],
+        "plane_residual_rel": [p["plane_residual_rel"]
+                               for p in payloads],
+    }
+    if contributed:
+        record["reason"] = (
+            "the object already contributed through a "
+            "gate-passing route; the override is only for "
+            "objects the automatic path could not measure "
+            "at all")
+        return False, record
+    if len(payloads) < OUTLINE_SUSPECT_OVERRIDE_MIN_FRAMES:
+        record["reason"] = (
+            f"the measurement repeats on {len(payloads)} "
+            f"frame(s); the rule needs at least "
+            f"{OUTLINE_SUSPECT_OVERRIDE_MIN_FRAMES}")
+        return False, record
+    if len({tuple(sorted(p["spans"])) for p in payloads}) != 1:
+        record["reason"] = (
+            "the blocked winners do not carry the same "
+            "dimensions on every frame")
+        return False, record
+    for p in payloads:
+        spread = p["implied_scale_spread_log"]
+        if (spread is not None
+                and spread
+                > OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG):
+            record["reason"] = (
+                f"frame {p['frame']}: the winner's own "
+                f"dimensions spread {spread:.3f} in log "
+                f"space, above the override bound "
+                f"{OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG}")
+            return False, record
+    for dim, spans in record["spans"].items():
+        if len(spans) < OUTLINE_SUSPECT_OVERRIDE_MIN_FRAMES:
+            record["reason"] = (
+                f"dimension {dim} repeats on {len(spans)} "
+                "frame(s) only")
+            return False, record
+        agreement = (max(math.log(s) for s in spans)
+                     - min(math.log(s) for s in spans))
+        record["span_agreement_log"][dim] = agreement
+        if agreement > OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG:
+            record["reason"] = (
+                f"dimension {dim}: the repeats disagree by "
+                f"{agreement:.3f} in log space, above the "
+                f"{OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG} "
+                "band")
+            return False, record
+    record["applied"] = True
+    record["reason"] = (
+        "every condition holds: the winners are "
+        "self-consistent inside the bound, the same "
+        f"dimensions repeat on {len(payloads)} frames, and "
+        "every span agrees inside the band")
+    return True, record
+
+
 def auto_solve_rulers_multiframe(frames, objects, *,
                                  cache_dir: str | None = None,
                                  evidence_store: str | None = None,
@@ -6043,10 +6224,20 @@ def auto_solve_rulers_multiframe(frames, objects, *,
     it judges a single frame's.  The report carries the per-frame
     table, the ruler groups with every frame's span, and the
     combined solve.
+
+    One addition at pool level (iteration 25): an object that
+    contributed nothing, but whose colour-outline winner was
+    blocked by the suspect flag alone on two or more frames, is
+    judged under the repeat rule of the iteration-25 section;
+    a qualifying object's blocked measurements enter the pool
+    as ruler groups with the override evidence attached, and
+    every evaluation is recorded under
+    ``outline_suspect_overrides``.
     """
     table = []
     groups: dict = {}
     group_order: list = []
+    blocked: dict = {}
     for frame in frames:
         name = frame["frame"]
         detections = frame.get("detections") or {}
@@ -6066,6 +6257,30 @@ def auto_solve_rulers_multiframe(frames, objects, *,
                    "verdict": "rejected"}
         table.append(_auto_frame_table_row(
             name, rep, detections, frame.get("render")))
+        for obj_row in rep.get("objects", []):
+            best = None
+            for attempt in (obj_row.get("outline") or {}).get(
+                    "attempts", []):
+                payload = attempt.get("suspect_blocked")
+                if payload is None:
+                    continue
+                entry = {
+                    "frame": name,
+                    "spans": payload["spans"],
+                    "implied_scale_spread_log":
+                        payload["implied_scale_spread_log"],
+                    "plane_residual_rel":
+                        payload["plane_residual_rel"],
+                    "measurement": attempt.get("measurement"),
+                    "lookups": obj_row["lookups"],
+                }
+                if (best is None
+                        or (entry["implied_scale_spread_log"] or 0.0)
+                        < (best["implied_scale_spread_log"] or 0.0)):
+                    best = entry
+            if best is not None:
+                blocked.setdefault(obj_row["object"], []).append(
+                    (obj_row["label"], best))
         rows_by_object = {r["object"]: r
                           for r in rep.get("objects", [])}
         for obs in rep.get("observations", []):
@@ -6103,6 +6318,66 @@ def auto_solve_rulers_multiframe(frames, objects, *,
                     owner, route),
             })
 
+    # Iteration 25: the suspect-override pass.  Objects that
+    # contributed nothing, but whose colour-outline winners
+    # were blocked by the suspect flag alone, are judged under
+    # the repeat rule (see the section above); a qualifying
+    # object's blocked measurements enter the pool as ruler
+    # groups, exactly like gate-passing ones, with the
+    # override evidence attached.
+    override_records = []
+    for object_name, labelled in blocked.items():
+        label = labelled[0][0]
+        payloads = [p for _label, p in labelled]
+        contributed = any(key[0] == object_name for key in groups)
+        applied, record = _suspect_override_evaluation(
+            object_name, label, payloads, contributed)
+        override_records.append(record)
+        if not applied:
+            continue
+        for dim in sorted(record["spans"]):
+            lookup = payloads[0]["lookups"].get(dim) or {}
+            dist = lookup.get("distribution")
+            if dist is None:
+                continue
+            key = (object_name, dim)
+            groups[key] = {
+                "object": object_name,
+                "label": label,
+                "dimension": dim,
+                "distribution": dist,
+                "lookup_status": lookup.get("status"),
+                "entries": [{
+                    "frame": p["frame"],
+                    "relative_span": p["spans"][dim],
+                    "implied_scale": (dist["median_m"]
+                                      / p["spans"][dim]),
+                    "route": "colour-outline",
+                    "measurement": p["measurement"],
+                } for p in payloads],
+                "suspect_override": {
+                    "frames": record["frames"],
+                    "span_agreement_log":
+                        record["span_agreement_log"][dim],
+                    "implied_scale_spread_log":
+                        record["implied_scale_spread_log"],
+                    "plane_residual_rel":
+                        record["plane_residual_rel"],
+                },
+            }
+            group_order.append(key)
+        applied_frames = set(record["frames"])
+        for trow in table:
+            if trow["frame"] not in applied_frames:
+                continue
+            entry = trow["objects"].get(label)
+            if entry is None:
+                continue
+            for att in entry["outline_attempts"]:
+                if (att.get("winner") is not None
+                        and att["winner"]["suspect_outline"]):
+                    att["suspect_overridden"] = True
+
     combined: list[RulerObservation] = []
     group_rows = []
     for key in group_order:
@@ -6113,9 +6388,13 @@ def auto_solve_rulers_multiframe(frames, objects, *,
             group["entries"],
             key=lambda e: abs(e["relative_span"] - median_span))
         implied = [e["implied_scale"] for e in group["entries"]]
+        obs_name = (f"{group['object']} {group['dimension']} "
+                    f"(multi-frame median of {len(spans)} frames)")
+        if group.get("suspect_override"):
+            obs_name += ("; suspect outline overridden under "
+                         "the iteration-25 repeat rule")
         obs = RulerObservation(
-            name=(f"{group['object']} {group['dimension']} "
-                  f"(multi-frame median of {len(spans)} frames)"),
+            name=obs_name,
             query=group["object"],
             dimension=group["dimension"],
             relative_span=median_span,
@@ -6142,6 +6421,7 @@ def auto_solve_rulers_multiframe(frames, objects, *,
             "representative_frame": representative["frame"],
             "representative_measurement":
                 representative["measurement"],
+            "suspect_override": group.get("suspect_override"),
         })
 
     options = {"accept_std_log": 0.05, "outlier_z": 3.0,
@@ -6153,6 +6433,7 @@ def auto_solve_rulers_multiframe(frames, objects, *,
         "available": True,
         "multiframe": True,
         "frames": table,
+        "outline_suspect_overrides": override_records,
         "ruler_groups": group_rows,
         "observations": [
             {"name": obs.name, "dimension": obs.dimension,

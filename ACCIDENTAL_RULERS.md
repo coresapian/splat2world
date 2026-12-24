@@ -2801,3 +2801,149 @@ touching objects still defeat detection. The pooled 355 ml
 can still rests on one source. A stronger reconstruction of
 this scene (or a new capture) is the input that would change
 the mesh numbers; the gates stay as they are.
+
+## The suspect gate on the colour-outline route (iteration 25)
+
+Iteration 24 closed the multi-frame route with the laptop
+blocked by exactly one gate: the suspect-outline diagnostic
+on the deck's outline winners. The asymmetry it exposed is
+real. In the hand-picked route the flag is a report, not a
+gate -- the packaged workflow accepts this same mesh with
+the flag at 0.058 and produces -1.49 percent. In the
+automatic path the quality gate has required not-suspect on
+every route since the gate was built. Iteration 22 settled
+the question for the box route (its merged spans are -27 and
+-48 percent whatever the flag says); this iteration settles
+it for the colour-outline route, from the measurements on
+record.
+
+### The evidence table
+
+Every measurement in this project where the diagnostic
+fired or nearly fired, with what the spans turned out to be
+worth. "Spread" is the implied-scale spread between the
+measurement's own dimensions, in log space, where the
+measurement carries two.
+
+| measurement | route | residual ratio | spread | outcome |
+|---|---|---|---|---|
+| Laptop deck, LiDAR frames 250 / 120 | hand + automatic box | 0.003, clear | 0.01-0.03 | accepted; automatic errors -0.20 / +0.21 percent |
+| Cooler solid frame post | hand footprint | 0.011, clear | -- | solid part; its spans carried the cooler case |
+| Cooler whole front | hand footprint | 0.115, fires | -- | wrong plane (glass front, interior behind); the flag's verdict was correct |
+| Cooler vented grille band | hand footprint | 0.094, fires | -- | mixed surface; the flag's verdict was correct about the fit |
+| 98-frame mesh laptop, hand-picked outline | hand footprint | 0.058, fires | about 0.13 (four rulers, +-7 percent) | accepted, -1.31 percent (test) and -1.49 percent (packaged) |
+| Full-run mesh laptop, hand-picked outline | hand footprint | 0.060, fires (warp also fires) | 0.394 | accepted on the two width rulers alone, -0.52 percent; both depth rulers rejected by the solver as outliers |
+| Mesh laptop, true detector box | automatic box | 0.041-0.043, fires | 0.33-0.34 | wrong: the box region merges the deck with its surroundings (implied -27 / -48 percent); repeats across frames at the same wrong values |
+| Mesh deck outline winner, frames 241 / 246 | automatic outline | 0.0624 / 0.0621, fires | 0.118 / 0.121 | the deck: spans 25.43 / 20.28 and 25.38 / 20.31 against the hand outline's 27.04 / 20.04; repeats agree to 0.0016 (width) and 0.0014 (depth) in log space |
+| Mesh deck, hinge-strip far end | automatic outline | 0.065, fires | 0.186 | wrong: width 12 percent short of the hand span |
+| Mesh interior pair | automatic outline | 0.066, fires | 0.132 | wrong: depth implies +25 percent against the reference |
+| Keycap sub-rectangle (on the keyboard's box, against the laptop's size) | automatic outline | not the blocker | 0.130 | wrong object region; excluded by the iteration-23 containment rule |
+| Mesh sliver (incumbent outline) | automatic outline | 0.035, CLEAR | 0.548 | wrong; the flag never separated it -- self-consistency did |
+| Keyboard, mesh frames | automatic outline | clear | -- (one dimension) | retained on every frame; implied +9.7 percent median -- the reconstruction's systematic, not a flag case |
+
+Three readings:
+
+- The flag alone separates nothing. Right-but-flagged
+  readings reach 0.062; wrong-but-flagged readings start at
+  0.094 in the hand record -- but on the automatic outline
+  route the wrong candidates fire at 0.065-0.066, the same
+  values as the right ones. A higher threshold would be a
+  guess wearing the table's clothes.
+- Self-consistency separates the outline route's cases:
+  the right winners sit at 0.118-0.121, every wrong outline
+  candidate at 0.130 or above. The gap is narrow (0.009 of
+  log space), and this document says so plainly; it is not
+  a margin anyone should lean on alone.
+- Repetition is the second factor, and it is not
+  sufficient either: the box route's merged region repeats
+  across frames at the same wrong values. What repetition
+  certifies is that the measurement is a stable property of
+  the scene as reconstructed, not a one-frame accident of
+  sampling -- which, combined with self-consistency, is
+  exactly what the two deck winners have and every wrong
+  candidate lacks.
+
+### The rule
+
+In the multi-frame pool only, the suspect flag does not
+block a colour-outline measurement when all of these hold:
+
+- (a) the winner's own dimensions imply scales spread at
+  most 0.125 in log space
+  (`OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG`);
+- (b) the same object, measured by the same route, repeats
+  on at least 2 frames
+  (`OUTLINE_SUSPECT_OVERRIDE_MIN_FRAMES`) with every
+  dimension's spans agreeing within 0.03 in log space
+  (`OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG`; the deck
+  winners repeat at 0.0016);
+- (c) the pooled observations go through the solver's
+  posterior gate and outlier rejection exactly as before.
+
+The override is judged once, at pool level, and only for
+an object that contributed nothing through any
+gate-passing route. Every evaluation -- applied or
+refused, with its reason -- is recorded in the report
+under `outline_suspect_overrides`; an applied override
+attaches its evidence to the ruler groups
+(`suspect_override`), names itself in the combined
+observations, and marks the per-frame table's attempts
+(`suspect_overridden`). The box route is untouched
+(iteration 22's settlement stands), and a single frame can
+never satisfy (b): the single-frame path is unchanged,
+except that a suspect-blocked attempt now records the
+blocked winner in full (`suspect_blocked`) and its reason
+names the missing repeat evidence.
+
+### The mesh case, re-run
+
+The packaged automatic workflow on the 98-frame run (the
+gated test's stated spread: every 24th frame plus the
+primary, 6 frames) now **accepts** -- the first automatic
+solve on a pipeline reconstruction:
+
+- The override evaluation: one object considered (the
+  laptop), applied. Frames 241 and 246; spreads 0.118 and
+  0.121 under the 0.125 bound; span agreement 0.0016
+  (width) and 0.0014 (depth) in log space against the 0.03
+  band; residual ratios 0.0624 and 0.0621, recorded, above
+  the 0.04 threshold the flag answers to.
+- The pool: three rulers -- the keyboard's depth (median
+  of 6 frames, implied 0.01260) and the laptop's width and
+  depth under the override (medians 25.404 and 20.298
+  units; implied 0.01227 and 0.01089). None rejected.
+- The solve: **0.012176 m per unit, posterior standard
+  deviation 0.0351, +6.04 percent against the trajectory
+  reference** (0.0114823). A scaled PLY is written by the
+  workflow; the original mesh's hash is verified unchanged.
+- Against the hand-picked packaged result (0.0113113,
+  -1.49 percent, std 0.0353): the automatic scale is 7.7
+  percent higher and plainly less accurate. The
+  leave-one-out rows assign the pull: without the keyboard
+  the solve lands at 0.011560 (+0.67 percent) -- the
+  laptop's two rulers straddle the reference (width +6.9
+  percent, the front-face-line shortfall of iteration 23;
+  depth -5.2 percent) and average near it -- while the
+  keyboard's +9.8 percent systematic on this mesh, retained
+  by the solver at -0.88 sigma, draws the joint consensus
+  up. The acceptance is real and the accuracy is what it
+  is; the hand-picked workflow remains the more accurate
+  route on this reconstruction.
+
+The single-frame mesh case is re-run as a guard: verdict
+rejected (the keyboard's one observation), the laptop's
+true-box attempt carrying the `suspect_blocked` payload
+(spans 25.384 / 20.312, spread 0.121, residual 0.062) and
+the reason naming the repeat rule and the missing repeat
+evidence.
+
+What remains open, plainly: the automatic mesh scale is
++6 percent where the hand-picked route is -1.5 -- the gap
+is the reconstruction's systematics (the keyboard's +9.8,
+the width's front-face shortfall), not the gate's; frame
+420's touching objects still defeat detection; the pooled
+355 ml can still rests on one source; and the override's
+spread bound sits in a measured gap only 0.009 wide, which
+is why it never acts without the repeat condition behind
+it. A stronger reconstruction of this scene (or a new
+capture) remains the input that would change the numbers.
