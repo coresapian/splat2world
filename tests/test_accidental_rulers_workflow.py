@@ -552,6 +552,35 @@ def test_live_workflow_lidar_pipeline_mesh(tmp_path):
 # verdict below is unchanged a fourth time: rejected, no
 # scaled PLY.  The multi-frame route closes with this data;
 # the hand-picked workflow above remains the pipeline route.
+#
+# Iteration 25 examined the one asymmetry the multi-frame
+# data exposed: the hand-picked route reports the suspect
+# flag and accepts this mesh at 0.058, while the automatic
+# path gated on it absolutely -- and the only automatic
+# measurements it still blocked were the deck winners, which
+# are self-consistent (0.118 / 0.121) and repeat across two
+# viewpoints to 0.2 percent.  The evidence table (in
+# ACCIDENTAL_RULERS.md) separates the cases only as a
+# conjunction -- self-consistency inside 0.125 plus the same
+# measurement repeated on at least two frames with spans
+# agreeing inside 0.03 in log space -- so the multi-frame
+# pool may set the flag aside under exactly that rule, for
+# the colour-outline route only, with the evaluation and
+# the evidence recorded in the report.  The single-frame
+# path is unchanged (one frame carries no repeat evidence;
+# its attempt reason now says so).  The verdict below
+# therefore changes for the first time since iteration 21:
+# ACCEPTED, scale 0.01218 m per unit (measured), +6.0
+# percent against the trajectory reference -- inside this
+# case's 10 percent tolerance, plainly worse than the
+# hand-picked packaged -1.49 percent, with the
+# leave-one-out rows showing the keyboard's +9.8 percent
+# systematic (retained by the solver) doing the pulling;
+# the laptop's two rulers alone land at +0.7 percent.  A
+# scaled PLY is written (into the test's output directory);
+# the original mesh is verified unchanged.  The
+# hand-picked workflow remains the more accurate route on
+# this reconstruction.
 # ---------------------------------------------------------------------------
 
 K950_SUPPORT_URL = (
@@ -646,21 +675,28 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
     if statuses and all(s.startswith("failed") for s in statuses):
         pytest.skip(f"live web unavailable for the lookups: {statuses}")
 
-    # The verdict: rejected, no scale, no scaled PLY, and the
-    # original mesh untouched -- unchanged from iterations
-    # 21-23, now reached through the multi-frame pool.
-    assert code == 2, report["reasons"]
-    assert report["verdict"] == "rejected"
-    assert report["scale_m_per_unit"] is None
-    assert report["error_vs_reference"] is None
-    assert str(report["scaled_ply"]).startswith("not written")
+    # The verdict (iteration 25): ACCEPTED -- the first
+    # automatic solve on a pipeline reconstruction, reached
+    # through the multi-frame pool and the recorded suspect
+    # override.  A scaled PLY is written into the test's
+    # output directory; the original mesh is untouched.
+    assert code == 0, report["reasons"]
+    assert report["verdict"] == "accepted"
+    assert report["accepted"] is True
+    assert report["scale_m_per_unit"] == pytest.approx(
+        reference, rel=0.10)
+    assert abs(report["error_vs_reference"]) < 0.10
+    assert report["posterior_std_log"] <= 0.05
+    assert isinstance(report["scaled_ply"], dict)
+    assert os.path.isfile(report["scaled_ply"]["output"])
     assert report["input"]["unchanged"] is True
     with open(PIPELINE_PLY, "rb") as fh:
         assert hashlib.sha256(fh.read()).hexdigest() == original_hash
-    assert report["accepted"] is False
-    assert report["rulers_used"] == []
-    assert any("only 1 usable ruler" in reason
-               for reason in report["reasons"])
+    used_names = [r["name"] for r in report["rulers_used"]]
+    assert len(used_names) == 3
+    assert sum("suspect outline overridden" in n
+               for n in used_names) == 2
+    assert report["rulers_rejected"] == []
 
     auto = report["auto"]
     assert auto["multiframe"] is True
@@ -683,7 +719,10 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
     # Frames 241 and 246: the outline arbitration finds the
     # deck (the iteration-23 winner), and the winner is blocked
     # by the suspect diagnostic at the same ratio from both
-    # viewpoints -- a property of the reconstruction.
+    # viewpoints -- a property of the reconstruction.  Since
+    # iteration 25 the table also marks those attempts as
+    # overridden: the pool set the flag aside under the
+    # repeat rule (the record is asserted below).
     for frame_name in ("frame_000241.jpg", "frame_000246.jpg"):
         laptop = table[frame_name]["objects"]["laptop"]
         winners = [attempt["winner"]
@@ -701,6 +740,8 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
         assert winner["suspect_outline"] is True
         assert 0.05 < winner["plane_residual_rel"] < 0.075
         assert winner["corner_substitutions"] >= 1
+        assert any(attempt.get("suspect_overridden")
+                   for attempt in laptop["outline_attempts"])
     # Frame 246's true box still reads the merged region on the
     # box route and trips the same diagnostic there.
     laptop246 = table["frame_000246.jpg"]["objects"]["laptop"]
@@ -712,27 +753,54 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
     assert true_box["measurement"]["suspect_outline"] is True
     assert true_box["usable"] is False
 
-    # The pool holds exactly one ruler group: the keyboard's
-    # depth, contributed by all six frames, combined by median
-    # span.  Frame 481's wild repeat (span 21.471, implied -45
-    # percent) is recorded in the group and does not move the
-    # median.
-    assert len(auto["ruler_groups"]) == 1
+    # The pool holds three ruler groups: the keyboard's
+    # depth (unchanged from iteration 24 -- contributed by
+    # all six frames, combined by median span; frame 481's
+    # wild repeat, span 21.471 and implied -45 percent, is
+    # recorded in the group and does not move the median) and
+    # the laptop's two dimensions, admitted under the
+    # iteration-25 override.
+    assert len(auto["ruler_groups"]) == 3
     group = auto["ruler_groups"][0]
     assert "K950" in group["object"]
     assert group["dimension"] == "depth"
     assert group["frames"] == spread
     assert max(group["spans"]) > 20.0
     assert 10.4 < group["median_span"] < 11.0
+    assert group["suspect_override"] is None
     median = group["distribution"]["median_m"]
     implied = median / group["median_span"]
     # Measured: implied about +10 percent against the
-    # trajectory reference, as on the single frame -- and on
-    # its own it is one ruler short of a solve either way.
+    # trajectory reference, as on the single frame.
     assert 0.04 < implied / reference - 1.0 < 0.17
-    assert len(auto["observations"]) == 1
-    assert "multi-frame median" in auto["observations"][0]["name"]
-    assert len(report["measurements"]) == 1
+
+    # The override record: one evaluation, applied, carrying
+    # the evidence the rule rests on.
+    assert len(auto["outline_suspect_overrides"]) == 1
+    record = auto["outline_suspect_overrides"][0]
+    assert record["applied"] is True
+    assert "MacBook" in record["object"]
+    assert record["frames"] == ["frame_000241.jpg",
+                                 "frame_000246.jpg"]
+    assert all(s < ar.OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG
+               for s in record["implied_scale_spread_log"])
+    assert all(a < ar.OUTLINE_SUSPECT_OVERRIDE_MAX_REPEAT_LOG
+               for a in record["span_agreement_log"].values())
+    assert all(r > ar.SUSPECT_RESIDUAL_REL
+               for r in record["plane_residual_rel"])
+    laptop_groups = {g["dimension"]: g
+                     for g in auto["ruler_groups"][1:]}
+    assert set(laptop_groups) == {"width", "depth"}
+    assert 24.0 < laptop_groups["width"]["median_span"] < 27.0
+    assert 19.0 < laptop_groups["depth"]["median_span"] < 21.5
+    for g in laptop_groups.values():
+        assert g["frames"] == record["frames"]
+        assert g["routes"] == ["colour-outline"]
+        assert g["suspect_override"] is not None
+    assert len(auto["observations"]) == 3
+    assert sum("suspect outline overridden" in o["name"]
+               for o in auto["observations"]) == 2
+    assert len(report["measurements"]) == 3
     assert report["measurements"][0]["outline"].startswith(
         "multi-frame median")
 
