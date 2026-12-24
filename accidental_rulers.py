@@ -86,6 +86,7 @@ __all__ = [
     "read_colmap_cameras",
     "read_colmap_images",
     "render_mesh_point_map",
+    "render_cloud_point_map",
     "load_ruler_spec",
     "run_scale_workflow",
     "format_scale_summary",
@@ -6476,6 +6477,10 @@ def auto_solve_rulers_multiframe(frames, objects, *,
 # - ``point_map``: a .npy (H, W, 3) point map; corners are pixels.
 # - ``ply_points``: a PLY scene measured directly on its vertices
 #   with the point-cloud polygon footprint; corners are (x, y, z).
+#   With an ``auto`` section and ``sparse_dir`` + ``frame`` named
+#   (iteration 29), the cloud is instead projected through that
+#   frame's camera into a point map and the automatic path runs
+#   on the projection.
 # - ``mesh_render``: a PLY mesh plus the COLMAP sparse model of its
 #   run and one frame name; a point map is rendered from the mesh
 #   through that frame's camera (the iteration-6 route), and the
@@ -6761,6 +6766,126 @@ def render_point_map_from_mesh(verts, faces, qvec, tvec, model, params,
     return world.reshape(height, width, 3)
 
 
+# The splat radius for cloud projections (iteration 29),
+# measured on the pipeline run's own mesh treated as a cloud
+# (300,657 vertices through frame 246's camera; the full
+# diagnosis table is in ACCIDENTAL_RULERS.md): the raw
+# projection covers 6 percent of the grid and the footprint
+# cannot fit a plane on it; radius 3 reads one frame's depth
+# span 8 percent long; radius 4 holds both proof frames'
+# hand-outline spans within +0.4 to +3.7 percent of the mesh
+# render's readings at 80 percent coverage; larger radii gain
+# coverage without gaining fidelity.
+CLOUD_SPLAT_RADIUS_PX = 4
+
+
+def render_point_map_from_points(points, qvec, tvec, model, params,
+                                 width: int, height: int, *,
+                                 splat_radius: int
+                                 = CLOUD_SPLAT_RADIUS_PX
+                                 ) -> np.ndarray:
+    """Project a point cloud through a COLMAP camera into a point map.
+
+    Every point is drawn as a disc of ``splat_radius`` pixels
+    with z-buffering (the nearest point covering a pixel wins)
+    and the winning point itself fills the pixel -- a cloud has
+    no surface to intersect the pixel's ray with, unlike the
+    mesh renderer above.  Pixels no disc covers are NaN.  This
+    is a point-map builder for the automatic path: downstream,
+    the measurement machinery sees an ordinary point map and
+    nothing about it is cloud-specific.
+    """
+    if splat_radius < 0:
+        raise ValueError("splat_radius must be non-negative")
+    points = np.asarray(points, dtype=float)
+    fx, fy, cx, cy = _camera_fx_fy_cx_cy(model, params)
+    rot = _qvec2rotmat(qvec)
+    tvec = np.asarray(tvec, dtype=float)
+    cam = (rot @ points.T).T + tvec
+    z = cam[:, 2]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = fx * cam[:, 0] / z + cx
+        v = fy * cam[:, 1] / z + cy
+    ui = np.floor(u + 0.5).astype(np.int64)
+    vi = np.floor(v + 0.5).astype(np.int64)
+    ok = ((z > 0.1) & (ui >= 0) & (ui < width)
+          & (vi >= 0) & (vi < height))
+    idx = np.nonzero(ok)[0]
+    depth = np.full((height, width), np.inf)
+    which = np.full((height, width), -1, dtype=np.int64)
+    if len(idx):
+        flat = vi[idx] * width + ui[idx]
+        # Farthest first, so the nearer point is the last
+        # writer at a shared pixel.
+        order = np.argsort(-z[idx])
+        depth.flat[flat[order]] = z[idx][order]
+        which.flat[flat[order]] = idx[order]
+    if splat_radius > 0 and len(idx):
+        pad = int(splat_radius)
+        big_d = np.pad(depth, pad, constant_values=np.inf)
+        big_i = np.pad(which, pad, constant_values=-1)
+        best_d = depth.copy()
+        best_i = which.copy()
+        for dv in range(-pad, pad + 1):
+            for du in range(-pad, pad + 1):
+                if (du * du + dv * dv > pad * pad
+                        or (du == 0 and dv == 0)):
+                    continue
+                cand_d = big_d[pad + dv:pad + dv + height,
+                               pad + du:pad + du + width]
+                cand_i = big_i[pad + dv:pad + dv + height,
+                               pad + du:pad + du + width]
+                upd = cand_d < best_d
+                best_d[upd] = cand_d[upd]
+                best_i[upd] = cand_i[upd]
+        depth, which = best_d, best_i
+    out = np.full((height, width, 3), np.nan)
+    hit = which >= 0
+    out[hit] = points[which[hit]]
+    return out
+
+
+def render_cloud_point_map(ply_path: str, sparse_dir: str,
+                           frame: str, *,
+                           splat_radius: int
+                           = CLOUD_SPLAT_RADIUS_PX):
+    """Project a PLY point cloud through one COLMAP frame.
+
+    Returns ``(point_map, info)`` like
+    :func:`render_mesh_point_map`; ``info`` additionally
+    records the provenance (``source``: "ply_points
+    projection"), the splat radius and the vertex count, so a
+    report built on this map is never confused with a sensor
+    point map or a mesh render.  Faces in the PLY, if any, are
+    ignored -- the cloud is its vertices.
+    """
+    cameras = read_colmap_cameras(
+        os.path.join(sparse_dir, "cameras.bin"))
+    images = read_colmap_images(
+        os.path.join(sparse_dir, "images.bin"))
+    if frame not in images:
+        raise ValueError(
+            f"frame {frame!r} is not in the COLMAP model at "
+            f"{sparse_dir}")
+    qvec, tvec, cam_id = images[frame]
+    model, width, height, params = cameras[cam_id]
+    points = load_ply_points(ply_path)
+    point_map = render_point_map_from_points(
+        points, qvec, tvec, model, params, int(width),
+        int(height), splat_radius=splat_radius)
+    finite = np.all(np.isfinite(point_map), axis=2)
+    info = {
+        "frame": frame,
+        "width": int(width),
+        "height": int(height),
+        "coverage": float(finite.mean()),
+        "source": "ply_points projection",
+        "splat_radius_px": int(splat_radius),
+        "cloud_vertices": int(len(points)),
+    }
+    return point_map, info
+
+
 def render_mesh_point_map(ply_path: str, sparse_dir: str, frame: str):
     """Render a point map of a PLY mesh through one COLMAP frame.
 
@@ -6828,6 +6953,13 @@ def load_ruler_spec(path: str) -> dict:
             "sparse_dir" not in inp or "frame" not in inp):
         raise ValueError(
             "mesh_render input needs \"sparse_dir\" and \"frame\"")
+    if inp["kind"] == "ply_points" and "splat_radius" in inp and (
+            not isinstance(inp["splat_radius"], int)
+            or isinstance(inp["splat_radius"], bool)
+            or inp["splat_radius"] < 0):
+        raise ValueError(
+            "\"splat_radius\" in a ply_points input must be a "
+            "non-negative integer (pixels)")
     if "auto" in spec:
         # The automatic detection-to-solve specification
         # (iteration 17): no hand-picked corners anywhere; the
@@ -6836,9 +6968,14 @@ def load_ruler_spec(path: str) -> dict:
         # that carry an image apply -- a point map is paired with
         # the frame it was built from, a mesh render with its
         # frame's image; a bare PLY point cloud has no image to
-        # detect on.
+        # detect on.  Iteration 29: a ply_points input that also
+        # names sparse_dir and frame is projected through that
+        # frame's camera (render_cloud_point_map) and detected
+        # on the auto section's photograph, so it qualifies;
+        # without the camera it still does not.
         auto = spec["auto"]
-        if inp["kind"] not in ("point_map", "mesh_render"):
+        if inp["kind"] == "ply_points" and (
+                "sparse_dir" not in inp or "frame" not in inp):
             raise ValueError(
                 "an \"auto\" specification needs a point_map or "
                 "mesh_render input (a ply_points input has no image "
@@ -7100,7 +7237,7 @@ def _workflow_lookup(meas_spec, ruler, dimension, evidence_store,
 
 
 def _auto_frame_spread(spec, inp) -> list[str] | None:
-    """The frame spread for a mesh_render auto specification.
+    """The frame spread for a mesh_render / ply_points auto spec.
 
     An explicit ``"frames"`` list in the auto section wins (the
     specification's own frame is added at the head when missing).
@@ -7138,7 +7275,8 @@ def _run_auto_multiframe_workflow(spec, out, primary_point_map,
                                   offline, refresh, spread):
     """The multi-frame automatic branch (iteration 24).
 
-    Renders the mesh through each spread frame's camera, detects
+    Renders the scene through each spread frame's camera (the
+    mesh, or the cloud projection for a ply_points input), detects
     on that frame's photograph (the primary frame's named image;
     the other frames' images sit beside it, named by frame --
     ``image_dir`` in the auto section overrides the directory),
@@ -7176,8 +7314,14 @@ def _run_auto_multiframe_workflow(spec, out, primary_point_map,
             })
             continue
         if point_map is None:
-            point_map, render_info = render_mesh_point_map(
-                input_path, inp["sparse_dir"], frame_name)
+            if inp["kind"] == "ply_points":
+                point_map, render_info = render_cloud_point_map(
+                    input_path, inp["sparse_dir"], frame_name,
+                    splat_radius=int(inp.get(
+                        "splat_radius", CLOUD_SPLAT_RADIUS_PX)))
+            else:
+                point_map, render_info = render_mesh_point_map(
+                    input_path, inp["sparse_dir"], frame_name)
         frames.append({
             "frame": frame_name, "point_map": point_map,
             "render": render_info,
@@ -7295,7 +7439,7 @@ def _run_auto_workflow(spec, out, point_map, render_info,
     kind = inp["kind"]
     input_path = inp["path"]
     auto = spec["auto"]
-    if kind == "mesh_render":
+    if kind in ("mesh_render", "ply_points"):
         spread = _auto_frame_spread(spec, inp)
         if spread is not None and len(spread) > 1:
             return _run_auto_multiframe_workflow(
@@ -7380,7 +7524,7 @@ def _run_auto_workflow(spec, out, point_map, render_info,
             and report.get("scale_m_per_unit") else None)
 
     scale_target = None
-    if kind == "mesh_render":
+    if kind in ("mesh_render", "ply_points"):
         scale_target = input_path
     elif spec.get("scale_ply"):
         scale_target = spec["scale_ply"]
@@ -7429,6 +7573,15 @@ def run_scale_workflow(spec: dict, out_dir, *, cache_dir: str | None = None,
         point_map = np.load(input_path)
     elif kind == "ply_points":
         points = load_ply_points(input_path)
+        if "auto" in spec:
+            # Iteration 29: the cloud is projected through the
+            # named frame's camera and the automatic path runs
+            # on the projected map; the vertices loaded above
+            # serve only the hand-picked branch.
+            point_map, render_info = render_cloud_point_map(
+                input_path, inp["sparse_dir"], inp["frame"],
+                splat_radius=int(inp.get(
+                    "splat_radius", CLOUD_SPLAT_RADIUS_PX)))
     else:  # mesh_render
         point_map, render_info = render_mesh_point_map(
             input_path, inp["sparse_dir"], inp["frame"])
@@ -7531,9 +7684,14 @@ def format_scale_summary(report: dict) -> str:
     lines.append(f"Input: {inp.get('kind')} {inp.get('path')}")
     if inp.get("render"):
         r = inp["render"]
+        provenance = ""
+        if r.get("source"):
+            provenance = (f" ({r['source']}, splat radius "
+                          f"{r['splat_radius_px']} px)")
         lines.append(
             f"Rendered point map: frame {r['frame']}, "
-            f"{r['width']} x {r['height']}, coverage {r['coverage']:.1%}")
+            f"{r['width']} x {r['height']}, coverage "
+            f"{r['coverage']:.1%}{provenance}")
     lines.append(f"Verdict: {report['verdict']}")
     if report.get("scale_m_per_unit"):
         lines.append(

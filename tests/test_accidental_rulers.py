@@ -2341,3 +2341,70 @@ def test_polygon_holed_corner_records_substitution():
         {"corner": 0, "distance_px": pytest.approx(0.5)}]
     assert result["spans"][0] == pytest.approx(width, rel=0.04)
     assert result["spans"][1] == pytest.approx(depth, rel=0.04)
+
+
+# ---------------------------------------------------------------------------
+# Iteration 29: the cloud projection renderer
+# (render_point_map_from_points) -- a synthetic point grid
+# through a pinhole camera, offline.  The renderer is a
+# point-map builder only: every filled pixel carries a cloud
+# point itself, the nearest along the pixel wins, and the
+# ordinary footprint machinery reads the result.
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_cloud_plane():
+    """A 0.60 x 0.40 point grid on the plane z = 2 (camera units)."""
+    xs = np.arange(-0.30, 0.3001, 0.005)
+    ys = np.arange(-0.20, 0.2001, 0.005)
+    xx, yy = np.meshgrid(xs, ys)
+    return np.stack([xx.ravel(), yy.ravel(),
+                     np.full(xx.size, 2.0)], axis=1)
+
+
+_CLOUD_CAM = dict(qvec=np.array([1.0, 0.0, 0.0, 0.0]),
+                  tvec=np.zeros(3), model=1,
+                  params=np.array([500.0, 500.0, 320.0, 240.0]),
+                  width=640, height=480)
+
+
+def test_cloud_projection_zbuffer_and_coverage():
+    points = np.vstack([_synthetic_cloud_plane(),
+                        [[0.0, 0.0, 1.0]]])
+    pmap = ar.render_point_map_from_points(
+        points, splat_radius=0, **_CLOUD_CAM)
+    assert pmap.shape == (480, 640, 3)
+    # The nearer point on the centre ray wins the centre
+    # pixel over the plane behind it.
+    assert list(pmap[240, 320]) == [0.0, 0.0, 1.0]
+    finite = np.all(np.isfinite(pmap), axis=2)
+    # The plane projects to about 150 x 100 px of the
+    # 640 x 480 grid; at radius 0 the filled pixels are the
+    # projected points themselves (about 5 percent).
+    assert 0.03 < finite.mean() < 0.07
+    # Every filled pixel carries a cloud point exactly: the
+    # depths present are the two the fixture contains.
+    assert set(np.unique(pmap[finite][:, 2])) <= {1.0, 2.0}
+
+
+def test_cloud_projection_spans_and_splat():
+    points = _synthetic_cloud_plane()
+    raw = ar.render_point_map_from_points(
+        points, splat_radius=0, **_CLOUD_CAM)
+    splatted = ar.render_point_map_from_points(
+        points, splat_radius=2, **_CLOUD_CAM)
+
+    def cov(m):
+        return float(np.all(np.isfinite(m), axis=2).mean())
+
+    assert cov(splatted) > cov(raw)
+    # The plane's projected corners: u = 500 x / 2 + 320,
+    # v = 500 y / 2 + 240 for x in +-0.30, y in +-0.20.
+    corners = [(245, 190), (395, 190), (395, 290), (245, 290)]
+    result = ar.rectangle_spans_from_point_map(splatted, corners)
+    spans = sorted([result["span_a"], result["span_b"]])
+    assert spans[0] == pytest.approx(0.40, rel=0.04)
+    assert spans[1] == pytest.approx(0.60, rel=0.04)
+    with pytest.raises(ValueError):
+        ar.render_point_map_from_points(
+            points, splat_radius=-1, **_CLOUD_CAM)

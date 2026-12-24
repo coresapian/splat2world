@@ -807,6 +807,252 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Iteration 29: the packaged automatic workflow on the same
+# pipeline output treated as a PLY point cloud (ply_points
+# input with sparse_dir + frame).  The cloud is projected
+# through the frame's camera (render_cloud_point_map, splat
+# radius 4) and the existing automatic path runs on the
+# projection unchanged.
+#
+# The diagnosis behind the radius (measured on this run's
+# mesh, 300,657 vertices, through frame 246's camera; the
+# mesh render of the same frame covers 0.906 of the grid and
+# its hand-outline spans are 27.04 / 20.04 units):
+#
+#   radius 0: coverage 0.063 -- the footprint cannot fit a
+#             plane on the raw projection.
+#   radius 1: coverage 0.240 -- depth span reads 26.71
+#             (+33 percent): at this sparsity the on-plane
+#             selection reaches past the deck's edge.
+#   radius 2: coverage 0.448 -- depth still +30 percent.
+#   radius 3: coverage 0.665 -- frame 246 within +1.6/+1.8
+#             percent, but frame 241's depth reads +8.1.
+#   radius 4: coverage 0.801 -- both frames' hand spans
+#             within +0.4 to +3.7 percent of the mesh
+#             render's.  The shipped default.
+#   radius 5-6: coverage 0.90-0.93, spans no better
+#             (+2 to +3.4 percent): disc overlap bridges
+#             edges without adding fidelity.
+#
+# The two cases below are the mesh_render automatic case's
+# twins (test_live_workflow_auto_lidar_pipeline_mesh and
+# the single-frame record it grew from): same photograph,
+# same objects, same spread -- the only difference is that
+# the point maps come from projecting the mesh's vertices
+# instead of rasterising its faces.
+# ---------------------------------------------------------------------------
+
+
+def _pipeline_auto_objects():
+    def lookup(target):
+        return {"source_url": WIKIPEDIA_URL, "target_m": target}
+
+    return [
+        {"label": "laptop",
+         "object": "MacBook Pro 14-inch (real scene)",
+         "dimensions": [
+             {"dimension": "width", "extent": "long",
+              "lookup": lookup(0.3127)},
+             {"dimension": "depth", "extent": "short",
+              "lookup": lookup(0.2212)},
+         ]},
+        {"label": "keyboard",
+         "object": "Logitech Signature Slim K950 (real scene)",
+         "dimensions": [
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"source_url": K950_SUPPORT_URL,
+                         "target_m": 0.1348}},
+         ]},
+    ]
+
+
+def _ply_cloud_spec(auto_extra):
+    auto = {"image": os.path.join(CAPTURE_DIR, "rgb", FRAME_NAME),
+            "objects": _pipeline_auto_objects()}
+    auto.update(auto_extra)
+    return {
+        "scene": "lidar desk, 98-frame pipeline run "
+                 "(automatic workflow, PLY cloud)",
+        "input": {
+            "kind": "ply_points",
+            "path": PIPELINE_PLY,
+            "sparse_dir": PIPELINE_SPARSE,
+            "frame": FRAME_NAME,
+        },
+        "auto": auto,
+    }
+
+
+def _ply_cloud_gates(monkeypatch):
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(PIPELINE_PLY) or not os.path.exists(
+            os.path.join(PIPELINE_SPARSE, "cameras.bin")):
+        pytest.skip("lidar-desk pipeline output not present on "
+                    "this machine")
+    if not os.path.isfile(os.path.join(DETECT_DIR, "bin", "python")):
+        pytest.skip("detector environment not present on this machine")
+    monkeypatch.setenv("ACCIDENTAL_RULERS_DETECT_DIR", DETECT_DIR)
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
+
+
+def _run_ply_cloud_spec(tmp_path, spec, name):
+    spec["reference_m_per_unit"] = _trajectory_reference(
+        PIPELINE_SPARSE, CAPTURE_DIR)
+    spec_path = tmp_path / name
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    out_dir = tmp_path / (name.replace(".json", "") + "-out")
+    code = ar.scale_main([str(spec_path), "--out-dir", str(out_dir)])
+    report_path = out_dir / "scale-report.json"
+    if not report_path.exists():
+        pytest.skip(f"packaged workflow could not run here "
+                    f"(exit {code})")
+    report = json.loads(report_path.read_text())
+    statuses = [row["status"] for row in report["lookups"].values()]
+    if statuses and all(s.startswith("failed") for s in statuses):
+        pytest.skip(f"live web unavailable for the lookups: {statuses}")
+    return code, report
+
+
+def test_live_workflow_auto_ply_points_single_frame(tmp_path,
+                                                    monkeypatch):
+    _ply_cloud_gates(monkeypatch)
+    with open(PIPELINE_PLY, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).hexdigest()
+    spec = _ply_cloud_spec({"frames": [FRAME_NAME]})
+    code, report = _run_ply_cloud_spec(
+        tmp_path, spec, "lidar_desk_auto_ply_single.json")
+
+    # The mesh_render single-frame stages, reproduced on the
+    # projection: the laptop's outline winner measures and is
+    # suspect-blocked with the payload recorded, the keyboard
+    # contributes its one observation, and the verdict is the
+    # honest rejection -- one frame carries no repeat
+    # evidence for the iteration-25 override.
+    assert code == 2, report["reasons"]
+    assert report["verdict"] == "rejected"
+    assert report["accepted"] is False
+    assert report["scale_m_per_unit"] is None
+    assert report["scaled_ply"] == "not written: scale was rejected"
+    assert report["input"]["unchanged"] is True
+    with open(PIPELINE_PLY, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == original_hash
+    render = report["input"]["render"]
+    assert render["source"] == "ply_points projection"
+    assert render["splat_radius_px"] == ar.CLOUD_SPLAT_RADIUS_PX
+    assert 0.70 < render["coverage"] < 0.90
+
+    auto = report["auto"]
+    assert len(auto["observations"]) == 1
+    obs = auto["observations"][0]
+    assert "K950" in obs["name"]
+    # The mesh render's single-frame keyboard span is 10.692;
+    # the projection reads 10.793 (measured).
+    assert 10.4 < obs["relative_span"] < 11.2
+    laptop = next(row for row in auto["objects"]
+                  if "MacBook" in row["object"])
+    assert laptop["status"] == "no usable candidate box"
+    blocked = [attempt["suspect_blocked"]
+               for attempt in laptop["outline"]["attempts"]
+               if attempt.get("suspect_blocked")]
+    assert blocked, laptop
+    payload = blocked[0]
+    # The mesh render's payload on this frame: spans
+    # 25.38 / 20.31, spread 0.121, residual 0.062.  The
+    # projection reads 25.38 / 19.92, 0.102, 0.061
+    # (measured) -- the depth term is the sparsity's.
+    assert 24.0 < payload["spans"]["width"] < 27.0
+    assert 18.5 < payload["spans"]["depth"] < 21.5
+    assert payload["implied_scale_spread_log"] < \
+        ar.OUTLINE_SUSPECT_OVERRIDE_MAX_SPREAD_LOG
+    assert payload["plane_residual_rel"] > ar.SUSPECT_RESIDUAL_REL
+
+
+def test_live_workflow_auto_ply_points_pipeline_cloud(tmp_path,
+                                                      monkeypatch):
+    _ply_cloud_gates(monkeypatch)
+    with open(PIPELINE_PLY, "rb") as fh:
+        original_hash = hashlib.sha256(fh.read()).hexdigest()
+    reference = _trajectory_reference(PIPELINE_SPARSE, CAPTURE_DIR)
+    assert 0.0105 < reference < 0.0125
+    spec = _ply_cloud_spec({"frame_spread_every": 24,
+                            "frame_spread_max": 6})
+    code, report = _run_ply_cloud_spec(
+        tmp_path, spec, "lidar_desk_auto_ply_multi.json")
+
+    # Accepted, tracking the mesh_render twin's measured
+    # scale (0.012176 m per unit, +6.04 percent against the
+    # reference) at -0.4 percent from it: the projection's
+    # laptop depth median reads 19.88 against the mesh
+    # render's 20.30, the named sparsity term, partly offset
+    # by the keyboard contributing on three frames instead
+    # of six.  The verdict, the override and the ruler set
+    # are the mesh case's own.
+    assert code == 0, report["reasons"]
+    assert report["verdict"] == "accepted"
+    assert report["accepted"] is True
+    assert report["scale_m_per_unit"] == pytest.approx(
+        reference, rel=0.10)
+    assert report["scale_m_per_unit"] == pytest.approx(
+        0.012176, rel=0.02)
+    assert abs(report["error_vs_reference"]) < 0.10
+    assert report["posterior_std_log"] <= 0.05
+    assert isinstance(report["scaled_ply"], dict)
+    assert os.path.isfile(report["scaled_ply"]["output"])
+    assert report["input"]["unchanged"] is True
+    with open(PIPELINE_PLY, "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == original_hash
+    used_names = [r["name"] for r in report["rulers_used"]]
+    assert len(used_names) == 3
+    assert sum("suspect outline overridden" in n
+               for n in used_names) == 2
+    assert report["rulers_rejected"] == []
+
+    auto = report["auto"]
+    assert auto["multiframe"] is True
+    spread = ["frame_000001.jpg", "frame_000121.jpg",
+              "frame_000241.jpg", "frame_000246.jpg",
+              "frame_000361.jpg", "frame_000481.jpg"]
+    assert report["detection"]["frames"] == spread
+    table = {row["frame"]: row for row in auto["frames"]}
+    assert sorted(table) == spread
+    # Every frame's point map is the cloud projection, at
+    # the diagnosis coverage.
+    for row in table.values():
+        assert row["render"]["source"] == "ply_points projection"
+        assert row["render"]["splat_radius_px"] == \
+            ar.CLOUD_SPLAT_RADIUS_PX
+        assert 0.70 < row["render"]["coverage"] < 0.90
+        laptop = row["objects"]["laptop"]
+        assert laptop["status"] == "no usable candidate box"
+        assert laptop["route"] is None
+        assert laptop["observations"] == []
+
+    assert len(auto["ruler_groups"]) == 3
+    groups = {(g["object"], g["dimension"]): g
+              for g in auto["ruler_groups"]}
+    keyboard = next(g for (obj, _d), g in groups.items()
+                    if "K950" in obj)
+    assert 10.4 < keyboard["median_span"] < 11.2
+    assert keyboard["suspect_override"] is None
+    laptop_groups = {dim: g for (obj, dim), g in groups.items()
+                     if "MacBook" in obj}
+    assert set(laptop_groups) == {"width", "depth"}
+    assert 24.0 < laptop_groups["width"]["median_span"] < 27.0
+    assert 18.5 < laptop_groups["depth"]["median_span"] < 21.5
+    assert len(auto["outline_suspect_overrides"]) == 1
+    record = auto["outline_suspect_overrides"][0]
+    assert record["applied"] is True
+    assert record["frames"] == ["frame_000241.jpg",
+                                "frame_000246.jpg"]
+    for g in laptop_groups.values():
+        assert g["frames"] == record["frames"]
+        assert g["routes"] == ["colour-outline"]
+        assert g["suspect_override"] is not None
 # ---------------------------------------------------------------------------
 # Iteration 26: the pipeline mesh's automatic width shortfall
 # is not the long-edge line -- the diagnosis, pinned.
@@ -1543,6 +1789,31 @@ def test_workflow_auto_spec_rejects_ply_points(tmp_path):
         ar.load_ruler_spec(str(spec_path))
 
 
+
+
+def test_workflow_auto_spec_ply_points_with_camera_loads(tmp_path):
+    # Iteration 29: a ply_points auto specification that
+    # names the run's sparse model and one frame loads --
+    # the cloud is projected through that frame's camera and
+    # detected on the auto section's photograph.  Without
+    # them it still rejects (the test above).
+    spec = _auto_spec(tmp_path, "ply_points")
+    spec["input"].update({"sparse_dir": "/run/sparse",
+                          "frame": "frame_000001.jpg"})
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    loaded = ar.load_ruler_spec(str(spec_path))
+    assert loaded["input"]["kind"] == "ply_points"
+    # splat_radius, when stated, is a non-negative integer.
+    for bad in (-1, True, 1.5, "4"):
+        spec["input"]["splat_radius"] = bad
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+        with pytest.raises(ValueError, match="splat_radius"):
+            ar.load_ruler_spec(str(spec_path))
+    spec["input"]["splat_radius"] = 2
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    assert ar.load_ruler_spec(
+        str(spec_path))["input"]["splat_radius"] == 2
 def test_workflow_auto_spec_frame_spread_options(tmp_path):
     # Iteration 24: the multi-frame options load when well
     # formed and are rejected when not.
