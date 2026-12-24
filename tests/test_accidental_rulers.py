@@ -1452,6 +1452,148 @@ def test_auto_solve_detector_unavailable_is_honest():
     assert rep["solve"] is None
 
 
+# ---------------------------------------------------------------------------
+# Iteration 24: multi-frame automatic solving.  The spread choice
+# is a pure function of the frame list; the pooling combines
+# repeated measurements of one (object, dimension) into ONE
+# ruler (median span) before the solver counts rulers.
+# ---------------------------------------------------------------------------
+
+def _panel_objects(dimensions=("width", "depth")):
+    point_map, corners, width, depth = _synthetic_rectangle_map(True)
+    sizes = {"width": width, "depth": depth}
+    extents = {"width": "long", "depth": "short"}
+    return [{
+        "label": "panel", "object": "synthetic panel",
+        "dimensions": [
+            {"dimension": dim, "extent": extents[dim],
+             "lookup": {"known_size_m": sizes[dim],
+                        "known_sigma_log": 0.01}}
+            for dim in dimensions],
+    }]
+
+
+def _panel_frame(name, scale=1.0, seed=0):
+    point_map, corners, _w, _d = _synthetic_rectangle_map(True,
+                                                          seed=seed)
+    detections = {
+        "available": True,
+        "image_size": [320, 240],
+        "detections": [{
+            "label": "panel",
+            "boxes_xyxy": [_loose_box(corners)],
+            "scores": [0.40],
+        }],
+    }
+    return {"frame": name,
+            "point_map": point_map * scale,
+            "detections": detections}
+
+
+def test_frame_spread_selection_is_deterministic():
+    names = [f"frame_{i:06d}.jpg" for i in range(1, 487, 5)]
+    assert len(names) == 98
+    picked = ar.select_frame_spread(names, "frame_000246.jpg")
+    # Every 12th of the model order, plus the primary, at the cap.
+    assert picked == ["frame_000001.jpg", "frame_000061.jpg",
+                      "frame_000121.jpg", "frame_000181.jpg",
+                      "frame_000241.jpg", "frame_000246.jpg",
+                      "frame_000301.jpg", "frame_000361.jpg",
+                      "frame_000421.jpg", "frame_000481.jpg"]
+    # No primary: the plain stride, capped by doubling.
+    picked = ar.select_frame_spread(names, None, every=1,
+                                    max_frames=10)
+    # The stride doubles (1, 2, 4, 8, 16) until the spread
+    # fits the cap; 16 is the first stride that fits, at
+    # 7 frames -- under the cap, never over it.
+    assert picked == names[::16]
+    # A tighter cap drops the stride, never the primary: with
+    # every=24 and cap 6 the primary takes the nearest slot.
+    picked = ar.select_frame_spread(names, "frame_000246.jpg",
+                                    every=24, max_frames=6)
+    assert picked == ["frame_000001.jpg", "frame_000121.jpg",
+                      "frame_000241.jpg", "frame_000246.jpg",
+                      "frame_000361.jpg", "frame_000481.jpg"]
+    # Degenerate inputs stay honest.
+    assert ar.select_frame_spread([], "frame_000246.jpg") == []
+    assert ar.select_frame_spread(["a.jpg"], "a.jpg") == ["a.jpg"]
+    # An unknown primary is ignored; the default stride over
+    # a two-frame list picks the first frame alone (the
+    # workflow then keeps the single-frame path).
+    assert ar.select_frame_spread(["a.jpg", "b.jpg"], "zz.jpg") == \
+        ["a.jpg"]
+    assert ar.select_frame_spread(["a.jpg", "b.jpg"], "b.jpg",
+                                  every=1) == ["a.jpg", "b.jpg"]
+
+
+def test_multiframe_repeats_of_one_ruler_count_once():
+    # One object, ONE dimension, measured identically on three
+    # frames: three repeats of a single ruler.  The combined
+    # solve must still refuse -- repetition is not a second
+    # ruler (the naive pool would accept on the repeats alone).
+    frames = [_panel_frame(f"frame_{i:06d}.jpg", seed=i)
+              for i in (1, 2, 3)]
+    rep = ar.auto_solve_rulers_multiframe(
+        frames, _panel_objects(("width",)))
+    assert rep["multiframe"] is True
+    assert len(rep["frames"]) == 3
+    assert len(rep["ruler_groups"]) == 1
+    group = rep["ruler_groups"][0]
+    assert group["frames"] == [f["frame"] for f in frames]
+    assert len(rep["observations"]) == 1
+    assert rep["verdict"] == "rejected"
+    assert "only 1 usable ruler" in rep["solve"]["reasons"][0]
+
+
+def test_multiframe_median_kills_a_wild_repeat():
+    # The third frame's map is scaled by 2, so its spans double;
+    # the group's median span stays at the honest frames' span.
+    good = _panel_frame("frame_000001.jpg")
+    frames = [good, _panel_frame("frame_000002.jpg", seed=1),
+              _panel_frame("frame_000003.jpg", scale=2.0, seed=2)]
+    rep = ar.auto_solve_rulers_multiframe(
+        frames, _panel_objects(("width",)))
+    group = rep["ruler_groups"][0]
+    single = ar.auto_solve_rulers(
+        good["point_map"], good["detections"],
+        _panel_objects(("width",)))
+    honest_span = single["observations"][0]["relative_span"]
+    assert group["median_span"] == pytest.approx(honest_span,
+                                                  rel=0.02)
+    assert max(group["spans"]) > 1.9 * honest_span
+    assert group["representative_frame"] != "frame_000003.jpg"
+
+
+def test_multiframe_solve_accepts_distinct_rulers():
+    # Two dimensions of one object on two frames: two ruler
+    # groups, each with two repeats, and the combined solve
+    # accepts at the synthetic maps' true scale of 1.0.
+    frames = [_panel_frame("frame_000001.jpg"),
+              _panel_frame("frame_000002.jpg", seed=1)]
+    rep = ar.auto_solve_rulers_multiframe(frames, _panel_objects())
+    assert len(rep["ruler_groups"]) == 2
+    assert all(len(g["frames"]) == 2 for g in rep["ruler_groups"])
+    assert rep["verdict"] == "accepted"
+    assert rep["solve"]["scale_m_per_unit"] == pytest.approx(
+        1.0, rel=0.035)
+
+
+def test_multiframe_unavailable_frame_is_recorded_not_fatal():
+    frames = [_panel_frame("frame_000001.jpg"),
+              {"frame": "frame_000002.jpg", "point_map": None,
+               "detections": {"available": False,
+                              "reason": "frame image not found",
+                              "detections": []}}]
+    rep = ar.auto_solve_rulers_multiframe(frames, _panel_objects())
+    row = rep["frames"][1]
+    assert row["detection_available"] is False
+    assert row["detection_reason"] == "frame image not found"
+    assert row["objects"] == {}
+    # The good frame still contributes both groups.
+    assert len(rep["ruler_groups"]) == 2
+
+
+
 def test_detection_check_failure_expires(monkeypatch, tmp_path):
     # Iteration 17: a failed detector check is cached only for
     # the negative TTL -- a server started before the detector

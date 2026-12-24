@@ -5808,6 +5808,365 @@ def auto_solve_rulers(point_map, detections, objects, *,
 
 
 # ---------------------------------------------------------------------------
+# Multi-frame automatic solving (iteration 24)
+#
+# Everything automatic before this iteration ran on ONE frame: one
+# photograph for detection, one point map for measurement.  On the
+# pipeline mesh that path is blocked in a specific way (iterations
+# 21-23): the deck's outline winner on the run's photograph
+# measures self-consistently but trips the suspect-outline
+# diagnostic, and the gates stay as they are.  The suspect
+# diagnostic is a property of the samples under one outline from
+# one viewpoint, though, and a pipeline run has many viewpoints --
+# so the automatic mesh path now tries a deterministic spread of
+# the run's frames and pools what passes.
+#
+# Pooling rule, stated plainly because it decides the verdict:
+# repeated measurements of the same object dimension across frames
+# are repeated measurements of ONE ruler, not independent rulers.
+# They share the object's looked-up size distribution exactly (the
+# same lookup), and on a single reconstruction they share its
+# systematic error as well -- on the 98-frame mesh the keyboard's
+# depth reads a median span of 10.702 units across the spread
+# (implied scale +9.7 percent against the trajectory reference)
+# with a cross-frame span spread of only about 2 percent, every
+# frame off in the same direction.  Feeding the repeats to the
+# solver as independent rulers would let one ruler satisfy the
+# two-ruler minimum by repetition and would shrink the posterior
+# as if the shared size uncertainty averaged out; measured on
+# this mesh, that naive pool ACCEPTS at +9.8 percent against the
+# reference on the keyboard alone (8 repeats used, 1 rejected,
+# posterior std 0.013) -- a confident wrong scale.  So each
+# (object, dimension) group is combined first -- median span,
+# which also kills a single frame's wild outline (one frame's
+# keyboard span reads double, 21.471 against ten frames'
+# 10.6-10.8) -- at the single-measurement span uncertainty, and
+# the solver counts groups.  The solver's outlier rejection then
+# arbitrates between distinct rulers, as before.
+# ---------------------------------------------------------------------------
+
+AUTO_FRAME_SPREAD_EVERY = 12
+AUTO_FRAME_SPREAD_MAX = 10
+
+
+def select_frame_spread(frame_names, primary=None, *,
+                        every=AUTO_FRAME_SPREAD_EVERY,
+                        max_frames=AUTO_FRAME_SPREAD_MAX) -> list[str]:
+    """Choose a deterministic spread of a run's frames.
+
+    Every ``every``-th frame of the sorted model order, plus the
+    primary frame (the one the specification names) wherever it
+    falls; if the result would exceed ``max_frames``, the stride
+    doubles until it fits, and the primary is never dropped (when
+    the cap is full, the selected frame nearest the primary in
+    model order gives way to it).  The choice depends only on the
+    frame list and the parameters -- never on any measurement
+    outcome.
+    """
+    names = sorted(frame_names)
+    if not names:
+        return []
+    if primary not in names:
+        primary = None
+    stride = max(1, int(every))
+    cap = max(1, int(max_frames))
+    picked = names[::stride]
+    while (len(picked)
+           + (1 if primary is not None and primary not in picked
+              else 0)) > cap and stride < len(names):
+        stride *= 2
+        picked = names[::stride]
+    if primary is not None and primary not in picked:
+        if len(picked) < cap:
+            picked.append(primary)
+        elif picked:
+            p_idx = names.index(primary)
+            nearest = min(
+                picked, key=lambda f: abs(names.index(f) - p_idx))
+            picked[picked.index(nearest)] = primary
+        else:
+            picked = [primary]
+        picked.sort(key=names.index)
+    return picked
+
+
+def _auto_box_summary(measurement):
+    """The decision-relevant fields of a box measurement."""
+    if measurement is None:
+        return None
+    return {
+        "spans": [measurement["span_long"], measurement["span_short"]],
+        "suspect_outline": bool(measurement["suspect_outline"]),
+        "plane_residual_rel": measurement.get("plane_residual_rel"),
+        "estimator": measurement.get("estimator"),
+    }
+
+
+def _auto_outline_summary(entry):
+    """The decision-relevant fields of an outline candidate entry."""
+    measurement = entry.get("measurement")
+    if measurement is None:
+        return None
+    span_a, span_b = measurement["span_a"], measurement["span_b"]
+    shares = [s for s in (measurement.get("support_min_share_a"),
+                          measurement.get("support_min_share_b"))
+              if s is not None]
+    return {
+        "spans": [span_a, span_b],
+        "spans_long_short": [max(span_a, span_b), min(span_a, span_b)],
+        "suspect_outline": bool(measurement["suspect_outline"]),
+        "plane_residual_rel": measurement.get("plane_residual_rel"),
+        "suspect_warp": bool(measurement.get("suspect_warp")),
+        "warp_rel": measurement.get("warp_rel"),
+        "corner_substitutions": len(
+            measurement.get("corner_substitutions") or []),
+        "support_min_share": min(shares) if shares else None,
+        "spread_log": entry.get("implied_scale_spread_log"),
+        "selection": entry.get("selection"),
+        "truncated": bool(entry.get("truncated")),
+    }
+
+
+def _auto_frame_table_row(frame_name, auto_report, detections,
+                          render_info=None) -> dict:
+    """Compact one frame of a multi-frame automatic run.
+
+    The full per-frame report is about 140 KB of candidate
+    measurements; the table keeps what a reader needs to see why
+    each frame did or did not contribute: the detection outcome,
+    every box candidate's gate outcome and headline diagnostics,
+    every outline attempt's winner and blocking reason, and the
+    observations the frame produced.
+    """
+    detections = detections or {}
+    row = {
+        "frame": frame_name,
+        "render": render_info,
+        "detection_available": bool(detections.get("available")),
+        "detection_reason": detections.get("reason"),
+        "boxes_detected": {
+            entry["label"]: len(entry.get("boxes_xyxy", []))
+            for entry in detections.get("detections", [])},
+        "verdict": auto_report.get("verdict"),
+        "objects": {},
+    }
+    for obj_row in auto_report.get("objects", []):
+        entry = {
+            "object": obj_row["object"],
+            "status": obj_row["status"],
+            "route": obj_row.get("route"),
+            "boxes": [],
+            "outline_attempts": [],
+            "observations": [],
+        }
+        for cand in obj_row.get("candidates", []):
+            entry["boxes"].append({
+                "index": cand["index"],
+                "score": cand["detector_score"],
+                "box_image": cand["box_image"],
+                "usable": bool(cand.get("usable")),
+                "gate_reasons": cand.get("gate_reasons", []),
+                "spread_log": cand.get("implied_scale_spread_log"),
+                "measurement": _auto_box_summary(
+                    cand.get("measurement")),
+                "error": cand.get("error"),
+            })
+        outline = obj_row.get("outline") or {}
+        for attempt in outline.get("attempts", []):
+            att = {"box_candidate": attempt.get("box_candidate"),
+                   "reason": attempt.get("reason"),
+                   "used": bool(attempt.get("used")),
+                   "winner": None}
+            entries = attempt.get("candidates") or []
+            winner = next((e for e in entries if e.get("winner")),
+                          None)
+            if winner is not None:
+                att["winner"] = _auto_outline_summary(winner)
+            elif attempt.get("measurement") is not None:
+                att["winner"] = _auto_outline_summary(attempt)
+            entry["outline_attempts"].append(att)
+        for obs in auto_report.get("observations", []):
+            if not obs["name"].startswith(obj_row["object"] + " "):
+                continue
+            dist = (obj_row["lookups"].get(obs["dimension"])
+                    or {}).get("distribution")
+            entry["observations"].append({
+                "dimension": obs["dimension"],
+                "relative_span": obs["relative_span"],
+                "implied_scale": (dist["median_m"]
+                                  / obs["relative_span"]
+                                  if dist else None),
+                "route": ("colour-outline"
+                          if "(colour outline)" in obs["name"]
+                          else "box"),
+            })
+        row["objects"][obj_row["label"]] = entry
+    return row
+
+
+def _representative_measurement(obj_row, route):
+    """The full measurement dict behind one object's observation."""
+    if route == "box":
+        selected = obj_row.get("selected_candidate")
+        for cand in obj_row.get("candidates", []):
+            if cand["index"] == selected:
+                return cand.get("measurement")
+        return None
+    outline = obj_row.get("outline") or {}
+    for attempt in outline.get("attempts", []):
+        if attempt.get("used"):
+            return attempt.get("measurement")
+    return None
+
+
+def auto_solve_rulers_multiframe(frames, objects, *,
+                                 cache_dir: str | None = None,
+                                 evidence_store: str | None = None,
+                                 offline: bool = False,
+                                 refresh: bool = False,
+                                 span_rel_uncertainty: float
+                                 = AUTO_SPAN_REL_UNCERTAINTY,
+                                 solve_options: dict | None = None
+                                 ) -> dict:
+    """Run the automatic solve over several frames of one scene.
+
+    ``frames`` is a list of ``{"frame", "point_map", "detections",
+    "render"}`` entries (the point map may be None when the
+    frame's detection is unavailable; such a frame is recorded in
+    the table and contributes nothing).  Each available frame runs
+    the single-frame path (:func:`auto_solve_rulers`) untouched --
+    same gates, same arbitration -- and the observations that pass
+    are pooled by (object, dimension): the group's combined
+    observation carries the median span at the single-measurement
+    uncertainty, for the reasons in the section header.  The
+    gated solver then judges the combined observations exactly as
+    it judges a single frame's.  The report carries the per-frame
+    table, the ruler groups with every frame's span, and the
+    combined solve.
+    """
+    table = []
+    groups: dict = {}
+    group_order: list = []
+    for frame in frames:
+        name = frame["frame"]
+        detections = frame.get("detections") or {}
+        if detections.get("available") \
+                and frame.get("point_map") is not None:
+            rep = auto_solve_rulers(
+                frame["point_map"], detections, objects,
+                cache_dir=cache_dir, evidence_store=evidence_store,
+                offline=offline, refresh=refresh,
+                span_rel_uncertainty=span_rel_uncertainty,
+                solve_options=solve_options)
+        else:
+            rep = {"available": False,
+                   "reason": detections.get(
+                       "reason", "detector unavailable"),
+                   "objects": [], "observations": [], "solve": None,
+                   "verdict": "rejected"}
+        table.append(_auto_frame_table_row(
+            name, rep, detections, frame.get("render")))
+        rows_by_object = {r["object"]: r
+                          for r in rep.get("objects", [])}
+        for obs in rep.get("observations", []):
+            owner = None
+            for obj_name, obj_row in rows_by_object.items():
+                if obs["name"].startswith(obj_name + " "):
+                    owner = obj_row
+                    break
+            if owner is None:
+                continue
+            lookup = owner["lookups"].get(obs["dimension"]) or {}
+            dist = lookup.get("distribution")
+            if dist is None:
+                continue
+            route = ("colour-outline"
+                     if "(colour outline)" in obs["name"] else "box")
+            key = (owner["object"], obs["dimension"])
+            if key not in groups:
+                groups[key] = {
+                    "object": owner["object"],
+                    "label": owner["label"],
+                    "dimension": obs["dimension"],
+                    "distribution": dist,
+                    "lookup_status": lookup.get("status"),
+                    "entries": [],
+                }
+                group_order.append(key)
+            groups[key]["entries"].append({
+                "frame": name,
+                "relative_span": obs["relative_span"],
+                "implied_scale": dist["median_m"]
+                / obs["relative_span"],
+                "route": route,
+                "measurement": _representative_measurement(
+                    owner, route),
+            })
+
+    combined: list[RulerObservation] = []
+    group_rows = []
+    for key in group_order:
+        group = groups[key]
+        spans = [e["relative_span"] for e in group["entries"]]
+        median_span = float(np.median(spans))
+        representative = min(
+            group["entries"],
+            key=lambda e: abs(e["relative_span"] - median_span))
+        implied = [e["implied_scale"] for e in group["entries"]]
+        obs = RulerObservation(
+            name=(f"{group['object']} {group['dimension']} "
+                  f"(multi-frame median of {len(spans)} frames)"),
+            query=group["object"],
+            dimension=group["dimension"],
+            relative_span=median_span,
+            span_rel_uncertainty=float(span_rel_uncertainty))
+        obs.size = SizeDistribution.from_dict(group["distribution"])
+        combined.append(obs)
+        group_rows.append({
+            "object": group["object"],
+            "label": group["label"],
+            "dimension": group["dimension"],
+            "frames": [e["frame"] for e in group["entries"]],
+            "routes": sorted({e["route"] for e in group["entries"]}),
+            "spans": spans,
+            "implied_scales": implied,
+            "implied_spread_log": (
+                max(math.log(v) for v in implied)
+                - min(math.log(v) for v in implied)
+                if len(implied) > 1 else 0.0),
+            "median_span": median_span,
+            "implied_scale_median": (group["distribution"]["median_m"]
+                                     / median_span),
+            "lookup_status": group["lookup_status"],
+            "distribution": group["distribution"],
+            "representative_frame": representative["frame"],
+            "representative_measurement":
+                representative["measurement"],
+        })
+
+    options = {"accept_std_log": 0.05, "outlier_z": 3.0,
+               "min_rulers": 2}
+    if solve_options:
+        options.update(solve_options)
+    result = solve_scale(combined, **options) if combined else None
+    return {
+        "available": True,
+        "multiframe": True,
+        "frames": table,
+        "ruler_groups": group_rows,
+        "observations": [
+            {"name": obs.name, "dimension": obs.dimension,
+             "relative_span": obs.relative_span,
+             "span_rel_uncertainty": obs.span_rel_uncertainty}
+            for obs in combined],
+        "solve": result.to_dict() if result is not None else None,
+        "verdict": ("accepted"
+                    if result is not None and result.accepted
+                    else "rejected"),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Command-line interface
 # ---------------------------------------------------------------------------
 
@@ -6211,6 +6570,26 @@ def load_ruler_spec(path: str) -> dict:
         if not isinstance(objects, list) or not objects:
             raise ValueError(
                 "\"auto\" needs a non-empty \"objects\" list")
+        frames_opt = auto.get("frames")
+        if frames_opt is not None and (
+                not isinstance(frames_opt, list) or not frames_opt
+                or not all(isinstance(f, str) for f in frames_opt)):
+            raise ValueError(
+                "\"frames\" in an \"auto\" specification must be "
+                "a non-empty list of frame names")
+        for key in ("frame_spread_every", "frame_spread_max"):
+            if key in auto and (
+                    not isinstance(auto[key], int)
+                    or isinstance(auto[key], bool)
+                    or auto[key] < 1):
+                raise ValueError(
+                    f"\"{key}\" in an \"auto\" specification "
+                    "must be a positive integer")
+        if "image_dir" in auto and not isinstance(
+                auto["image_dir"], str):
+            raise ValueError(
+                "\"image_dir\" in an \"auto\" specification "
+                "must be a directory path")
         for obj in objects:
             if "label" not in obj or not obj.get("dimensions"):
                 raise ValueError(
@@ -6439,6 +6818,186 @@ def _workflow_lookup(meas_spec, ruler, dimension, evidence_store,
     return obs, status, dist
 
 
+def _auto_frame_spread(spec, inp) -> list[str] | None:
+    """The frame spread for a mesh_render auto specification.
+
+    An explicit ``"frames"`` list in the auto section wins (the
+    specification's own frame is added at the head when missing).
+    Otherwise the spread is chosen from the run's COLMAP model by
+    :func:`select_frame_spread` with the auto section's
+    ``frame_spread_every`` / ``frame_spread_max`` parameters.
+    Returns None when the model holds a single frame (or cannot
+    be read), leaving the single-frame path in charge.
+    """
+    auto = spec["auto"]
+    primary = inp["frame"]
+    if auto.get("frames"):
+        frames = list(auto["frames"])
+        if primary not in frames:
+            frames.insert(0, primary)
+        return frames
+    try:
+        images = read_colmap_images(
+            os.path.join(inp["sparse_dir"], "images.bin"))
+    except Exception:
+        return None
+    if len(images) <= 1:
+        return None
+    return select_frame_spread(
+        sorted(images), primary,
+        every=int(auto.get("frame_spread_every",
+                           AUTO_FRAME_SPREAD_EVERY)),
+        max_frames=int(auto.get("frame_spread_max",
+                                AUTO_FRAME_SPREAD_MAX)))
+
+
+def _run_auto_multiframe_workflow(spec, out, primary_point_map,
+                                  primary_render_info,
+                                  input_hash_before, cache_dir,
+                                  offline, refresh, spread):
+    """The multi-frame automatic branch (iteration 24).
+
+    Renders the mesh through each spread frame's camera, detects
+    on that frame's photograph (the primary frame's named image;
+    the other frames' images sit beside it, named by frame --
+    ``image_dir`` in the auto section overrides the directory),
+    and pools the frames' gate-passing observations with
+    :func:`auto_solve_rulers_multiframe`.  The report carries the
+    per-frame table under ``auto.frames`` and the combined solve
+    in the usual top-level fields; the scaled PLY is written only
+    on an accepted verdict, exactly as in the single-frame
+    branch.
+    """
+    inp = spec["input"]
+    input_path = inp["path"]
+    auto = spec["auto"]
+    image_dir = auto.get("image_dir") or os.path.dirname(
+        os.path.abspath(auto["image"]))
+    labels = [obj["label"] for obj in auto["objects"]]
+    frames = []
+    for frame_name in spread:
+        if frame_name == inp["frame"]:
+            image_path = auto["image"]
+            point_map = primary_point_map
+            render_info = primary_render_info
+        else:
+            image_path = os.path.join(image_dir, frame_name)
+            point_map = None
+            render_info = None
+        if not os.path.isfile(image_path):
+            frames.append({
+                "frame": frame_name, "point_map": None,
+                "render": None,
+                "detections": {
+                    "available": False,
+                    "reason": f"frame image not found: {image_path}",
+                    "detections": []},
+            })
+            continue
+        if point_map is None:
+            point_map, render_info = render_mesh_point_map(
+                input_path, inp["sparse_dir"], frame_name)
+        frames.append({
+            "frame": frame_name, "point_map": point_map,
+            "render": render_info,
+            "detections": detect_rulers(image_path, labels),
+        })
+    options = spec.get("options", {})
+    solve_options = {
+        key: options[key]
+        for key in ("accept_std_log", "outlier_z", "min_rulers")
+        if key in options
+    }
+    multi = auto_solve_rulers_multiframe(
+        frames, auto["objects"], cache_dir=cache_dir,
+        evidence_store=str(out / "evidence"), offline=offline,
+        refresh=refresh, solve_options=solve_options or None)
+    solve = multi.get("solve")
+    measurement_rows = []
+    for group in multi.get("ruler_groups", []):
+        measurement_rows.append({
+            "ruler": f"{group['object']} {group['dimension']}",
+            "outline": (f"multi-frame median "
+                        f"({len(group['frames'])} frames)"),
+            "shrink": 0.0,
+            "edges": [],
+            "measurement": group["representative_measurement"] or {},
+        })
+    lookup_rows = {}
+    for group in multi.get("ruler_groups", []):
+        lookup_rows[f"{group['object']} {group['dimension']}"] = {
+            "status": group["lookup_status"],
+            "route": "auto (multi-frame)",
+            "distribution": group["distribution"],
+        }
+    report: dict = {
+        "scene": spec.get("scene", ""),
+        "input": {
+            "kind": inp["kind"],
+            "path": input_path,
+            "sha256_before": input_hash_before,
+            "render": primary_render_info,
+        },
+        "verdict": multi["verdict"],
+        "auto": _jsonable(multi),
+        "detection": {
+            "available": any(t["detection_available"]
+                             for t in multi["frames"]),
+            "image": auto["image"],
+            "reason": None,
+            "frames": spread,
+        },
+        "measurements": measurement_rows,
+        "lookups": lookup_rows,
+    }
+    if solve is not None:
+        for key, value in solve.items():
+            report.setdefault(key, value)
+    else:
+        report.update({
+            "accepted": False,
+            "scale_m_per_unit": None,
+            "reasons": [
+                "no usable ruler observations: none of the "
+                f"{len(spread)} frames in the spread produced a "
+                "gate-passing observation (see the per-frame "
+                "table under \"auto\")"
+            ],
+            "rulers_used": [],
+            "rulers_rejected": [],
+            "leave_one_out": [],
+        })
+    reference = spec.get("reference_m_per_unit")
+    if reference:
+        report["reference_m_per_unit"] = float(reference)
+        report["error_vs_reference"] = (
+            report["scale_m_per_unit"] / float(reference) - 1.0
+            if report["verdict"] == "accepted"
+            and report.get("scale_m_per_unit") else None)
+
+    if report["verdict"] != "accepted":
+        report["scaled_ply"] = "not written: scale was rejected"
+    else:
+        scaled_path = out / (Path(input_path).stem + "_scaled.ply")
+        count = scale_ply(input_path, str(scaled_path),
+                          report["scale_m_per_unit"])
+        report["scaled_ply"] = {
+            "input": input_path,
+            "output": str(scaled_path),
+            "vertices_scaled": count,
+        }
+    report["input"]["sha256_after"] = _sha256_file(input_path)
+    report["input"]["unchanged"] = (
+        report["input"]["sha256_after"] == input_hash_before)
+
+    text = json.dumps(_jsonable(report), indent=2)
+    (out / "scale-report.json").write_text(text + "\n",
+                                           encoding="utf-8")
+    (out / "scale-report.txt").write_text(
+        format_scale_summary(report) + "\n", encoding="utf-8")
+    return report
+
+
 def _run_auto_workflow(spec, out, point_map, render_info,
                        input_hash_before, cache_dir, offline, refresh):
     """The automatic branch of the packaged workflow (iteration 17).
@@ -6455,6 +7014,13 @@ def _run_auto_workflow(spec, out, point_map, render_info,
     kind = inp["kind"]
     input_path = inp["path"]
     auto = spec["auto"]
+    if kind == "mesh_render":
+        spread = _auto_frame_spread(spec, inp)
+        if spread is not None and len(spread) > 1:
+            return _run_auto_multiframe_workflow(
+                spec, out, point_map, render_info,
+                input_hash_before, cache_dir, offline, refresh,
+                spread)
     detections = detect_rulers(
         auto["image"], [obj["label"] for obj in auto["objects"]])
     options = spec.get("options", {})
