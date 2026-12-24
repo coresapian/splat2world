@@ -3440,3 +3440,134 @@ surface; a cloud projection of one would inherit that),
 and the remaining shortfalls stand as at iteration 28 --
 the pooled 355 ml can rests on one source, frame 420
 defeats detection, and no second capture exists.
+
+## Frame 420: the objects separate in the image, not in the depth map (iteration 30)
+
+Frame 420 was the last scene with no automatic solve: the
+detector returns one box (the keyboard's) for both prompts,
+the box route's cross-pairing was the iteration-21 false
+consensus, and the colour-outline route's quadrilateral
+merges the keyboard with the touching laptop's deck. This
+iteration asked whether a third outline source --
+segmentation masks -- separates the two touching objects.
+The answer is a diagnosis, and it closes the frame-420
+question: the objects separate cleanly in the image, by
+rephrased detection and by masks, and the keyboard measures
+to standard from its mask; the laptop base does not measure
+from this frame at all, by any route, the hand-picked route
+included, because this frame's depth map renders the base
+11 to 18 percent large. No route is wired. The frame-420
+gated test keeps pinning the honest rejection, now with the
+blocker named as the frame's depth data rather than
+detection.
+
+### The detector sweep: boxes separate, box measurements do not
+
+Twelve prompts (eight laptop phrasings, four keyboard
+phrasings) at box thresholds 0.25 / 0.20 / 0.15 / 0.10 on
+frame 420 (284 boxes recorded). The shipped configuration
+("laptop", 0.25) returns only the keyboard's box, as
+iteration 21 pinned. But the laptop base's box does exist
+in the detector's answer:
+
+| Prompt | Threshold | Laptop box (image px) | Score | IoU vs hand box |
+|---|---|---|---|---|
+| notebook computer | 0.25 | [702, 397, 1338, 1395] | 0.262 | 0.808 |
+| MacBook | 0.25 | [697, 396, 1336, 1394] | 0.260 | 0.811 |
+| laptop | 0.20 | [706, 398, 1337, 1393] | 0.231 | 0.804 |
+
+Thresholds 0.15 and 0.10 add only noise boxes. Rephrasing
+therefore separates the objects as rectangles. It does not
+separate them as measurements: the box route on the
+redetected laptop box reads span_long 0.4838 m and
+span_short 0.2696 m against the true 0.3127 / 0.2212 m,
+with coverage support 0.035 on the long axis and an
+implied-scale spread of 0.238, over the 0.20 self-consistency
+ceiling -- the box's single-plane fit still merges the
+base with the touching keyboard, exactly as the shipped
+keyboard box does on this frame (spread 0.379, the
+iteration-21 contamination). A separated rectangle whose
+measurement merges is not a separated ruler, so the sweep
+alone changes nothing downstream; its boxes are, however,
+what prompts the segmenter below.
+
+### The segmenter and the masks
+
+Segmenter: facebook/sam-vit-base (Segment Anything Model,
+ViT-Base), about 1.13 GB across formats in the local cache;
+licence: the SAM licence. It lives in the detector
+environment only, like the detector and the line segment
+detector before it. Prompt strategy: one box prompt per
+object (the shipped keyboard box; the redetected laptop
+box), three multimask proposals per box, and a grid of
+point prompts over the frame as a cross-check. Scored
+against the hand-picked outlines:
+
+| Object | Best box-prompt mask IoU | Predicted IoU | Grid best IoU |
+|---|---|---|---|
+| keyboard | 0.886 | 0.971 | 0.910 |
+| laptop base | 0.816 | 0.907 | 0.769 |
+
+The viewed overlays confirm the numbers: the best keyboard
+mask covers exactly the external keyboard, and the best
+laptop mask covers exactly the laptop base -- not the
+screen, not the keyboard. One caution is recorded for any
+future wiring: ranking proposals by the segmenter's own
+predicted IoU picks the wrong laptop mask (a sub-part,
+predicted 0.925, true IoU 0.482) over the whole-base mask
+(predicted 0.907, true IoU 0.816), so mask proposals would
+need the same measurement arbitration as outline
+candidates. Simplified to quadrilaterals, the best masks
+deviate from their mask boundaries by at most 57.0 px
+(keyboard, mean 20.7) and 39.3 px (laptop base, mean 5.5).
+
+### The footprints: the keyboard measures, the laptop cannot
+
+Each best mask, as a simplified quadrilateral through the
+existing rectangle footprint on frame 420's metric point
+map (true sizes: keyboard 0.4338 / 0.1348 m, laptop base
+0.3127 / 0.2212 m):
+
+| Route | Keyboard long / short | Laptop long / short |
+|---|---|---|
+| mask quadrilateral | 0.4380 (+0.96%) / 0.1329 (-1.38%) | 0.3568 (+14.11%) / 0.2460 (+11.21%) |
+| mask polygon (all simplification levels) | +0.35% / +1.22% at the best level | long axis +14 to +16% at every level |
+| mask as region (principal-axis extents) | 0.4514 (+4.05%) / 0.1284 (-4.77%), spread 0.089 | 0.3680 (+17.67%) / 0.2557 (+15.58%), spread 0.018 |
+| hand-picked quadrilateral (control) | 0.4313 / 0.1329-0.1347 (iteration 14) | spans 0.370 / 0.357 / 0.239 / 0.238; corner distances +11% / +15% / +11% / -16% |
+
+The keyboard's mask quadrilateral matches the iteration-14
+hand measurements on this frame (width 0.4313 m; depth
+0.1329 m trimmed, 0.1347 m coverage-supported) to within
+1.6 percent, suspect flag clear, coverage support
+0.818 / 0.693: the mask route clears the bar for the
+keyboard. The laptop fails it under every route, and the
+control row is the decisive evidence: a hand-picked
+quadrilateral on the same point map reads the same
+inflation, so the defect is not in any outline. The same
+laptop reads within 1 percent on frames 250 and 120 of the
+same capture, and the keyboard reads within 1.4 percent on
+this frame's map, so the map is not globally wrong: at
+this frame's grazing viewpoint the deck's fitted plane
+residual is 1.1 mm -- the depth renders the base as a
+clean, coherent, oversized surface, and no outline source
+can recover a size the depth data does not contain.
+
+Wiring the mask route anyway would hand the solver a sound
+keyboard ruler and a laptop ruler about 0.15 of log space
+away from it; the posterior gate would reject the frame, as
+designed, and the route's only live effect would be a
+differently worded rejection bought with a segmenter
+dependency in the automatic path. It is therefore not
+shipped, and the redetected phrasings are not wired either:
+their box measurements merge (above), so they too would
+only reword the rejection. What would change the answer is
+a frame of this scene where the base is seen less obliquely
+-- frames 250 and 120 already solve -- or depth data on
+this surface that is faithful at this angle.
+
+The remaining shortfalls stand as at iteration 29, with
+frame 420 recharacterised: the pooled 355 ml can rests on
+one source, no second capture exists, and frame 420's
+blocker is its depth data at this viewpoint, not detection
+and not segmentation, both of which now separate its
+objects in the image.
