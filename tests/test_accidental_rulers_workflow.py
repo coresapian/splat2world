@@ -991,6 +991,223 @@ def test_live_outline_line_diagnosis_mesh(tmp_path, monkeypatch):
     _, _, near_spread = spans(_shift_quad_edge(quad, 0, 25.0))
     assert near_spread > 0.25, near_spread
 
+
+# ---------------------------------------------------------------------------
+# Iteration 27: the far end edge has no surface break to
+# read (diagnosis only, no library change).
+#
+# Iteration 26 named the winner outline's far end edge --
+# inset about 25 px, worth about +1.35 units of long span
+# at +25 px -- as the next lever, and asked what in the
+# point map marks the deck's far edge.  The proposed
+# build was an end-edge extension driven by surface
+# continuation: fit a local surface to the interior band
+# inside an end edge, extrapolate it across the strip
+# outside, and extend the edge while the strip continues
+# the surface.  Measured on frames 246 and 241, the
+# statistic does not separate an inset end edge from a
+# true one, in any of its three forms:
+#
+# * One plane over the whole interior band: both edges'
+#   strips depart at once (near medians -0.54 / -0.83 /
+#   -1.03 units over the 0-12 / 12-25 / 25-40 px bands;
+#   far +0.64 / +1.06 / +1.55) -- the deck's warp defeats
+#   a single plane as a local model.
+# * Per-bin local planes (eight bins along the edge):
+#   the outside profiles are smooth ramps on both edges,
+#   and the hand outline's near edge -- a true edge with
+#   the desk beyond it -- ramps the same way (-0.20 to
+#   -0.99).  A smooth departure is what any two distinct
+#   planes do; it does not certify the same surface.
+# * Trend extrapolation (a quadratic height field over
+#   the interior band, residual scale about 0.27 units):
+#   the winner's inset far edge and the hand outline's
+#   true far edge, about 25 px apart on frame 246, read
+#   the same departure profile to within 0.11 units in
+#   every 5 px band from 0 to 45 px (both +0.48 at 0-5,
+#   both about +1.9 at 40-45), densities alike; the two
+#   near edges share a profile the same way.  The mesh
+#   renders deck and hinge as one continuous warped
+#   surface, so the deck's far boundary is not a surface
+#   event in the point map -- no break, no density
+#   cliff, no trend change at either edge.
+#
+# An extension rule driven by surface continuation would
+# therefore extend nothing on this mesh: the far edge's
+# strip departs from the deck's local trend exactly as a
+# true edge's strip does.  The assertions below pin the
+# trend-extrapolation profiles (the strongest form) on
+# both frames so the attribution is not re-litigated.
+# The helpers are test-local, as iteration 26's were;
+# no library code changed in iteration 27.
+# ---------------------------------------------------------------------------
+
+
+def _bilinear_grid(arr, xs, ys):
+    """Vectorised twin of ar._bilinear_sample (the same
+    formula and clamping) over sample grids."""
+    x0 = np.floor(xs).astype(int)
+    y0 = np.floor(ys).astype(int)
+    x1 = np.minimum(x0 + 1, arr.shape[1] - 1)
+    y1 = np.minimum(y0 + 1, arr.shape[0] - 1)
+    x0 = np.maximum(x0, 0)
+    y0 = np.maximum(y0, 0)
+    dx = (xs - x0)[..., None]
+    dy = (ys - y0)[..., None]
+    return (arr[y0, x0] * (1 - dx) * (1 - dy)
+            + arr[y0, x1] * dx * (1 - dy)
+            + arr[y1, x0] * (1 - dx) * dy
+            + arr[y1, x1] * dx * dy)
+
+
+def _strip_grid(point_map, a, b, n, s_lo, s_hi):
+    """Finite bilinear samples in the strip s in
+    [s_lo, s_hi) across edge a->b (n = outward normal),
+    with the strip's finite-sample density."""
+    d = b - a
+    n_t = max(int(float(np.linalg.norm(d))), 50)
+    ts = np.linspace(0.0, 1.0, n_t)
+    ss = np.arange(s_lo, s_hi, 1.0) + 0.5
+    tt, ssg = np.meshgrid(ts, ss)
+    pts = _bilinear_grid(point_map, a[0] + d[0] * tt + n[0] * ssg,
+                         a[1] + d[1] * tt + n[1] * ssg)
+    finite = np.all(np.isfinite(pts), axis=-1)
+    return pts[finite], float(finite.mean())
+
+
+def _strip_departure_profile(point_map, quad, index):
+    """(density, median departure) per 5 px band outside
+    edge ``index``, against the interior band's trend.
+
+    The interior band (25 px inside the edge) gets a
+    robust plane fit and a quadratic height field over
+    it; each outside band's departure is its samples'
+    signed distance to the plane minus the quadratic's
+    extrapolated value -- how far the strip sits from
+    where the interior surface's own trend puts it.
+    """
+    q = [np.array(c, dtype=float) for c in quad]
+    centroid = np.mean(q, axis=0)
+    a, b = q[index], q[(index + 1) % 4]
+    d = b - a
+    dn = d / np.linalg.norm(d)
+    n = np.array([-dn[1], dn[0]])
+    if np.dot(n, (a + b) / 2.0 - centroid) < 0:
+        n = -n
+    interior, _density = _strip_grid(point_map, a, b, n, -25.0, 0.0)
+    origin, normal, _std = ar._robust_plane_fit(interior)
+    e3 = np.array([dn[0], dn[1], 0.0])
+    u_axis = e3 - normal * float(e3 @ normal)
+    u_axis /= np.linalg.norm(u_axis)
+    v_axis = np.cross(normal, u_axis)
+
+    def design(pts):
+        rel = pts - origin
+        uu, vv = rel @ u_axis, rel @ v_axis
+        return np.stack([np.ones(len(rel)), uu, vv, uu * uu,
+                         uu * vv, vv * vv], axis=1), rel @ normal
+
+    feats, ws = design(interior)
+    coef, *_ = np.linalg.lstsq(feats, ws, rcond=None)
+    bands = []
+    for k in range(9):
+        strip, density = _strip_grid(point_map, a, b, n,
+                                     5.0 * k, 5.0 * k + 5.0)
+        feats, ws = design(strip)
+        med = float(np.median(ws - feats @ coef))
+        bands.append((density, med))
+    return bands
+
+
+def test_live_outline_strip_diagnosis_mesh(tmp_path, monkeypatch):
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(PIPELINE_PLY) or not os.path.exists(
+            os.path.join(PIPELINE_SPARSE, "cameras.bin")):
+        pytest.skip("lidar-desk pipeline output not present on this machine")
+    if not os.path.isfile(os.path.join(DETECT_DIR, "bin", "python")):
+        pytest.skip("detector environment not present on this machine")
+    monkeypatch.setenv("ACCIDENTAL_RULERS_DETECT_DIR", DETECT_DIR)
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
+
+    objects = [
+        {"label": "laptop",
+         "object": "MacBook Pro 14-inch (real scene)",
+         "dimensions": [
+             {"dimension": "width", "extent": "long",
+              "lookup": {"known_size_m": 0.3127}},
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"known_size_m": 0.2212}}]},
+        {"label": "keyboard",
+         "object": "Logitech Signature Slim K950 (real scene)",
+         "dimensions": [
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"known_size_m": 0.1348}}]},
+    ]
+    profiles = {}
+    for frame in ("frame_000246.jpg", "frame_000241.jpg"):
+        point_map, _render = ar.render_mesh_point_map(
+            PIPELINE_PLY, PIPELINE_SPARSE, frame)
+        image = os.path.join(CAPTURE_DIR, "rgb", frame)
+        det = ar.detect_rulers(image, ["laptop", "keyboard"])
+        assert det["available"], det.get("reason")
+        rep = ar.auto_solve_rulers(
+            point_map, det, objects, offline=True,
+            evidence_store=str(tmp_path / "evidence"))
+        row = next(r for r in rep["objects"] if r["label"] == "laptop")
+        winner = None
+        for attempt in (row["outline"] or {}).get("attempts", []):
+            for cand in attempt.get("candidates", []):
+                if cand.get("winner"):
+                    winner = cand
+        assert winner is not None, row
+        quad = winner["quad_map"]
+        entry = {
+            "far": _strip_departure_profile(point_map, quad, 2),
+            "near": _strip_departure_profile(point_map, quad, 0),
+        }
+        if frame == "frame_000246.jpg":
+            # The hand outline's end edges (1 = far, 3 =
+            # near) are the true edges: the controls.
+            entry["hand_far"] = _strip_departure_profile(
+                point_map, QUAD, 1)
+            entry["hand_near"] = _strip_departure_profile(
+                point_map, QUAD, 3)
+        profiles[frame] = entry
+
+    p246 = profiles["frame_000246.jpg"]
+    p241 = profiles["frame_000241.jpg"]
+
+    # The inset far edge and the true far edge read the
+    # same strip profile, band by band (measured: within
+    # 0.11 units in all nine bands).
+    for (_d_w, m_w), (_d_h, m_h) in zip(p246["far"],
+                                        p246["hand_far"]):
+        assert abs(m_w - m_h) < 0.25, (m_w, m_h)
+
+    # The far strip departs from the interior trend at
+    # once and keeps departing -- it does not continue
+    # the surface -- on both frames; the near strip
+    # departs the other way.  Densities: the far strips
+    # are holey but never collapse; the near strips are
+    # nearly complete (the neighbouring surface is fully
+    # rendered), so density does not separate them
+    # either.
+    for prof in (p246, p241):
+        assert prof["far"][0][1] > 0.30, prof["far"][0]
+        assert prof["far"][-1][1] > 1.5, prof["far"][-1]
+        assert prof["near"][0][1] < -0.30, prof["near"][0]
+        assert prof["near"][-1][1] < -1.5, prof["near"][-1]
+        assert all(0.40 < d < 0.85 for d, _m in prof["far"])
+        assert all(d > 0.90 for d, _m in prof["near"])
+    assert p246["hand_near"][0][1] < -0.30
+
+    # Frame 241's far profile matches frame 246's
+    # (measured: within 0.01 in every band).
+    for (_d1, m1), (_d2, m2) in zip(p241["far"], p246["far"]):
+        assert abs(m1 - m2) < 0.25, (m1, m2)
+
 # ---------------------------------------------------------------------------
 # Iteration 17: "auto" specification validation (offline -- these
 # tests only load specifications; the automatic run itself is
