@@ -246,6 +246,10 @@ The specification's `input.kind` names what the corners mean:
 - `point_map`: a `.npy` point map (H x W x 3); corners are pixels.
 - `ply_points`: a PLY scene measured directly on its vertices with
   the point-cloud polygon footprint; corners are (x, y, z) points.
+  With an `auto` section and `sparse_dir` + `frame` named as for
+  `mesh_render`, the cloud is instead projected through that
+  frame's camera into a point map and the automatic path runs on
+  the projection (iteration 29).
 - `mesh_render`: a PLY mesh plus the COLMAP sparse model of its run
   (`sparse_dir`) and one `frame` name; a point map is rendered from
   the mesh through that frame's camera and the corners are pixels
@@ -3315,3 +3319,124 @@ hand-picked packaged workflow remains the more accurate
 route on this reconstruction, frame 420 still defeats
 detection, and the pooled 355 ml can still rests on one
 source.
+
+
+## Automatic solving for PLY point clouds (iteration 29)
+
+Since iteration 17 the automatic path has covered
+point-map-shaped inputs only: a `ply_points` specification
+could not carry an `auto` section, because a bare point
+cloud has no image to detect rulers in. But a cloud that
+comes out of a pipeline run does have an image -- the run's
+frames, with their COLMAP cameras. This iteration closes
+that gap: a `ply_points` input that also names `sparse_dir`
+and `frame` (the same fields a `mesh_render` input carries)
+may use `auto`; the cloud is projected through the frame's
+camera into a point map (`render_cloud_point_map`), and the
+existing automatic path -- detection on the frame's
+photograph, box route, outline fallback, arbitration,
+gates, the multi-frame pool -- runs on the projection
+unchanged. A cloud without the camera still rejects with
+the iteration-17 reason. The projection is a point-map
+builder, nothing more: no measurement logic is duplicated
+or cloud-specific downstream, and every report records the
+provenance (`input.render.source` is
+`"ply_points projection"`, with the splat radius and the
+coverage, per frame in the multi-frame table), so a
+projected map is never confused with a sensor map or a
+mesh render.
+
+### The obstacle, measured first
+
+Projecting points gives a sparse map. On the pipeline
+run's own mesh treated as a cloud (300,657 vertices through
+frame 246's camera, a 1934 x 1445 grid; the mesh render of
+the same frame covers 0.906 and its hand-outline spans are
+27.04 / 20.04 units), with each point drawn as a disc of
+the stated radius under z-buffering:
+
+| splat radius | Coverage | Hand spans (frame 246) | Hand spans (frame 241) |
+|---|---|---|---|
+| 0 (raw) | 0.063 | footprint cannot fit a plane | -- |
+| 1 | 0.240 | 28.88 / 26.71 (depth +33%) | -- |
+| 2 | 0.448 | 27.50 / 26.09 (depth +30%) | -- |
+| 3 | 0.665 | 27.46 / 20.41 (+1.6% / +1.8%) | 27.37 / 21.65 (depth +8.1%) |
+| 4 | 0.801 | 27.51 / 20.79 (+1.7% / +3.7%) | 27.28 / 20.11 (+1.4% / +0.4%) |
+| 5 | 0.899 | 27.58 / 20.71 | 27.58 / 20.71 |
+| 6 | 0.935 | 27.52 / 20.63 | 27.47 / 20.02 |
+
+At radii 1-2 the map is too sparse: the footprint's
+on-plane selection reaches past the deck's edge and the
+depth span reads a third long. Radius 3 is faithful on
+frame 246 but reads frame 241's depth 8 percent long;
+radius 4 holds both frames within +0.4 to +3.7 percent of
+the mesh render's readings, and larger radii gain
+coverage without gaining fidelity (the discs bridge
+edges). Radius 4 is the shipped default
+(`CLOUD_SPLAT_RADIUS_PX`); a specification may override it
+with the input's `splat_radius` (a non-negative integer).
+
+### The specification
+
+```json
+{
+  "scene": "lidar desk, 98-frame pipeline run (PLY cloud)",
+  "input": {
+    "kind": "ply_points",
+    "path": "/path/to/run/output/geometry/high_quality_mesh.ply",
+    "sparse_dir": "/path/to/run/work/scene_undistorted/sparse/0",
+    "frame": "frame_000246.jpg"
+  },
+  "auto": {
+    "image": "/path/to/capture/rgb/frame_000246.jpg",
+    "objects": ["... the usual per-object form ..."]
+  }
+}
+```
+
+The frame spread, `image_dir`, and the solve options work
+exactly as for `mesh_render`; the scaled PLY is written on
+an accepted verdict (the input cloud, scaled), and the
+original is never modified.
+
+### The proof: the pipeline mesh as a cloud
+
+The run's TSDF mesh PLY, vertices only, through the
+packaged workflow:
+
+- Single frame (frame 246): the mesh_render single-frame
+  stages reproduce. The laptop's outline winner measures
+  and is suspect-blocked with the payload recorded --
+  spans 25.38 / 19.92 against the mesh render's
+  25.38 / 20.31, spread 0.102 against 0.121, residual
+  0.061 against 0.062 (the depth term is the projection's
+  sparsity). The keyboard contributes exactly one
+  observation (10.793 against the mesh render's 10.692).
+  Verdict rejected, no scaled PLY, original unchanged.
+- Multi-frame (the gated test's stated spread of six
+  frames): ACCEPTED at 0.012131 m per unit, +5.65 percent
+  against the trajectory reference, posterior std 0.0318
+  -- against the mesh render's own acceptance at
+  0.012176 (+6.04 percent), a -0.4 percent difference. The
+  decomposition is the measured one: the laptop's depth
+  median reads 19.88 against the mesh render's 20.30 (the
+  sparsity term above, pulling the scale up), partly
+  offset by the keyboard contributing on three frames
+  instead of six. The same three rulers are used, the
+  iteration-25 override applies on the same two frames
+  with the same evidence recorded, a scaled PLY is
+  written, and the original mesh's hash is unchanged.
+
+Two gated tests pin both cases beside their mesh_render
+twins; offline tests pin the projection itself (z-buffer
+order, coverage, footprint spans on a synthetic cloud) and
+the specification validation (the camera-less rejection is
+unchanged; `splat_radius` is validated).
+
+What this does not change: the hand-picked `ply_points`
+route is untouched, a Gaussian splat PLY remains what
+iteration 7 measured it to be (its vertices are not a
+surface; a cloud projection of one would inherit that),
+and the remaining shortfalls stand as at iteration 28 --
+the pooled 355 ml can rests on one source, frame 420
+defeats detection, and no second capture exists.
