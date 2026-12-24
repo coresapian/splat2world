@@ -2947,3 +2947,129 @@ spread bound sits in a measured gap only 0.009 wide, which
 is why it never acts without the repeat condition behind
 it. A stronger reconstruction of this scene (or a new
 capture) remains the input that would change the numbers.
+
+## The width shortfall is not the long-edge line (iteration 26)
+
+Iteration 23 attributed the mesh deck winner's short width
+span (25.38 units against the hand outline's 27.04) to its
+front long-edge line: the segment group fits 78.0 degrees
+where the hand outline's corresponding line runs at 80.7,
+"so the fitted line cuts a wedge off the corner", and
+iteration 25's summary repeated the attribution. This
+iteration tested it directly -- a 3D-aware long-edge line
+selection was the proposed build -- and the attribution
+does not hold. The iteration stops at the diagnosis, by
+its own stop rule: the proposed statistic does not
+separate the lines, and the perturbation experiment shows
+the line is not the term. No library code changed.
+
+### The proposed statistic separates nothing
+
+The candidate statistic was the fraction of samples along
+a line that lie on the deck's fitted plane (the footprint's
+own fit, tolerance about 0.51 units), on the rendered
+point maps of frames 241 and 246:
+
+- The front long-edge group (frame 246, the laptop's true
+  detector box) is six segments, unanimous at 76.8 to 78.5
+  degrees, fitted line 78.03 degrees, total length 748 px.
+  Sampled on the point map, every segment reads on-plane
+  fraction 0.00, at median distances of 4.6 to 6.1 units
+  from the fitted plane.
+- The other long edge's group (the merged hinge and bezel
+  group, fitted line 82.77 degrees) also reads 0.00 on
+  every segment (median distances 2.4 to 5.0).
+- The hand outline's lines read the same: its 80.70-degree
+  line's inside and outside bands read on-plane fractions
+  0.000 and 0.000, identical to the winner's 77.99-degree
+  line; frame 241's winner edges read 0.000 throughout.
+
+The reason is the mesh itself: its surface is warped at
+the several-unit level against any single plane (the
+signed-distance field across the laptop region ramps from
+-7 to +7 units against the fitted plane; the plane
+residual std is about 1.4 units), so the fitted plane's
+tolerance band crosses the surface in a diagonal strip
+that does not run along the deck's edges. No edge line of
+this deck, right or wrong, carries an on-plane signal for
+a line statistic to read. A statistic that cannot separate
+the hand outline's own line from the fitted one is not a
+basis for a build.
+
+### The perturbation experiment: the line is not the term
+
+Rotating the winner quad's long edges on the rendered
+point map (corners rebuilt from the unchanged end lines,
+footprint re-measured at the automatic path's expand of
+0.03), frame 246:
+
+| change | long span | short span | spread |
+|---|---|---|---|
+| none (the winner) | 25.384 | 20.312 | 0.123 |
+| front long edge +2.7 degrees (to the hand angle) | 25.440 | 20.306 | 0.121 |
+| front long edge +3.5 degrees | 25.481 | 20.291 | 0.118 |
+| hinge long edge +1.5 degrees (toward its hand angle) | 25.379 | 20.310 | 0.123 |
+
+Frame 241 mirrors it (base 25.425; +2.7 degrees on the
+front long edge gives 25.485). The trimmed footprint spans
+are set by the on-plane point distribution inside the
+outline, and a two-to-three-degree line rotation moves
+them by at most 0.10 units -- about 6 percent of the
+1.66-unit gap to the hand workflow reading. The wedge is
+real geometry; it is a negligible term. The iteration-23
+attribution is corrected here: the front-face line is
+where the segments are, but it is not why the width reads
+short.
+
+### Where the gap actually sits (frame 246, measured)
+
+- Winner outline at expand 0.03: 25.384. Hand outline at
+  the same expand: 25.827. Hand outline at the packaged
+  workflow's expand of 0.12: 27.042. The expand term
+  (+1.21) belongs to the hand route's defaults; the winner
+  quad at expand 0.12 reads 30.044 / 28.272 -- the wider
+  gate admits the merged region around it -- so it is not
+  available to the automatic path.
+- The recoverable term is the far END edge's placement.
+  The winner's far end edge sits about 25 px inside the
+  deck's far edge (its segment group is an inset line;
+  iteration 23 recorded that the deck's far edge has no
+  segment group on its own line, its support split between
+  an inset group and an on-line fragment). Shifting that
+  edge outward on the winner quad: +12 px reads 25.946,
+  +25 px reads 26.733 with the self-consistency spread
+  tightening from 0.123 to 0.071; +40 px reaches the mesh's
+  far-edge hole band and the measurement raises (a corner's
+  bilinear cell is all holes). Shifting it inward degrades
+  span and spread together (at -25 px: 23.503, spread
+  0.200). The near end edge, by contrast, is correctly
+  placed: +25 px outward inflates both spans (27.839 /
+  26.524) and the spread worsens to 0.298 -- it admits the
+  neighbouring surface. Frame 241 mirrors every figure
+  (far edge +25 px: 26.753, spread 0.069; near edge +25 px:
+  spread 0.326).
+
+So the automatic width shortfall decomposes as: long-edge
+angles at most 0.10 units; the remaining outline-placement
+term concentrated in the far end edge (about +1.35 units
+available at +25 px before the hole band, of which the
+hand outline at equal expand realises +0.44); and the
+workflow's wider expand, which only a hand-tight outline
+can afford. A gated test pins the perturbation facts on
+frame 246 so the attribution is not re-litigated.
+
+What remains open, plainly: the far end edge's placement
+from the point map is the next lever for the automatic
+mesh accuracy -- a different mechanism from this
+iteration's long-edge target, needing its own
+diagnosis-first treatment (what in the point map marks
+the deck's far edge, given the surface's warp, and what
+stops the shift before the hole band and the screen
+base). Even recovered in full it addresses the width term
+only; the keyboard's +9.8 percent systematic on this mesh
+(iteration 25) is untouched by it. Everything else from
+iteration 25 stands: the automatic mesh solve is accepted
+at +6.04 percent, the hand-picked packaged workflow
+remains the more accurate route on this reconstruction,
+frame 420 still defeats detection, and the pooled 355 ml
+can still rests on one source.

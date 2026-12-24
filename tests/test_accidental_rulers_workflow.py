@@ -805,6 +805,192 @@ def test_live_workflow_auto_lidar_pipeline_mesh(tmp_path, monkeypatch):
         "multi-frame median")
 
 
+
+
+# ---------------------------------------------------------------------------
+# Iteration 26: the pipeline mesh's automatic width shortfall
+# is not the long-edge line -- the diagnosis, pinned.
+#
+# Iteration 23 attributed the deck winner's short width span
+# (25.38 units against the hand outline's 27.04) to its front
+# long-edge line: the segment group fits 78.0 degrees where
+# the hand outline's corresponding line runs at 80.7, "so the
+# fitted line cuts a wedge off the corner".  Iteration 26
+# tested that attribution directly, and it does not hold:
+#
+# * The proposed 3D discriminator -- the fraction of samples
+#   along a candidate line that lie on the deck's fitted
+#   plane -- separates nothing on this mesh.  The front
+#   group's six segments (76.8 to 78.5 degrees, unanimous)
+#   read on-plane fraction 0.00 (median distance 4.6 to 6.1
+#   units against the footprint tolerance 0.51); the other
+#   long edge's segments also read 0.00; the hand outline's
+#   80.7-degree line reads the same 0.000 in its inside and
+#   outside bands as the winner's line.  The mesh's surface
+#   is warped at the several-unit level against any single
+#   plane (the signed-distance field across the laptop
+#   region ramps -7 to +7 units; plane residual std about
+#   1.4), so the fitted plane's tolerance band crosses the
+#   surface in a diagonal strip that does not run along the
+#   deck's edges, and no edge line carries an on-plane
+#   signal.  Frame 241 reads identically.
+# * Rotating either long edge of the winner quad to (and
+#   past) the hand outline's angles moves the long span by
+#   at most 0.10 units -- the trimmed footprint spans are
+#   insensitive to the long-edge lines.  The wedge is real
+#   geometry and a negligible term.
+# * The live term is the far END edge: the winner's sits
+#   about 25 px inside the deck's far edge (its segment
+#   group is an inset line; iteration 23 recorded that the
+#   deck's far edge has no group on its own line).  Shifting
+#   it outward recovers the long span almost linearly
+#   (+12 px: 25.95; +25 px: 26.73, self-consistency spread
+#   0.123 to 0.071) until +40 px, where the corners reach
+#   the mesh's far-edge hole band and the measurement
+#   raises.  The near end edge is correctly placed:
+#   shifting it outward inflates both spans and the spread
+#   (to about 0.30).
+#
+# The assertions below pin those facts on frame 246 so the
+# attribution is not re-litigated; frame 241 mirrors them
+# (see ACCIDENTAL_RULERS.md, iteration 26).  No library code
+# changed in iteration 26: the brief's stop rule (the
+# statistic must separate the two lines) fired.
+# ---------------------------------------------------------------------------
+
+
+def _quad_edge_lines(quad):
+    q = [np.array(c, dtype=float) for c in quad]
+    return [(q[i], q[(i + 1) % 4] - q[i]) for i in range(4)]
+
+
+def _line_intersect(line_a, line_b):
+    (p1, d1), (p2, d2) = line_a, line_b
+    mat = np.stack([d1, -d2], axis=1)
+    if abs(np.linalg.det(mat)) < 1e-9:
+        return None
+    t = np.linalg.solve(mat, p2 - p1)[0]
+    return p1 + t * d1
+
+
+def _rotate_quad_edge(quad, index, degrees):
+    edges = _quad_edge_lines(quad)
+    p, d = edges[index]
+    mid = p + d / 2.0
+    rot = np.array([[np.cos(np.deg2rad(degrees)),
+                     -np.sin(np.deg2rad(degrees))],
+                    [np.sin(np.deg2rad(degrees)),
+                     np.cos(np.deg2rad(degrees))]])
+    new_edge = (mid - rot @ d / 2.0, rot @ d)
+    start = _line_intersect(edges[(index - 1) % 4], new_edge)
+    end = _line_intersect(new_edge, edges[(index + 1) % 4])
+    out = [np.array(c, dtype=float) for c in quad]
+    out[index] = start
+    out[(index + 1) % 4] = end
+    return [c.tolist() for c in out]
+
+
+def _shift_quad_edge(quad, index, pixels):
+    q = [np.array(c, dtype=float) for c in quad]
+    centroid = np.mean(q, axis=0)
+    a, b = q[index], q[(index + 1) % 4]
+    d = b - a
+    d = d / np.linalg.norm(d)
+    n = np.array([-d[1], d[0]])
+    if np.dot(n, (a + b) / 2.0 - centroid) < 0:
+        n = -n
+    out = list(q)
+    out[index] = a + n * pixels
+    out[(index + 1) % 4] = b + n * pixels
+    return [c.tolist() for c in out]
+
+
+def test_live_outline_line_diagnosis_mesh(tmp_path, monkeypatch):
+    if not os.path.isdir(CAPTURE_DIR):
+        pytest.skip("real LiDAR capture not present on this machine")
+    if not os.path.exists(PIPELINE_PLY) or not os.path.exists(
+            os.path.join(PIPELINE_SPARSE, "cameras.bin")):
+        pytest.skip("lidar-desk pipeline output not present on this machine")
+    if not os.path.isfile(os.path.join(DETECT_DIR, "bin", "python")):
+        pytest.skip("detector environment not present on this machine")
+    monkeypatch.setenv("ACCIDENTAL_RULERS_DETECT_DIR", DETECT_DIR)
+    ar._detection_check_cache.clear()
+    ar._detection_check_failures.clear()
+
+    point_map, _render = ar.render_mesh_point_map(
+        PIPELINE_PLY, PIPELINE_SPARSE, FRAME_NAME)
+    image = os.path.join(CAPTURE_DIR, "rgb", FRAME_NAME)
+    det = ar.detect_rulers(image, ["laptop", "keyboard"])
+    assert det["available"], det.get("reason")
+    objects = [
+        {"label": "laptop",
+         "object": "MacBook Pro 14-inch (real scene)",
+         "dimensions": [
+             {"dimension": "width", "extent": "long",
+              "lookup": {"known_size_m": 0.3127}},
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"known_size_m": 0.2212}}]},
+        {"label": "keyboard",
+         "object": "Logitech Signature Slim K950 (real scene)",
+         "dimensions": [
+             {"dimension": "depth", "extent": "short",
+              "lookup": {"known_size_m": 0.1348}}]},
+    ]
+    rep = ar.auto_solve_rulers(
+        point_map, det, objects, offline=True,
+        evidence_store=str(tmp_path / "evidence"))
+    row = next(r for r in rep["objects"] if r["label"] == "laptop")
+    winner = None
+    for attempt in (row["outline"] or {}).get("attempts", []):
+        for cand in attempt.get("candidates", []):
+            if cand.get("winner"):
+                winner = cand
+    assert winner is not None, row
+    quad = winner["quad_map"]
+
+    def spans(q):
+        meas = ar.rectangle_spans_from_point_map(
+            point_map, q, expand=ar.OUTLINE_EXPAND)
+        long_span = max(meas["span_a"], meas["span_b"])
+        short_span = min(meas["span_a"], meas["span_b"])
+        spread = abs(np.log((0.3127 / long_span)
+                            / (0.2212 / short_span)))
+        return long_span, short_span, float(spread)
+
+    base_long, base_short, base_spread = spans(quad)
+    assert 24.0 < base_long < 26.5, base_long
+    assert 19.0 < base_short < 21.5, base_short
+    assert base_spread < ar.AUTO_MAX_SELF_DISAGREEMENT_LOG
+
+    # The long-edge lines are not the term: rotating the
+    # front long edge (index 3) to the hand outline's angle
+    # and the hinge long edge (index 1) toward its hand
+    # angle moves the long span by less than 0.25 units
+    # (measured: +0.06 and +0.00).
+    for index, degrees in ((3, 2.7), (1, 1.5)):
+        rot_long, _, _ = spans(_rotate_quad_edge(quad, index,
+                                                 degrees))
+        assert abs(rot_long - base_long) < 0.25, (
+            index, rot_long, base_long)
+
+    # The far end edge is the term: +25 px outward recovers
+    # over a unit of long span and tightens the winner's
+    # self-consistency (measured: +1.35 units, spread
+    # 0.123 to 0.071); +40 px reaches the far-edge hole
+    # band and the measurement raises.
+    far_long, _, far_spread = spans(_shift_quad_edge(quad, 2,
+                                                     25.0))
+    assert far_long - base_long > 0.8, (far_long, base_long)
+    assert far_spread < base_spread
+    with pytest.raises(ValueError):
+        spans(_shift_quad_edge(quad, 2, 40.0))
+
+    # The near end edge is correctly placed: +25 px outward
+    # inflates the measurement into self-disagreement
+    # (measured spread about 0.30).
+    _, _, near_spread = spans(_shift_quad_edge(quad, 0, 25.0))
+    assert near_spread > 0.25, near_spread
+
 # ---------------------------------------------------------------------------
 # Iteration 17: "auto" specification validation (offline -- these
 # tests only load specifications; the automatic run itself is
