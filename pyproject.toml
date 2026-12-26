@@ -49,6 +49,7 @@ splat2world-scale = "accidental_rulers:scale_main"
 splat2world = "orchestrator:main"
 splat2world-validate = "validate:main"
 splat2world-4k4world = "fourk4world_adapter:main"
+splat2world-identity-completion = "identity_completion:main"
 
 [tool.setuptools]
-py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter", "accidental_rulers", "accidental_rulers_mcp", "detection_runner"]
+py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter", "accidental_rulers", "accidental_rulers_mcp", "detection_runner", "identity_completion"]
