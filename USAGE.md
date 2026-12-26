@@ -143,6 +143,22 @@ What happens: after the InstanceRecon stage, the orchestrator runs `trellis2_com
 
 Read this part carefully. The generated mesh is invented by the model as a whole. It is not the measured mesh with its holes filled, and no generated surface is a measurement. The measured `object_*.ply` files are never modified: generated meshes are written to `output/segmentation/completed/object_<instance>_completed.ply`, and the record `output/segmentation/instance_recon_completion.json` names, per object, the measured file, the generated file, the conditioning view, the alignment transform and residual, the depth-agreement numbers, a `contradicts_measured` flag for objects whose completed mesh disagrees with the measured geometry beyond the tolerance (twice the TSDF voxel length), and the watertight verdicts of both meshes. Objects that fail generation or alignment are recorded as failed with their error; the batch continues. `metadata.json` records the step under `object_completion`, and the Phase 4 check `completion_outputs` verifies the generated files and that their measured meshes still exist.
 
+### 3d. Identity completion for partially labelled splats (GAIN-GS completion stage)
+
+Segmentation stages label the Gaussians they can see. Gaussians inside an object, or on its far side, often keep identity 0, so extracting the object later leaves them behind as debris. The identity completion stage fills those missing identities and nothing else:
+
+```
+python identity_completion.py --input scene.ply --output scene_completed.ply
+```
+
+The input is a trained PLY file whose Gaussians carry a partial integer identity in the property `instance_id` (0 means no identity). A stock PLY with no `instance_id` property is accepted: every Gaussian starts at identity 0, the run reports that, and the output gains the property. The output has the same Gaussians in the same order; position, colour, scale, rotation and opacity are unchanged, and an existing non-zero identity is never replaced unless `--allow-overwrite` is passed.
+
+How it works: a small scene-specific classifier (a multilayer perceptron, about half a million parameters) is trained on the Gaussians that already have an identity, the teachers, using only position (normalised, with Fourier positional encoding) and the degree-0 colour. It then predicts the identity of every unlabelled Gaussian. A Gaussian is a teacher if it has a non-zero identity and is foreground; when the optional `--vote-stats` file (an .npz with `vote_total`, `vote_margin` and `vote_entropy` arrays) is supplied, teachers must also pass the vote gates, and vote-confident identities are protected from overwrite. With no vote statistics, every labelled Gaussian is a teacher. The run prints the labelled and unlabelled counts and percentages before and after, the elapsed time, and the peak graphics memory when a graphics processor is used. Every classifier setting is a named command line argument with the audited default (`--steps 3000`, `--batch-size 8192`, `--hidden-dim 256`, `--num-layers 8`, `--posenc-freqs 8`, `--max-train-points 1300000`, `--infer-chunk 32768`, `--seed 42`, and the rest; run with `--help` for the full list). The stage is also installed as the `splat2world-identity-completion` command.
+
+Attribution: the method comes from GAIN-GS, "The Geometry of Identity: Geometry-Anchored Instance Segmentation for Every Gaussian", Lee, Lee and Shim, KAIST AI, arXiv 2612.33904. This is an independent port of the completion stage only; the voting, merging and rasterizer stages of that project are not included. The source project is released under the Gaussian-Splatting License, for non-commercial research and evaluation use only.
+
+One limit to keep in mind: completion assigns identities to Gaussians that already exist. It does not create geometry for a surface no capture ever saw.
+
 ### 4. Real run on an image folder
 
 ```
