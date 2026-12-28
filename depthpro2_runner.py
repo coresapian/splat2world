@@ -1,0 +1,279 @@
+"""Depth Pro 2 runner: adapter depth bundles plus validation gating.
+
+Runs the shared Depth Pro 2 adapter over a folder of scene images and
+writes the result in this repository's saved-intermediates format (the
+same layout the TSDF stage writes under a run's ``depths/`` folder):
+one ``.depth.npy`` / ``.sky.npy`` pair per view and an ``index.json``.
+Depth is float32 metres; the sky mask is boolean, true where depth is
+not finite.
+
+The bundle can then be gated against splat-rendered depth through
+:mod:`depth_validation_gating`, in the two restricted roles that
+monocular depth is allowed in this pipeline:
+
+- validation: cross-check splat depth on high-opacity pixels and flag
+  likely floaters;
+- gated fill: fill only pixels whose splat opacity is below 0.5,
+  where the Depth Pro 2 depth is inside the scene range and the pixel
+  is not sky, under ONE global scale reconciled across all views.
+
+Splat-rendered depth stays the primary TSDF fusion source wherever it
+covers a pixel. Depth Pro 2 supplies no confidence map, so confidence
+is 1.0 where its depth is finite and positive and 0.0 elsewhere; its
+validity map is the same finite-and-positive mask, and the adapter sky
+mask is passed to the gating unchanged.
+
+The adapter is an optional dependency (the ``depthpro2`` extra in
+``pyproject.toml``), pinned to one commit of the shared adapter
+repository. It is imported lazily, so importing this module and
+running the tests requires neither the adapter, nor the upstream
+Depth Pro 2 package, nor any model weights. No adapter or upstream
+code is stored in this repository, and no weights are stored here
+either; weights download at run time on the first real run. The
+Depth Pro 2 model weights are licensed for research purposes only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+import numpy as np
+
+ADAPTER_COMMIT = "1f3833f2aa58ab507235d89ab7228fc43a8b43a6"
+ADAPTER_DEPENDENCY = (
+    "depth-pro-2-adapter @ git+https://github.com/coresapian/depth-pro-2-adapter@"
+    + ADAPTER_COMMIT
+)
+INSTALL_MESSAGE = (
+    "The Depth Pro 2 runner needs the shared adapter, which is not "
+    "installed. Install the optional dependency: "
+    "pip install -e \".[depthpro2]\" "
+    f"(which installs {ADAPTER_DEPENDENCY}), and install the adapter's "
+    "upstream extra for real model runs. Model weights download at "
+    "run time on the first run; no weights are stored in this "
+    "repository."
+)
+
+DEFAULT_MODEL = "depthpro2-s"
+DEPTH_SOURCE = "depth-pro-2"
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def load_adapter(adapter_module=None):
+    """Return the shared adapter module, importing it lazily.
+
+    A caller (in practice, a test) may pass a module object to use
+    instead of the installed package. A missing package raises
+    RuntimeError with the install command.
+    """
+    if adapter_module is not None:
+        return adapter_module
+    try:
+        import depth_pro_2_adapter
+    except ImportError as exc:
+        raise RuntimeError(INSTALL_MESSAGE) from exc
+    return depth_pro_2_adapter
+
+
+def _view_stem(image_name: str) -> str:
+    """Fold any directory part of an image name into its stem.
+
+    Matches the TSDF stage's intermediate naming, so views in
+    subdirectories (cam0/0001.jpg and cam1/0001.jpg) never overwrite
+    each other.
+    """
+    return Path(image_name).with_suffix("").as_posix().replace("/", "_")
+
+
+def run_depth_bundle(
+    image_paths: Sequence,
+    output_dir,
+    model_name: str = DEFAULT_MODEL,
+    model=None,
+    adapter_module=None,
+) -> dict:
+    """Run Depth Pro 2 on unrelated images, one at a time.
+
+    Each image keeps its own focal length; unrelated images are never
+    batched as one clip. Writes ``<stem>.depth.npy`` (float32, metres)
+    and ``<stem>.sky.npy`` per view into ``output_dir``, plus an
+    ``index.json`` in the saved-intermediates shape, and returns the
+    index record.
+    """
+    adapter = load_adapter(adapter_module)
+    paths = [Path(p) for p in image_paths]
+    if not paths:
+        raise ValueError("No images were given to run.")
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # One adapter run per image, each in its own folder: images are
+    # never batched as a clip, and same-named images from different
+    # subdirectories cannot overwrite each other.
+    raw_root = output_dir / "_adapter"
+    views = []
+    for position, path in enumerate(paths):
+        raw_dir = raw_root / f"{position:05d}"
+        raw = adapter.run_image(path, raw_dir, model_name=model_name, model=model)
+        depth = np.load(raw_dir / raw["depth_file"]).astype(np.float32)
+        sky = np.load(raw_dir / raw["sky_file"]).astype(bool)
+        stem = _view_stem(path.name)
+        # Fold the parent folder name in when two inputs share a file
+        # name, so their bundle files cannot collide either.
+        if sum(1 for other in paths if other.name == path.name) > 1:
+            stem = _view_stem(f"{path.parent.name}/{path.name}")
+        depth_file = f"{stem}.depth.npy"
+        sky_file = f"{stem}.sky.npy"
+        np.save(output_dir / depth_file, depth)
+        np.save(output_dir / sky_file, sky)
+        height, width = depth.shape
+        views.append(
+            {
+                "image": path.name,
+                "files": {"depth": depth_file, "sky": sky_file},
+                "width": int(width),
+                "height": int(height),
+                "focallength_px": raw.get("focallength_px"),
+                "depth_source": DEPTH_SOURCE,
+                "model": model_name,
+                "stats": raw.get("stats"),
+            }
+        )
+
+    index = {
+        "depth_source": DEPTH_SOURCE,
+        "model": model_name,
+        "depth_renderer": "Depth Pro 2 (monocular, via depth-pro-2-adapter)",
+        "views": views,
+    }
+    (output_dir / "index.json").write_text(
+        json.dumps(index, indent=2) + "\n", encoding="utf-8"
+    )
+    return index
+
+
+def load_depth_bundle(bundle_dir) -> list[dict]:
+    """Load a depth bundle written by :func:`run_depth_bundle`.
+
+    Returns one dict per view with the image name, the float32 depth
+    array in metres, the boolean sky mask, the focal length in pixels,
+    and the bundle's depth source and model tier.
+    """
+    bundle_dir = Path(bundle_dir)
+    index = json.loads((bundle_dir / "index.json").read_text(encoding="utf-8"))
+    views = []
+    for view in index.get("views", []):
+        views.append(
+            {
+                "image": view["image"],
+                "depth": np.load(bundle_dir / view["files"]["depth"]).astype(
+                    np.float32
+                ),
+                "sky": np.load(bundle_dir / view["files"]["sky"]).astype(bool),
+                "focallength_px": view.get("focallength_px"),
+                "depth_source": index.get("depth_source", DEPTH_SOURCE),
+                "model": index.get("model", DEFAULT_MODEL),
+            }
+        )
+    return views
+
+
+def candidate_arrays(bundle_views: Sequence[dict]):
+    """Convert bundle views to gating candidate arrays.
+
+    Depth Pro 2 supplies no confidence map: confidence is 1.0 where
+    depth is finite and positive, else 0.0, and validity is the same
+    mask. Sky pixels are invalid regardless of their depth value.
+    Returns (depths, confidences, valids, sky_masks) as lists aligned
+    with ``bundle_views``.
+    """
+    depths, confs, valids, skies = [], [], [], []
+    for view in bundle_views:
+        depth = np.asarray(view["depth"], dtype=np.float32)
+        sky = np.asarray(view["sky"], dtype=bool)
+        valid = np.isfinite(depth) & (depth > 0) & ~sky
+        depths.append(np.where(valid, depth, 0.0).astype(np.float32))
+        confs.append(valid.astype(np.float32))
+        valids.append(valid)
+        skies.append(sky)
+    return depths, confs, valids, skies
+
+
+def gate_depth_bundle(
+    splat_depths: Sequence[np.ndarray],
+    splat_opacities: Sequence[np.ndarray],
+    bundle_views: Sequence[dict],
+    gate_config=None,
+    rng_seed: int = 42,
+):
+    """Gate a Depth Pro 2 bundle against splat depth.
+
+    Runs the shared gating (validation plus gated fill) with the
+    bundle as the candidate source and returns (bundles, metadata).
+    The metadata records the depth source honestly as depth-pro-2,
+    the model tier, and the gating summary (one global scale, floater
+    and fill totals). Splat depth is never replaced outside the gated
+    fill pixels.
+    """
+    from depth_validation_gating import GateConfig, validate_and_gate_all_views
+
+    depths, confs, valids, skies = candidate_arrays(bundle_views)
+    cfg = gate_config if gate_config is not None else GateConfig()
+    bundles, gating_meta = validate_and_gate_all_views(
+        splat_depths,
+        splat_opacities,
+        depths,
+        confs,
+        valids,
+        sky_masks=skies,
+        cfg=cfg,
+        rng_seed=rng_seed,
+    )
+    model = bundle_views[0]["model"] if bundle_views else DEFAULT_MODEL
+    metadata = {
+        "depth_source": DEPTH_SOURCE,
+        "model": model,
+        "gating": gating_meta,
+    }
+    return bundles, metadata
+
+
+def _collect_images(folder: Path) -> list[Path]:
+    return sorted(
+        p for p in Path(folder).rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run Depth Pro 2 over a folder of images and write a depth bundle."""
+    parser = argparse.ArgumentParser(
+        prog="splat2world-depthpro2",
+        description=(
+            "Run Depth Pro 2 over a folder of scene images and write a "
+            "depth bundle (per-view depth and sky mask, plus index.json) "
+            "in the saved-intermediates format."
+        ),
+    )
+    parser.add_argument("images", help="Folder holding the scene images.")
+    parser.add_argument(
+        "-o", "--output-dir", required=True, help="Depth bundle output folder."
+    )
+    parser.add_argument(
+        "-m", "--model", default=DEFAULT_MODEL, help="Depth Pro 2 model tier."
+    )
+    args = parser.parse_args(argv)
+    paths = _collect_images(Path(args.images))
+    if not paths:
+        print(f"error: no images found under {args.images}", file=sys.stderr)
+        return 2
+    index = run_depth_bundle(paths, args.output_dir, model_name=args.model)
+    print(json.dumps(index, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

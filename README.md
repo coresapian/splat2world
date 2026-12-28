@@ -59,6 +59,44 @@ output/
 └── metadata.json
 ```
 
+## Depth validation and gated fill
+
+Monocular depth never replaces splat-rendered depth in this pipeline.
+It is used in two restricted roles, both implemented by the shared
+gating module `depth_validation_gating.py`, which now lives in this
+repository (it previously existed only in the run deployment, beside
+the TSDF stage):
+
+- **Validation.** The candidate depth is cross-checked against splat
+  depth on high-opacity pixels. Pixels where the splat sits far in
+  front of the candidate, or where the two disagree severely, are
+  flagged as likely floaters and can be masked out before fusion.
+- **Gated fill.** Pixels the splat does not cover confidently
+  (accumulated opacity below 0.5) may be filled from the candidate
+  depth, only where the candidate is valid, inside the scene depth
+  range, away from depth edges, above the confidence threshold, and
+  never on sky.
+
+One global scale reconciles the candidate against the splat across
+all views; per-view scales are reported only as a drift diagnostic
+and are never applied.
+
+Depth Pro 2 is wired through that gating by `depthpro2_runner.py`.
+It runs the shared Depth Pro 2 adapter over a folder of scene images
+and writes a depth bundle in the saved-intermediates format (per-view
+depth in metres, sky mask, and `index.json`), which
+`gate_depth_bundle` then passes to the gating with the depth source
+recorded as depth-pro-2. Enable it with the optional dependency:
+
+```bash
+pip install -e ".[depthpro2]"
+splat2world-depthpro2 <image-folder> -o <depth-bundle-folder>
+```
+
+No adapter code, upstream code, or model weights are stored in this
+repository; the weights download at run time on the first run. The
+Depth Pro 2 model weights are licensed for research purposes only.
+
 ## Documentation
 
 - [Agent guide](AGENTS.md)
