@@ -41,7 +41,9 @@ app = FastAPI(title="splat2world", version="0.1.0")
 # tracking server: when SPLAT2WORLD_API_TOKEN is set, every request
 # outside /health must carry it (Authorization: Bearer or
 # X-Splat2world-Token). When it is not set, only loopback clients
-# are served. A per-client rate limit applies either way.
+# are served. Forwarded headers are honoured only from proxies
+# named in SPLAT2WORLD_TRUSTED_PROXIES. A per-client rate limit
+# applies either way.
 _API_RATE_WINDOW = 60.0
 _API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
 _API_RATE_HITS: dict = {}
@@ -61,23 +63,42 @@ def _api_rate_ok(client: str) -> bool:
         return True
 
 
+def _trusted_proxies() -> set:
+    raw = os.environ.get("SPLAT2WORLD_TRUSTED_PROXIES", "")
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _effective_client(request, peer: str) -> str:
+    """The client identity for the loopback rule and the rate limit.
+
+    Forwarded headers are read only from an allowlisted proxy
+    (SPLAT2WORLD_TRUSTED_PROXIES, a comma-separated list of peer
+    addresses). From anyone else they are ignored entirely, so
+    which header names exist no longer matters: a direct client's
+    identity is its peer address, and a trusted proxy's forwarded
+    chain supplies the real client. A remote client therefore
+    cannot present itself as loopback, directly or through an
+    untrusted proxy, and a trusted proxy forwarding a remote
+    client still yields that remote identity.
+    """
+    if peer in _trusted_proxies():
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip() or peer
+    return peer
+
+
 @app.middleware("http")
 async def _auth_and_rate_limit(request, call_next):
     if request.url.path == "/health":
         return await call_next(request)
-    client = request.client.host if request.client else "unknown"
+    peer = request.client.host if request.client else "unknown"
+    client = _effective_client(request, peer)
     token = os.environ.get("SPLAT2WORLD_API_TOKEN", "")
-    if not token and any(name in request.headers for name in ("x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host")):
-        # The apparent client is a reverse proxy, so the loopback
-        # determination below would describe the proxy, not the real
-        # client. Forwarded headers are not trusted: without a token
-        # the request is refused. Deployments behind a proxy must
-        # set SPLAT2WORLD_API_TOKEN.
-        return JSONResponse({"detail": "authentication required"}, status_code=401)
     if token:
         supplied = request.headers.get("authorization", "")
         given = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-splat2world-token", "")
-        if not hmac.compare_digest(given, token):
+        if not hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8")):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
     elif client not in _LOCAL_CLIENTS:
         return JSONResponse({"detail": "authentication required"}, status_code=401)
@@ -135,7 +156,9 @@ def _scan_tree(root: Path) -> dict:
         try:
             entries = list(os.scandir(current))
         except OSError:
-            continue
+            # Fail closed: a directory that cannot be listed cannot
+            # be verified, so the tree is refused, not skipped.
+            raise HTTPException(status_code=403, detail="unreadable directory in tree") from None
         for entry in entries:
             if len(snapshot) > 100000:
                 raise HTTPException(status_code=403, detail="directory tree is too large to verify")
@@ -150,7 +173,7 @@ def _scan_tree(root: Path) -> dict:
                 if entry.is_dir(follow_symlinks=True):
                     stack.append(resolved)
             except OSError:
-                continue
+                raise HTTPException(status_code=403, detail="unreadable entry in directory tree") from None
     return snapshot
 
 

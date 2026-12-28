@@ -608,6 +608,14 @@ from fastapi import FastAPI, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
+def _tokens_match(supplied: str, expected: str) -> bool:
+    """Constant-time token comparison on UTF-8 bytes: comparing
+    str values with hmac.compare_digest raises TypeError on
+    non-ASCII input, which would surface as a 500 instead of a
+    401."""
+    return hmac.compare_digest(supplied.encode('utf-8'), expected.encode('utf-8'))
+
+
 app = FastAPI(title='WildTrack3D Live')
 
 
@@ -622,7 +630,7 @@ async def _auth_and_origin(request, call_next):
     if AUTH_TOKEN:
         supplied = request.headers.get('authorization', '')
         token = supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('x-wt3d-token', '')
-        if token != AUTH_TOKEN:
+        if not _tokens_match(token, AUTH_TOKEN):
             return JSONResponse({'error': 'authentication required'}, status_code=401)
     client = request.client.host if request.client else 'unknown'
     if request.method in ('POST', 'PUT', 'PATCH') and not _rate_ok(client):
@@ -686,7 +694,7 @@ def status(request: Request):
     auth = request.headers.get('authorization', '')
     if auth.startswith('Bearer '):
         supplied = auth[7:]
-    if token and supplied and hmac.compare_digest(supplied, token):
+    if token and supplied and _tokens_match(supplied, token):
         result['model_error_detail'] = MODEL_ERROR
         result['provenance'] = _public_provenance()
         result['log'] = list(LOG_LINES)[-40:]
@@ -1072,9 +1080,23 @@ def _detect_frame(frame, K, text):
         return MODEL.detect(frame, K, texts=[text], score_threshold=0.3)
 
 
+def _ws_token_ok(ws) -> bool:
+    """WebSocket token check. A token in the query string leaks
+    into server and proxy logs, so it is not accepted. Non-browser
+    clients send the X-WT3D-Token header; browsers cannot set
+    headers on a WebSocket, so they offer the token in the
+    subprotocol list as ['wt3d-auth', token] and the server
+    answers with the marker only, never the token."""
+    if _tokens_match(ws.headers.get('x-wt3d-token', ''), AUTH_TOKEN):
+        return True
+    offered = [part.strip() for part in ws.headers.get('sec-websocket-protocol', '').split(',')]
+    return 'wt3d-auth' in offered and any(
+        _tokens_match(part, AUTH_TOKEN) for part in offered)
+
+
 @app.websocket('/ws/live')
 async def live_ws(ws: WebSocket):
-    if AUTH_TOKEN and ws.headers.get('x-wt3d-token', '') != AUTH_TOKEN and ws.query_params.get('token', '') != AUTH_TOKEN:
+    if AUTH_TOKEN and not _ws_token_ok(ws):
         await ws.close(code=4401)
         return
     if not _host_allowed(ws.headers.get('host', '')):
@@ -1083,7 +1105,8 @@ async def live_ws(ws: WebSocket):
     if not _origin_allowed(ws.headers.get('origin')):
         await ws.close(code=4403)
         return
-    await ws.accept()
+    _offered = [part.strip() for part in ws.headers.get('sec-websocket-protocol', '').split(',')]
+    await ws.accept(subprotocol='wt3d-auth' if 'wt3d-auth' in _offered else None)
     if MODEL is None:
         await ws.send_json({'type': 'error', 'message': 'model not loaded yet'})
         await ws.close()

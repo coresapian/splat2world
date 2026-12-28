@@ -501,7 +501,10 @@ function connectWs() {
     try { state.ws.close(); } catch (e) { /* ignore */ }
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  state.ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+  const wt3dToken = localStorage.getItem('wt3d_token');
+  state.ws = wt3dToken
+    ? new WebSocket(`${proto}//${location.host}/ws/live`, ['wt3d-auth', wt3dToken])
+    : new WebSocket(`${proto}//${location.host}/ws/live`);
   state.ws.binaryType = 'arraybuffer';
   state.ws.onmessage = ev => {
     if (typeof ev.data !== 'string') {
