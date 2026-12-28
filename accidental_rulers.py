@@ -50,6 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import http.client
+import concurrent.futures
 import ssl
 import ipaddress
 import socket
@@ -434,7 +435,35 @@ def _check_url_shape(url: str):
     return parsed, host
 
 
-def _resolve_global_addresses(host: str) -> list:
+def _call_with_deadline(fn, deadline, on_timeout=None):
+    """Run one blocking phase under the fetch deadline.
+
+    Some phases (name resolution, response headers) have no usable
+    per-call timeout and a steady drip defeats the socket timeout,
+    which resets on every received byte. The phase runs on a worker
+    thread and the deadline is enforced on the wait; on timeout the
+    optional cleanup (for example shutting the socket down, which
+    ends the blocked phase) runs and TimeoutError is raised.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("fetch exceeded its total time budget")
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fn)
+    try:
+        return future.result(timeout=remaining)
+    except concurrent.futures.TimeoutError:
+        if on_timeout is not None:
+            try:
+                on_timeout()
+            except Exception:
+                pass
+        raise TimeoutError("fetch exceeded its total time budget") from None
+    finally:
+        executor.shutdown(wait=False)
+
+
+def _resolve_global_addresses(host: str, deadline: float | None = None) -> list:
     """Resolve a host once and keep only globally routable addresses.
 
     The allowlist is ``is_global``: private, loopback, link-local,
@@ -445,8 +474,15 @@ def _resolve_global_addresses(host: str) -> list:
     try:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
+        def _lookup():
+            return socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
         try:
-            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+            if deadline is not None:
+                infos = _call_with_deadline(_lookup, deadline)
+            else:
+                infos = _lookup()
+        except TimeoutError:
+            raise
         except OSError as exc:
             raise ValueError(f"cannot resolve host {host!r}") from exc
         addresses = []
@@ -530,7 +566,7 @@ def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
         if time.monotonic() > deadline:
             raise TimeoutError("fetch exceeded its total time budget")
         parsed, host = _check_url_shape(current)
-        addresses = _resolve_global_addresses(host)
+        addresses = _resolve_global_addresses(host, deadline=deadline)
         pinned = str(addresses[0])
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         path = parsed.path or "/"
@@ -550,7 +586,20 @@ def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
                 "User-Agent": ua,
                 "Accept-Language": "en-US,en;q=0.9,de;q=0.6",
             })
-            resp = conn.getresponse()
+
+            def _close_socket():
+                if conn.sock is not None:
+                    try:
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    conn.sock.close()
+
+            resp = _call_with_deadline(conn.getresponse, deadline, on_timeout=_close_socket)
+            if conn.sock is not None:
+                # Re-clamp for the body phase: the time spent on
+                # headers is not available to the body.
+                conn.sock.settimeout(max(0.1, deadline - time.monotonic()))
             if conn.sock is not None and conn.sock.getpeername()[0] != pinned:
                 raise OSError("response peer does not match the validated address")
             if resp.status in (301, 302, 303, 307, 308):

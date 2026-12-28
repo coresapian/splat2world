@@ -674,7 +674,6 @@ class TrackBody(BaseModel):
 async def upload_clip(file: UploadFile):
     if MODEL is None:
         return JSONResponse({'error': 'model not loaded yet'}, status_code=503)
-    from wilddet3d.tracker import read_video
     cid = uuid.uuid4().hex[:12]
     cdir = RUNS / f'clip-{cid}'
     if not _register_clip(cid, {'dir': cdir, 'n': 0, 'fps': 0.0, 'w': 0, 'h': 0}):
@@ -686,6 +685,7 @@ async def upload_clip(file: UploadFile):
 
 
 async def _upload_clip_work(file: UploadFile, cid: str, cdir):
+    from wilddet3d.tracker import read_video
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
     import shutil
     suffix = Path(file.filename or 'clip.mp4').suffix
@@ -742,13 +742,43 @@ def _clip_frames(clip):
     return out
 
 
+class _HeldFileResponse(FileResponse):
+    """A FileResponse that releases its clip hold exactly once.
+
+    The release runs in a finally block around the send itself, so
+    it fires on a completed download, on a client disconnect, on a
+    send error, and when the file turns out to be missing at send
+    time. A background task alone covered only the clean path: a
+    disconnect or a missing file leaked the hold and pinned the
+    clip against eviction. The guard makes the release exactly
+    once even if more than one exit path fires.
+    """
+
+    def __init__(self, *args, release=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._release_callback = release
+        self._released = False
+
+    def _release_once(self):
+        if not self._released:
+            self._released = True
+            if self._release_callback is not None:
+                self._release_callback()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release_once()
+
+
 @app.get('/api/clips/{cid}/first.jpg')
 def clip_first(cid: str):
     clip = _acquire_clip(cid)
     if clip is None:
         return JSONResponse({'error': 'unknown clip'}, status_code=404)
-    return FileResponse(clip['dir'] / 'frames' / '0000.jpg', media_type='image/jpeg',
-                        background=BackgroundTask(_release_clip, cid))
+    return _HeldFileResponse(clip['dir'] / 'frames' / '0000.jpg', media_type='image/jpeg',
+                             release=lambda: _release_clip(cid))
 
 
 @app.post('/api/clips/{cid}/detect')
@@ -889,8 +919,8 @@ def clip_tracked(cid: str):
         if clip is not None:
             _release_clip(cid)
         return JSONResponse({'error': 'not tracked yet'}, status_code=404)
-    return FileResponse(path, media_type='video/mp4',
-                        background=BackgroundTask(_release_clip, cid))
+    return _HeldFileResponse(path, media_type='video/mp4',
+                             release=lambda: _release_clip(cid))
 
 
 @app.get('/api/clips/{cid}/tracks.json')
@@ -901,8 +931,8 @@ def clip_tracks(cid: str):
         if clip is not None:
             _release_clip(cid)
         return JSONResponse({'error': 'not tracked yet'}, status_code=404)
-    return FileResponse(path, media_type='application/json', filename=f'{cid}-tracks.json',
-                        background=BackgroundTask(_release_clip, cid))
+    return _HeldFileResponse(path, media_type='application/json', filename=f'{cid}-tracks.json',
+                             release=lambda: _release_clip(cid))
 
 
 @app.get('/api/clips/{cid}/depth.mp4')
@@ -913,8 +943,8 @@ def clip_depth(cid: str):
         if clip is not None:
             _release_clip(cid)
         return JSONResponse({'error': 'no depth video'}, status_code=404)
-    return FileResponse(path, media_type='video/mp4',
-                        background=BackgroundTask(_release_clip, cid))
+    return _HeldFileResponse(path, media_type='video/mp4',
+                             release=lambda: _release_clip(cid))
 
 
 @app.get('/api/clips/{cid}/predictions.json')
@@ -925,8 +955,8 @@ def clip_predictions(cid: str):
         if clip is not None:
             _release_clip(cid)
         return JSONResponse({'error': 'not tracked yet'}, status_code=404)
-    return FileResponse(path, media_type='application/json', filename=f'{cid}-predictions.json',
-                        background=BackgroundTask(_release_clip, cid))
+    return _HeldFileResponse(path, media_type='application/json', filename=f'{cid}-predictions.json',
+                             release=lambda: _release_clip(cid))
 
 
 # ----------------------------------------------------------------------------------------------- live

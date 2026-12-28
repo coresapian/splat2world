@@ -162,7 +162,7 @@ def test_fetch_follows_redirect_and_caps_final_body(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(
         ar, "_resolve_global_addresses",
-        lambda host: [ar.ipaddress.ip_address("127.0.0.1")],
+        lambda host, deadline=None: [ar.ipaddress.ip_address("127.0.0.1")],
     )
     try:
         assert ar._http_get(f"http://example.com:{port}/redir") == "final body"
