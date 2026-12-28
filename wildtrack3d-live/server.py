@@ -72,6 +72,21 @@ ALLOWED_HOSTS = {
 }
 MAX_WS_TEXT_BYTES = int(os.environ.get('WT3D_MAX_WS_TEXT_KB', '64')) * 1024
 MAX_WS_FRAME_BYTES = int(os.environ.get('WT3D_MAX_WS_FRAME_MB', '8')) * 1024 * 1024
+# Whole-message cap: a base64 image of MAX_WS_FRAME_BYTES plus the
+# JSON envelope. Enforced on the raw message before any parsing.
+MAX_WS_MESSAGE_BYTES = MAX_WS_FRAME_BYTES * 2 + 65536
+
+
+def _ws_text_error(text):
+    """Size policy for one raw text message, applied to the whole
+    message before parsing. Returns an error string or None."""
+    size = len(text.encode('utf-8'))
+    if size > MAX_WS_MESSAGE_BYTES:
+        return 'message too large'
+    if size > MAX_WS_TEXT_BYTES and '"image_b64"' not in text:
+        return 'message too large'
+    return None
+
 MAX_FRAME_PIXELS = int(os.environ.get('WT3D_MAX_FRAME_PIXELS', '20000000'))
 MAX_SESSION_FRAMES = int(os.environ.get('WT3D_MAX_SESSION_FRAMES', '3600'))
 MAX_DETECT_TEXT = 200
@@ -96,16 +111,53 @@ def _origin_allowed(origin):
     return _host_allowed(urlparse(origin).netloc or urlparse(origin).hostname or '')
 
 
+def _clip_has_running_job(cid):
+    return any(
+        job.get('cid') == cid and job.get('state') == 'running'
+        for job in JOBS.values())
+
+
 def _register_clip(cid, entry):
     """Insert a clip under the cap lock, evicting the oldest clips
-    (and their stored data) to make room."""
+    that are not in use (and their stored data) to make room.
+
+    A clip is in use while a request or a job holds it through
+    _acquire_clip, or while a job for it is still running; such
+    clips are never evicted. Returns False when every stored clip
+    is in use, so the caller can refuse the new clip instead.
+    """
     import shutil
+    entry.setdefault('uses', 0)
     with _CAP_LOCK:
         while len(CLIPS) >= MAX_CLIPS:
-            oldest = next(iter(CLIPS))
-            old = CLIPS.pop(oldest)
+            evictable = [
+                key for key, value in CLIPS.items()
+                if value.get('uses', 0) == 0 and not _clip_has_running_job(key)
+            ]
+            if not evictable:
+                return False
+            old = CLIPS.pop(evictable[0])
             shutil.rmtree(old['dir'], ignore_errors=True)
         CLIPS[cid] = entry
+        return True
+
+
+def _acquire_clip(cid):
+    """Hold a clip against eviction while it is being read or
+    processed. Returns the clip entry, or None when it is gone."""
+    with _CAP_LOCK:
+        clip = CLIPS.get(cid)
+        if clip is None:
+            return None
+        clip['uses'] = clip.get('uses', 0) + 1
+        return clip
+
+
+def _release_clip(cid):
+    with _CAP_LOCK:
+        clip = CLIPS.get(cid)
+        if clip is not None:
+            clip['uses'] = max(0, clip.get('uses', 0) - 1)
 
 
 def _register_job(jid, entry):
@@ -499,9 +551,13 @@ def jpeg_bytes(frame_rgb, quality=88):
     return buf.getvalue()
 
 
-def decode_jpeg(data):
+def decode_jpeg(data, max_pixels=None):
     from PIL import Image
     with Image.open(io.BytesIO(data)) as im:
+        # Image.open reads only the header: the pixel count is known
+        # (and refused) before the expensive full decode below.
+        if max_pixels is not None and im.size[0] * im.size[1] > max_pixels:
+            raise ValueError('image has too many pixels')
         return np.asarray(im.convert('RGB'))
 
 
@@ -607,7 +663,8 @@ async def upload_clip(file: UploadFile):
     from wilddet3d.tracker import read_video
     cid = uuid.uuid4().hex[:12]
     cdir = RUNS / f'clip-{cid}'
-    _register_clip(cid, {'dir': cdir, 'n': 0, 'fps': 0.0, 'w': 0, 'h': 0})
+    if not _register_clip(cid, {'dir': cdir, 'n': 0, 'fps': 0.0, 'w': 0, 'h': 0}):
+        return JSONResponse({'error': 'too many stored clips; try again later'}, status_code=429)
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
     import shutil
     suffix = Path(file.filename or 'clip.mp4').suffix
@@ -679,9 +736,16 @@ def clip_first(cid: str):
 def clip_detect(cid: str, body: DetectBody):
     if MODEL is None:
         return JSONResponse({'error': 'model not loaded yet'}, status_code=503)
-    clip = CLIPS.get(cid)
-    if not clip:
+    clip = _acquire_clip(cid)
+    if clip is None:
         return JSONResponse({'error': 'unknown clip'}, status_code=404)
+    try:
+        return _clip_detect_work(cid, clip, body)
+    finally:
+        _release_clip(cid)
+
+
+def _clip_detect_work(cid: str, clip, body: DetectBody):
     from wilddet3d.tracker import default_intrinsics
     frames = _clip_frames(clip)
     K = default_intrinsics(clip['h'], clip['w'])
@@ -728,17 +792,27 @@ def clip_track(cid: str, body: TrackBody):
     jid = uuid.uuid4().hex[:12]
     labels = [body.labels[i] if i < len(body.labels) and body.labels[i] else 'object'
               for i in range(len(clean_boxes))]
-    if not _register_job(jid, {'state': 'running', 'progress': 0.0, 'message': 'starting'}):
+    if _acquire_clip(cid) is None:
+        return JSONResponse({'error': 'unknown clip'}, status_code=404)
+    if not _register_job(jid, {'state': 'running', 'progress': 0.0, 'message': 'starting', 'cid': cid}):
+        _release_clip(cid)
         return JSONResponse({'error': 'too many jobs; try again later'}, status_code=429)
-    threading.Thread(target=_run_track_job, args=(jid, cid, clean_boxes, labels), daemon=True).start()
+    try:
+        threading.Thread(target=_run_track_job, args=(jid, cid, clean_boxes, labels), daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        JOBS[jid].update({'state': 'error', 'message': f'could not start job: {exc}'})
+        _release_clip(cid)
+        return JSONResponse({'error': 'could not start job'}, status_code=500)
     return {'job_id': jid}
 
 
 def _run_track_job(jid, cid, boxes, labels):
-    from wilddet3d.tracker import default_intrinsics, draw_tracks, write_video
-    clip = CLIPS[cid]
-    job = JOBS[jid]
+    job = JOBS.get(jid)
     try:
+        clip = CLIPS.get(cid)
+        if clip is None:
+            raise RuntimeError('clip no longer exists')
+        from wilddet3d.tracker import default_intrinsics, draw_tracks, write_video
         STATE['busy'] = f'upload track job {jid}'
         frames = _clip_frames(clip)
         K = default_intrinsics(clip['h'], clip['w'])
@@ -772,10 +846,12 @@ def _run_track_job(jid, cid, boxes, labels):
                     'rows': rows, 'took_s': round(took, 1)})
         say(f'clip {cid} track done: {len(frames)} frames in {took:.1f} s')
     except Exception as exc:  # noqa: BLE001
-        job.update({'state': 'error', 'message': f'{type(exc).__name__}: {exc}'})
+        if job is not None:
+            job.update({'state': 'error', 'message': f'{type(exc).__name__}: {exc}'})
         say(f'clip {cid} track FAILED: {exc}')
     finally:
         STATE['busy'] = ''
+        _release_clip(cid)
 
 
 @app.get('/api/jobs/{jid}')
@@ -963,8 +1039,9 @@ async def live_ws(ws: WebSocket):
             if msg['type'] == 'websocket.disconnect':
                 break
             if msg.get('text'):
-                if len(msg['text'].encode('utf-8')) > MAX_WS_TEXT_BYTES and 'image_b64' not in msg['text'][:64]:
-                    await ws.send_json({'type': 'error', 'message': 'message too large'})
+                _text_error = _ws_text_error(msg['text'])
+                if _text_error:
+                    await ws.send_json({'type': 'error', 'message': _text_error})
                     break
                 data = json.loads(msg['text'])
                 kind = data.get('type')
@@ -975,8 +1052,9 @@ async def live_ws(ws: WebSocket):
                     if len(data.get('image_b64', '')) > MAX_WS_FRAME_BYTES * 2:
                         await ws.send_json({'type': 'error', 'message': 'image too large'})
                         continue
-                    frame = decode_jpeg(base64.b64decode(data['image_b64']))
-                    if frame.shape[0] * frame.shape[1] > MAX_FRAME_PIXELS:
+                    try:
+                        frame = decode_jpeg(base64.b64decode(data['image_b64']), max_pixels=MAX_FRAME_PIXELS)
+                    except ValueError:
                         await ws.send_json({'type': 'error', 'message': 'image has too many pixels'})
                         continue
                     h, w = frame.shape[:2]
@@ -1021,8 +1099,9 @@ async def live_ws(ws: WebSocket):
                     break
                 if not sess['started'] or sess['box'] is None:
                     continue
-                frame = decode_jpeg(msg['bytes'])
-                if frame.shape[0] * frame.shape[1] > MAX_FRAME_PIXELS:
+                try:
+                    frame = decode_jpeg(msg['bytes'], max_pixels=MAX_FRAME_PIXELS)
+                except ValueError:
                     await ws.send_json({'type': 'error', 'message': 'frame has too many pixels'})
                     continue
                 h, w = frame.shape[:2]

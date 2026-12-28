@@ -548,7 +548,9 @@ def _fetch_once(url: str, timeout: float) -> str:
                 raise OSError("response peer does not match the validated address")
             if resp.status in (301, 302, 303, 307, 308):
                 location = resp.headers.get("Location")
-                resp.read()
+                # The redirect body is never read: the connection is
+                # closed in the finally block, so a redirect response
+                # cannot drain an unbounded body through this read.
                 if not location:
                     raise urllib.error.HTTPError(current, resp.status, "redirect without a location", resp.headers, None)
                 current = urllib.parse.urljoin(current, location)
@@ -572,13 +574,22 @@ def _fetch_once(url: str, timeout: float) -> str:
     raise ValueError("too many redirects")
 
 
+#: Total wall-clock budget for one _http_get call, across every
+#: attempt and redirect: no fetch may run longer than this.
+_TOTAL_FETCH_SECONDS = 90.0
+
+
 def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
     _check_url_shape(url)
+    deadline = time.monotonic() + _TOTAL_FETCH_SECONDS
     last_exc: Exception | None = None
     attempts = 1 if "duckduckgo.com" in url else 3
     for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fetch exceeded its total time budget")
         try:
-            return _fetch_once(url, timeout)
+            return _fetch_once(url, min(timeout, remaining))
         except ValueError:
             raise
         except urllib.error.HTTPError as exc:
