@@ -514,9 +514,22 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
     against the pin after connecting.
     """
 
-    def __init__(self, *args, pinned_ip=None, **kwargs):
+    def __init__(self, *args, pinned_ip=None, deadline=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._pinned_ip = pinned_ip
+        self._deadline = deadline
+
+    def _fail_if_past_deadline(self):
+        # While create_connection runs, the connection object has no
+        # socket yet, so the caller's deadline cleanup cannot reach
+        # the in-progress connection; and a connection that lands
+        # just after the deadline would otherwise proceed into the
+        # next phase. The connect itself therefore checks the
+        # deadline the moment it lands (and between later phases).
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            if self.sock is not None:
+                self.sock.close()
+            raise TimeoutError("fetch exceeded its total time budget")
 
     def connect(self):
         self.sock = socket.create_connection(
@@ -525,6 +538,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         if self.sock.getpeername()[0] != self._pinned_ip:
             self.sock.close()
             raise OSError("connected peer does not match the validated address")
+        self._fail_if_past_deadline()
         if self._tunnel_host:
             self._tunnel()
 
@@ -534,9 +548,16 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     server name indication and certificate check while the socket
     connects to the pinned address."""
 
-    def __init__(self, *args, pinned_ip=None, **kwargs):
+    def __init__(self, *args, pinned_ip=None, deadline=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._pinned_ip = pinned_ip
+        self._deadline = deadline
+
+    def _fail_if_past_deadline(self):
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            if self.sock is not None:
+                self.sock.close()
+            raise TimeoutError("fetch exceeded its total time budget")
 
     def connect(self):
         self.sock = socket.create_connection(
@@ -545,6 +566,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if self.sock.getpeername()[0] != self._pinned_ip:
             self.sock.close()
             raise OSError("connected peer does not match the validated address")
+        self._fail_if_past_deadline()
         if self._tunnel_host:
             self._tunnel()
         context = self._context or ssl.create_default_context()
@@ -558,7 +580,9 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = context.wrap_socket(
             self.sock, server_hostname=self.host,
             do_handshake_on_connect=False)
+        self._fail_if_past_deadline()
         self.sock.do_handshake()
+        self._fail_if_past_deadline()
 
 
 def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
@@ -590,7 +614,7 @@ def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
         if remaining <= 0:
             raise TimeoutError("fetch exceeded its total time budget")
         conn_cls = _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
-        conn = conn_cls(host, port=port, timeout=min(timeout, remaining), pinned_ip=pinned)
+        conn = conn_cls(host, port=port, timeout=min(timeout, remaining), pinned_ip=pinned, deadline=deadline)
 
         def _close_socket():
             if conn.sock is not None:

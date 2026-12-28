@@ -127,6 +127,7 @@ def _register_clip(cid, entry):
     is in use, so the caller can refuse the new clip instead.
     """
     import shutil
+    evicted = []
     with _CAP_LOCK:
         # The creator holds the clip from the moment it exists, so
         # an in-progress upload can never be evicted from under
@@ -139,10 +140,15 @@ def _register_clip(cid, entry):
             ]
             if not evictable:
                 return False
-            old = CLIPS.pop(evictable[0])
-            shutil.rmtree(old['dir'], ignore_errors=True)
+            evicted.append(CLIPS.pop(evictable[0]))
         CLIPS[cid] = entry
-        return True
+    # File removal happens after the lock is released: deleting a
+    # clip tree can take real time, and holding the registry lock
+    # through it would stall every clip and job operation behind
+    # the deletion.
+    for old in evicted:
+        shutil.rmtree(old['dir'], ignore_errors=True)
+    return True
 
 
 def _remove_clip(cid):
@@ -679,12 +685,16 @@ async def upload_clip(file: UploadFile):
         return JSONResponse({'error': 'too many stored clips; try again later'}, status_code=429)
     try:
         return await _upload_clip_work(file, cid, cdir)
-    except Exception:
+    except BaseException:
+        # BaseException, not Exception: a cancelled upload
+        # (client disconnect, server shutdown) raises
+        # CancelledError, which is a BaseException and would
+        # otherwise bypass the cleanup below.
         # The worker removes the clip on the failures it handles;
         # anything it does not (the decoder import failing, the
         # directory not being creatable, a stream error outside its
-        # guards) must not leave a registered clip and a partial
-        # directory behind either.
+        # guards, a cancellation) must not leave a registered clip
+        # and a partial directory behind either.
         _remove_clip(cid)
         raise
     finally:
@@ -1304,10 +1314,11 @@ def main():
     key = Path(os.environ.get('WT3D_TLS_KEY', str(APP_DIR / 'tls' / 'key.pem')))
     if cert.exists() and key.exists():
         cfg = uvicorn.Config(app, host=args.host, port=args.tls_port, log_level='info',
+                             ws_max_size=MAX_WS_MESSAGE_BYTES,
                              ssl_certfile=str(cert), ssl_keyfile=str(key))
         threading.Thread(target=uvicorn.Server(cfg).run, daemon=True).start()
         say(f'TLS listener on port {args.tls_port} (self-signed certificate)')
-    uvicorn.run(app, host=args.host, port=args.port, log_level='info')
+    uvicorn.run(app, host=args.host, port=args.port, log_level='info', ws_max_size=MAX_WS_MESSAGE_BYTES)
 
 
 if __name__ == '__main__':

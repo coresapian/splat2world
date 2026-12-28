@@ -5255,9 +5255,9 @@ def _publish_upload(
                 url, data=body, method="POST", headers=headers
             )
             with opener.open(request, timeout=300) as response:
-                response.read()
+                response.read(65536)  # capped: the body is discarded
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", "replace")[:500]
+        detail = error.read(8192).decode("utf-8", "replace")[:500]
         raise RuntimeError(
             f"publish: upload of {file_path.name} failed with "
             f"HTTP {error.code}: {detail}"

@@ -53,19 +53,36 @@ def test_tls_drip_cleanup_reaches_the_handshake(monkeypatch):
         try:
             conn, _ = listener.accept()
             with conn:
-                conn.settimeout(8)
+                accepted_at = time.monotonic()
+                conn.settimeout(2)
                 conn.recv(65536)  # the ClientHello
-                # Drip a partial TLS record, then stall.
-                conn.sendall(b"\x16\x03\x03\x00")
-                started = time.monotonic()
-                try:
-                    while True:
+                # Drip handshake fragments repeatedly, each well
+                # inside the client's socket timeout, while watching
+                # for the close. On the round 6 code the handshake
+                # keeps consuming fragments (the socket timeout
+                # never fires) and the deadline cleanup cannot reach
+                # the socket, so no close is observed; a single
+                # fragment followed by a stall did not discriminate,
+                # because the socket timeout closed that connection
+                # anyway. On the fixed code the cleanup shuts the
+                # handshaking connection down at the deadline.
+                conn.settimeout(0.25)
+                while time.monotonic() - accepted_at < 8:
+                    try:
+                        conn.sendall(b"\x16\x03\x03\x00\x2a")
+                    except OSError:
+                        observed["closed_at"] = time.monotonic() - accepted_at
+                        return
+                    try:
                         data = conn.recv(4096)
                         if not data:
-                            observed["closed_at"] = time.monotonic() - started
+                            observed["closed_at"] = time.monotonic() - accepted_at
                             return
-                except OSError:
-                    observed["closed_at"] = time.monotonic() - started
+                    except socket.timeout:
+                        pass
+                    except OSError:
+                        observed["closed_at"] = time.monotonic() - accepted_at
+                        return
         except OSError:
             pass
 
@@ -88,7 +105,7 @@ def test_tls_drip_cleanup_reaches_the_handshake(monkeypatch):
     while "closed_at" not in observed and time.monotonic() < deadline_wait:
         time.sleep(0.05)
     assert "closed_at" in observed, "server never saw the connection close"
-    assert observed["closed_at"] < 4
+    assert observed["closed_at"] < 3.5
 
 
 # ---------------------------------------------------------------- minors
