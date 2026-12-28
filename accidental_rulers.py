@@ -515,7 +515,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = context.wrap_socket(self.sock, server_hostname=self.host)
 
 
-def _fetch_once(url: str, timeout: float) -> str:
+def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
     """One GET with redirect following, address pinning and a size cap.
 
     Every hop (the original URL and each redirect target) is shape
@@ -523,8 +523,12 @@ def _fetch_once(url: str, timeout: float) -> str:
     connected to by pinned address. After each response arrives,
     the connected peer is checked against the pin again.
     """
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     current = url
     for _ in range(_MAX_REDIRECTS + 1):
+        if time.monotonic() > deadline:
+            raise TimeoutError("fetch exceeded its total time budget")
         parsed, host = _check_url_shape(current)
         addresses = _resolve_global_addresses(host)
         pinned = str(addresses[0])
@@ -536,8 +540,11 @@ def _fetch_once(url: str, timeout: float) -> str:
         if "wikipedia.org" in current or "wikimedia.org" in current:
             ua = ("splat2world-accidental-rulers/0.1 "
                   "(research prototype; github.com/coresapian/splat2world)")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("fetch exceeded its total time budget")
         conn_cls = _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
-        conn = conn_cls(host, port=port, timeout=timeout, pinned_ip=pinned)
+        conn = conn_cls(host, port=port, timeout=min(timeout, remaining), pinned_ip=pinned)
         try:
             conn.request("GET", path, headers={
                 "User-Agent": ua,
@@ -559,8 +566,16 @@ def _fetch_once(url: str, timeout: float) -> str:
                 raise urllib.error.HTTPError(current, resp.status, resp.reason, resp.headers, None)
             chunks = []
             total = 0
+            # read1 returns after a single receive, so the deadline
+            # is re-checked between receives: a slow-drip response
+            # (a byte at a time, each within the socket timeout)
+            # cannot hold the read open past the deadline the way a
+            # fill-the-buffer read would.
+            read_chunk = resp.read1 if hasattr(resp, "read1") else resp.read
             while True:
-                chunk = resp.read(65536)
+                if time.monotonic() > deadline:
+                    raise TimeoutError("fetch exceeded its total time budget")
+                chunk = read_chunk(65536)
                 if not chunk:
                     break
                 total += len(chunk)
@@ -589,8 +604,8 @@ def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
         if remaining <= 0:
             raise TimeoutError("fetch exceeded its total time budget")
         try:
-            return _fetch_once(url, min(timeout, remaining))
-        except ValueError:
+            return _fetch_once(url, min(timeout, remaining), deadline=deadline)
+        except (ValueError, TimeoutError):
             raise
         except urllib.error.HTTPError as exc:
             last_exc = exc

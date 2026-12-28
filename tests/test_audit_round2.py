@@ -176,6 +176,7 @@ def test_clip_cap_evicts_oldest_atomically(tmp_path):
             d = tmp_path / f"clip-{i}"
             d.mkdir()
             server._register_clip(f"c{i}", {"dir": d, "n": 0})
+            server._release_clip(f"c{i}")  # creator finished, as an upload would
         assert list(server.CLIPS) == ["c1", "c2"]
         assert not (tmp_path / "clip-0").exists()  # evicted data removed
     finally:
