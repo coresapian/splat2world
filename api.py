@@ -23,15 +23,98 @@ Requires the `api` extra:  pip install "splat2world[api]"
 from __future__ import annotations
 
 import os
+import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 import orchestrator
 import validate
 
 app = FastAPI(title="splat2world", version="0.1.0")
+
+# Authentication and rate limiting, consistent with the live
+# tracking server: when SPLAT2WORLD_API_TOKEN is set, every request
+# outside /health must carry it (Authorization: Bearer or
+# X-Splat2world-Token). When it is not set, only loopback clients
+# are served. A per-client rate limit applies either way.
+_API_RATE_WINDOW = 60.0
+_API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
+_API_RATE_HITS: dict = {}
+_API_RATE_LOCK = threading.Lock()
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _api_rate_ok(client: str) -> bool:
+    now = time.time()
+    with _API_RATE_LOCK:
+        hits = [h for h in _API_RATE_HITS.get(client, []) if now - h < _API_RATE_WINDOW]
+        if len(hits) >= _API_RATE_MAX:
+            _API_RATE_HITS[client] = hits
+            return False
+        hits.append(now)
+        _API_RATE_HITS[client] = hits
+        return True
+
+
+@app.middleware("http")
+async def _auth_and_rate_limit(request, call_next):
+    if request.url.path == "/health":
+        return await call_next(request)
+    client = request.client.host if request.client else "unknown"
+    token = os.environ.get("SPLAT2WORLD_API_TOKEN", "")
+    if token:
+        supplied = request.headers.get("authorization", "")
+        given = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-splat2world-token", "")
+        if given != token:
+            return JSONResponse({"detail": "authentication required"}, status_code=401)
+    elif client not in _LOCAL_CLIENTS:
+        return JSONResponse({"detail": "authentication required"}, status_code=401)
+    if not _api_rate_ok(client):
+        return JSONResponse({"detail": "rate limit exceeded"}, status_code=429)
+    return await call_next(request)
+
+
+def _assert_tree_within_roots(root: Path) -> None:
+    """Root-check every entry under a directory, following symlinks.
+
+    validate_run reads child files (metadata, images, sparse models,
+    segmentation output) and follows symlinks while doing so, so a
+    child symlink must not escape the allowed roots even when the
+    top-level directory is inside them. Every resolved child is
+    checked exactly like a top-level path.
+    """
+    roots = _allowed_roots()
+    seen: set[Path] = set()
+    stack = [root]
+    checked = 0
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            checked += 1
+            if checked > 100000:
+                raise HTTPException(status_code=403, detail="directory tree is too large to verify")
+            try:
+                resolved = Path(entry.path).resolve()
+            except (OSError, ValueError):
+                raise HTTPException(status_code=403, detail="invalid path in directory tree") from None
+            if not any(resolved.is_relative_to(r) for r in roots):
+                raise HTTPException(status_code=403, detail="path in directory tree is outside the allowed area")
+            try:
+                if entry.is_dir(follow_symlinks=True):
+                    stack.append(resolved)
+            except OSError:
+                continue
 
 
 def _allowed_roots() -> list[Path]:
@@ -116,10 +199,16 @@ def validate_run(output_dir: str, work_dir: str | None = None) -> dict:
     if not is_dir:
         raise HTTPException(status_code=404, detail="no such directory")
     auto_work = True
+    effective_work = resolved_work
     if resolved_work is None:
         roots = _allowed_roots()
         candidate = validate._default_work_dir(target).resolve()
         auto_work = any(candidate.is_relative_to(root) for root in roots)
+        if auto_work and candidate.is_dir():
+            effective_work = candidate
+    _assert_tree_within_roots(target)
+    if effective_work is not None and effective_work.is_dir():
+        _assert_tree_within_roots(effective_work)
     report = validate.validate_run(target, resolved_work, auto_work_dir=auto_work)
     return {
         "output_dir": report.output_dir,

@@ -26,6 +26,6 @@ plyfile>=1.0
 # orchestrator.py, validate.py and mvtracker_adapter.py import it, so
 # the Python that runs any of them must have it installed. Released
 # pin (private GitHub repo, git over SSH):
-#   pip install "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@v0.1.0"
+#   pip install "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@93db9ca7a9ba63427ef0869bcba337b2400a8742"
 # Development, with a sibling checkout of splat-packages:
 #   pip install -e ../splat-packages

@@ -224,6 +224,13 @@ def depth_agreement(measured_depth, completed_depth, tolerance: float):
 # ---------------------------------------------------------------------------
 
 
+#: Pinned revision of the default Hugging Face model
+#: (microsoft/TRELLIS.2-4B), recorded from the repository head on
+#: 2026-12-27. A different --trellis2-model id is pinned to the same
+#: recorded revision unless it names an existing local snapshot.
+TRELLIS2_MODEL_REVISION = "af44b45f2e35a493886929c6d786e563ec68364d"
+
+
 def _load_pipeline(repo: Path, model: str):
     """Load Trellis2ImageTo3DPipeline from the repo checkout.
 
@@ -242,7 +249,15 @@ def _load_pipeline(repo: Path, model: str):
         sys.path.insert(0, str(repo))
     from trellis2.pipelines import Trellis2ImageTo3DPipeline
 
-    pipeline = Trellis2ImageTo3DPipeline.from_pretrained(model)
+    resolved = model
+    if not Path(model).exists():
+        # A Hugging Face model id: resolve it to a local snapshot at
+        # the pinned revision first, so the weights that load are
+        # the weights that were recorded, never a moving head.
+        from huggingface_hub import snapshot_download
+
+        resolved = snapshot_download(repo_id=model, revision=TRELLIS2_MODEL_REVISION)
+    pipeline = Trellis2ImageTo3DPipeline.from_pretrained(resolved)
     pipeline.cuda()
     return pipeline
 
