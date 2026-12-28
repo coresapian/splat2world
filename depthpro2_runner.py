@@ -182,6 +182,16 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
     return views
 
 
+def _resize_mask_nearest(mask: np.ndarray, shape) -> np.ndarray:
+    """Resample a boolean mask to ``shape`` by nearest-neighbour sampling."""
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape == tuple(shape):
+        return mask
+    rows = np.arange(shape[0]) * mask.shape[0] // shape[0]
+    cols = np.arange(shape[1]) * mask.shape[1] // shape[1]
+    return mask[rows][:, cols]
+
+
 def candidate_arrays(bundle_views: Sequence[dict]):
     """Convert bundle views to gating candidate arrays.
 
@@ -222,6 +232,15 @@ def gate_depth_bundle(
     from depth_validation_gating import GateConfig, validate_and_gate_all_views
 
     depths, confs, valids, skies = candidate_arrays(bundle_views)
+    # The gating indexes sky masks at splat resolution, while the
+    # bundle sky masks are at candidate resolution; the two differ
+    # whenever the model output size differs from the splat render
+    # size. Resample each sky mask to its splat view shape with
+    # nearest-neighbour sampling so the gating can combine them.
+    skies = [
+        _resize_mask_nearest(sky, splat_depth.shape)
+        for sky, splat_depth in zip(skies, splat_depths)
+    ]
     cfg = gate_config if gate_config is not None else GateConfig()
     bundles, gating_meta = validate_and_gate_all_views(
         splat_depths,

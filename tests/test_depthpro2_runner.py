@@ -217,6 +217,44 @@ class GateIntegrationTests(unittest.TestCase):
         # High-opacity non-floater pixels keep the splat depth.
         self.assertTrue((bundle.splat_plus_fill_depth[10:, 10:] == 10.0).all())
 
+    def test_gate_accepts_candidate_at_a_different_resolution(self):
+        import numpy as np
+
+        from depth_validation_gating import GateConfig
+
+        import depthpro2_runner as runner
+
+        # Candidate bundle at twice the splat resolution, as a real
+        # run produces (model output 1920x1080 against splat
+        # intermediates at half size). The sky rows are the top two
+        # candidate rows, one splat row after resampling.
+        depth = np.full((24, 32), 20.0, dtype=np.float32)
+        depth[:2, :] = np.inf
+        view = {
+            "image": "v.jpg",
+            "depth": depth,
+            "sky": ~np.isfinite(depth),
+            "focallength_px": 999.0,
+            "depth_source": "depth-pro-2",
+            "model": "depthpro2-s",
+        }
+        h, w = 12, 16
+        splat_depth = np.full((h, w), 10.0, dtype=np.float32)
+        splat_opacity = np.ones((h, w), dtype=np.float32)
+        splat_opacity[:, :6] = 0.2  # fill-eligible strip
+
+        bundles, metadata = runner.gate_depth_bundle(
+            [splat_depth],
+            [splat_opacity],
+            [view],
+            gate_config=GateConfig(d_min=0.5, d_max=50.0, min_floater_blob_px=1),
+        )
+        self.assertEqual(metadata["depth_source"], "depth-pro-2")
+        bundle = bundles[0]
+        self.assertEqual(bundle.splat_plus_fill_depth.shape, (h, w))
+        # Sky is never filled, at either resolution.
+        self.assertFalse(bundle.fill_mask[0, :].any())
+
 
 if __name__ == "__main__":
     unittest.main()
