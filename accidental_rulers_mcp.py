@@ -269,7 +269,7 @@ def ruler_measure_span(
     ruler's endpoints.  Returns the span in the map's relative units;
     combine it with a looked-up real size in ruler_solve_scale.
     """
-    point_map = np.load(point_map_path)
+    point_map = np.load(point_map_path, allow_pickle=False)
     span = ar.span_from_point_map(
         point_map, (float(p1[0]), float(p1[1])), (float(p2[0]), float(p2[1]))
     )
@@ -337,7 +337,7 @@ def ruler_measure_rectangle(
     ``estimator`` as "edge-line", "trimmed", "arc-trimmed" or
     "coverage" to override.
     """
-    point_map = np.load(point_map_path)
+    point_map = np.load(point_map_path, allow_pickle=False)
     result = ar.rectangle_spans_from_point_map(
         point_map, [(float(c[0]), float(c[1])) for c in corners],
         warp_aware=warp_aware, estimator=estimator,
@@ -387,7 +387,7 @@ def ruler_measure_polygon(
     ``coverage_support`` are None here and the warp-aware
     default stays the edge-line spans.)
     """
-    point_map = np.load(point_map_path)
+    point_map = np.load(point_map_path, allow_pickle=False)
     result = ar.polygon_spans_from_point_map(
         point_map,
         [(float(c[0]), float(c[1])) for c in corners],
@@ -560,7 +560,7 @@ def ruler_auto_solve(
     its spans.  When the detector environment is not
     configured, returns ``available: False`` with the reason.
     """
-    point_map = np.load(point_map_path)
+    point_map = np.load(point_map_path, allow_pickle=False)
     detections = ar.detect_rulers(
         image_path, [obj["label"] for obj in objects])
     report = ar.auto_solve_rulers(

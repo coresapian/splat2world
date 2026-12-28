@@ -7,11 +7,14 @@ pipeline output-path planning (orchestrator.output_paths on a Config).
 No endpoint starts a pipeline run; training, COLMAP, and the TSDF stage
 stay command-line only.
 
-Security: when exposing this server beyond localhost, set
+Security: this server fails closed. Set
 ``SPLAT2WORLD_ALLOWED_ROOTS`` to a path-separator-delimited list of
-allowed directories (e.g. ``/data/runs:/srv/outputs``). When set, all
-filesystem-inspecting endpoints reject paths resolving outside those
-roots with HTTP 403.
+allowed directories (e.g. ``/data/runs:/srv/outputs``). When the
+variable is unset or empty, every filesystem-inspecting endpoint
+rejects the request with HTTP 403. When it is set, all endpoints,
+including output-path planning, reject paths resolving outside those
+roots with HTTP 403. Error responses are generic: they never echo
+filesystem paths or operating-system error text back to the caller.
 
 Run with:  uvicorn api:app --host 127.0.0.1 --port 8000
 Requires the `api` extra:  pip install "splat2world[api]"
@@ -50,12 +53,17 @@ def _resolve_checked_path(raw: str, label: str = "path") -> Path:
         candidate = Path(raw)
         resolved = candidate.resolve()
     except (OSError, ValueError) as error:
-        raise HTTPException(status_code=400, detail=f"invalid {label}: {error}") from None
+        raise HTTPException(status_code=400, detail=f"invalid {label}") from None
     roots = _allowed_roots()
-    if roots and not any(resolved.is_relative_to(root) for root in roots):
+    if not roots:
         raise HTTPException(
             status_code=403,
-            detail=f"{label} is outside SPLAT2WORLD_ALLOWED_ROOTS",
+            detail="filesystem access is not configured on this server",
+        )
+    if not any(resolved.is_relative_to(root) for root in roots):
+        raise HTTPException(
+            status_code=403,
+            detail=f"{label} is outside the allowed area",
         )
     return resolved
 
@@ -71,12 +79,12 @@ def ply_header(path: str = Query(..., description="Path to a PLY file on the ser
     try:
         is_file = target.is_file()
     except OSError as error:
-        raise HTTPException(status_code=403, detail=f"cannot access file: {error}") from None
+        raise HTTPException(status_code=403, detail="cannot access file") from None
     if not is_file:
-        raise HTTPException(status_code=404, detail=f"no such file: {path}")
+        raise HTTPException(status_code=404, detail="no such file")
     header = validate.parse_ply_header(target)
     if header is None:
-        raise HTTPException(status_code=422, detail=f"could not parse a PLY header from: {path}")
+        raise HTTPException(status_code=422, detail="could not parse a PLY header")
     return {"path": str(target), "header": header}
 
 
@@ -86,12 +94,12 @@ def glb_counts(path: str = Query(..., description="Path to a GLB file on the ser
     try:
         is_file = target.is_file()
     except OSError as error:
-        raise HTTPException(status_code=403, detail=f"cannot access file: {error}") from None
+        raise HTTPException(status_code=403, detail="cannot access file") from None
     if not is_file:
-        raise HTTPException(status_code=404, detail=f"no such file: {path}")
+        raise HTTPException(status_code=404, detail="no such file")
     counts = validate.parse_glb_mesh_counts(target)
     if counts is None:
-        raise HTTPException(status_code=422, detail=f"could not parse GLB mesh counts from: {path}")
+        raise HTTPException(status_code=422, detail="could not parse GLB mesh counts")
     return {"path": str(target), "counts": counts}
 
 
@@ -104,15 +112,14 @@ def validate_run(output_dir: str, work_dir: str | None = None) -> dict:
     try:
         is_dir = target.is_dir()
     except OSError as error:
-        raise HTTPException(status_code=403, detail=f"cannot access directory: {error}") from None
+        raise HTTPException(status_code=403, detail="cannot access directory") from None
     if not is_dir:
-        raise HTTPException(status_code=404, detail=f"no such directory: {output_dir}")
+        raise HTTPException(status_code=404, detail="no such directory")
     auto_work = True
     if resolved_work is None:
         roots = _allowed_roots()
-        if roots:
-            candidate = validate._default_work_dir(target).resolve()
-            auto_work = any(candidate.is_relative_to(root) for root in roots)
+        candidate = validate._default_work_dir(target).resolve()
+        auto_work = any(candidate.is_relative_to(root) for root in roots)
     report = validate.validate_run(target, resolved_work, auto_work_dir=auto_work)
     return {
         "output_dir": report.output_dir,
@@ -129,21 +136,23 @@ def output_paths(
     work_dir: str,
     nerficg_dir: str,
 ) -> dict:
-    for label, val in (
-        ("input_path", input_path),
-        ("output_dir", output_dir),
-        ("work_dir", work_dir),
-        ("nerficg_dir", nerficg_dir),
-    ):
-        if not val or "\x00" in val:
-            raise HTTPException(status_code=400, detail=f"invalid {label}")
-    try:
-        cfg = orchestrator.Config(
-            input_path=Path(input_path),
-            output_dir=Path(output_dir),
-            work_dir=Path(work_dir),
-            nerficg_dir=Path(nerficg_dir),
+    checked = {
+        label: _resolve_checked_path(val, label)
+        for label, val in (
+            ("input_path", input_path),
+            ("output_dir", output_dir),
+            ("work_dir", work_dir),
+            ("nerficg_dir", nerficg_dir),
         )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from None
-    return {"output_paths": orchestrator.output_paths(cfg)}
+    }
+    try:
+        cfg = orchestrator.Config(**checked)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="invalid configuration") from None
+    planned = orchestrator.output_paths(cfg)
+    roots = _allowed_roots()
+    for value in planned.values():
+        resolved = Path(value).resolve()
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise HTTPException(status_code=403, detail="planned output path is outside the allowed area")
+    return {"output_paths": planned}

@@ -49,6 +49,11 @@ import sys
 import time
 
 MODEL_ID = "IDEA-Research/grounding-dino-base"
+# Pinned revision of the model repository, so a download never
+# silently picks up different weights. Recorded from the model
+# repository head on 2026-12-27; update it deliberately.
+
+MODEL_REVISION = "12bdfa3120f3e7ec7b434d90674b3396eccf88eb"
 
 
 def _load():
@@ -57,9 +62,9 @@ def _load():
                               AutoProcessor)
 
     t0 = time.time()
-    processor = AutoProcessor.from_pretrained(MODEL_ID)
+    processor = AutoProcessor.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
     model = AutoModelForZeroShotObjectDetection.from_pretrained(
-        MODEL_ID).eval()
+        MODEL_ID, revision=MODEL_REVISION).eval()
     return processor, model, time.time() - t0
 
 

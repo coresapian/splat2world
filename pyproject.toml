@@ -31,7 +31,7 @@ mesh = [
     # pip install "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@v0.1.0"
     # The extract-gaussio-gausscam branch of this repo imports gaussio and
     # gausscam from that distribution; main does not import them yet.
-    "splat-packages>=0.1.0",
+    "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@v0.1.0",
 ]
 test = [
     "pytest>=8",

@@ -364,7 +364,7 @@ def estimate_depth_scale(
         depth_path = depth_dir / f"{Path(image['name']).stem}.npy"
         if not depth_path.is_file():
             continue
-        depth = np.load(depth_path)
+        depth = np.load(depth_path, allow_pickle=False)
         dh, dw = depth.shape
         camera = cameras[image["camera_id"]]
         width, height = camera["width"], camera["height"]

@@ -1,8 +1,14 @@
 """FastAPI tests for splat2world: /health plus real parser and planner endpoints."""
 
+import os
 import struct
 import sys
 from pathlib import Path
+
+os.environ.setdefault(
+    "SPLAT2WORLD_ALLOWED_ROOTS",
+    os.pathsep.join(["/", str(Path(__file__).resolve().parents[1])]),
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -55,3 +61,33 @@ def test_output_paths_real_planner():
     paths = response.json()["output_paths"]
     assert paths, "planner returned no output paths"
     assert all("/data/out" in value or "/data/work" in value for value in paths.values())
+
+
+def test_filesystem_endpoints_fail_closed_without_roots(monkeypatch):
+    monkeypatch.delenv("SPLAT2WORLD_ALLOWED_ROOTS", raising=False)
+    response = client.get("/ply/header", params={"path": "/data/mesh.ply"})
+    assert response.status_code == 403
+    response = client.get(
+        "/plan/output-paths",
+        params={
+            "input_path": "/data/capture",
+            "output_dir": "/data/out",
+            "work_dir": "/data/work",
+            "nerficg_dir": "/data/nerficg",
+        },
+    )
+    assert response.status_code == 403
+
+
+def test_output_paths_outside_roots_rejected(monkeypatch, tmp_path):
+    monkeypatch.setenv("SPLAT2WORLD_ALLOWED_ROOTS", str(tmp_path))
+    response = client.get(
+        "/plan/output-paths",
+        params={
+            "input_path": "/data/capture",
+            "output_dir": "/data/out",
+            "work_dir": "/data/work",
+            "nerficg_dir": "/data/nerficg",
+        },
+    )
+    assert response.status_code == 403
