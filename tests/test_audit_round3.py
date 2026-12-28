@@ -44,6 +44,7 @@ def test_eviction_skips_clips_in_use(tmp_path):
             d = tmp_path / name
             d.mkdir()
             assert server._register_clip(name, {"dir": d, "n": 1})
+            server._release_clip(name)  # creator finished, as an upload would
         held = server._acquire_clip("c0")
         assert held is not None
         d2 = tmp_path / "c2"
@@ -52,9 +53,9 @@ def test_eviction_skips_clips_in_use(tmp_path):
         # c0 was in use, so c1 (idle) was evicted instead.
         assert set(server.CLIPS) == {"c0", "c2"}
         assert not (tmp_path / "c1").exists()
-        # With every remaining clip in use, registration is refused
-        # rather than evicting an active clip.
-        server._acquire_clip("c2")
+        # With every remaining clip in use (c0 held by the test, c2
+        # still holding its creator registration), registration is
+        # refused rather than evicting an active clip.
         d3 = tmp_path / "c3"
         d3.mkdir()
         assert server._register_clip("c3", {"dir": d3, "n": 1}) is False
@@ -76,6 +77,7 @@ def test_eviction_skips_clip_with_running_job(tmp_path):
         d = tmp_path / "busy"
         d.mkdir()
         assert server._register_clip("busy", {"dir": d, "n": 1})
+        server._release_clip("busy")  # creator finished; the job hold remains
         server.JOBS["j1"] = {"state": "running", "cid": "busy"}
         d2 = tmp_path / "new"
         d2.mkdir()

@@ -127,8 +127,11 @@ def _register_clip(cid, entry):
     is in use, so the caller can refuse the new clip instead.
     """
     import shutil
-    entry.setdefault('uses', 0)
     with _CAP_LOCK:
+        # The creator holds the clip from the moment it exists, so
+        # an in-progress upload can never be evicted from under
+        # itself; the creator releases the hold when it finishes.
+        entry['uses'] = 1
         while len(CLIPS) >= MAX_CLIPS:
             evictable = [
                 key for key, value in CLIPS.items()
@@ -140,6 +143,16 @@ def _register_clip(cid, entry):
             shutil.rmtree(old['dir'], ignore_errors=True)
         CLIPS[cid] = entry
         return True
+
+
+def _remove_clip(cid):
+    """Remove a clip and its stored data. The registry removal
+    happens under the cap lock; the file removal follows."""
+    import shutil
+    with _CAP_LOCK:
+        entry = CLIPS.pop(cid, None)
+    if entry is not None:
+        shutil.rmtree(entry['dir'], ignore_errors=True)
 
 
 def _acquire_clip(cid):
@@ -576,6 +589,7 @@ def _valid_box(raw_box):
 # ----------------------------------------------------------------------------------------------- app
 from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
+from starlette.background import BackgroundTask  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 app = FastAPI(title='WildTrack3D Live')
@@ -665,6 +679,13 @@ async def upload_clip(file: UploadFile):
     cdir = RUNS / f'clip-{cid}'
     if not _register_clip(cid, {'dir': cdir, 'n': 0, 'fps': 0.0, 'w': 0, 'h': 0}):
         return JSONResponse({'error': 'too many stored clips; try again later'}, status_code=429)
+    try:
+        return await _upload_clip_work(file, cid, cdir)
+    finally:
+        _release_clip(cid)
+
+
+async def _upload_clip_work(file: UploadFile, cid: str, cdir):
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
     import shutil
     suffix = Path(file.filename or 'clip.mp4').suffix
@@ -686,8 +707,7 @@ async def upload_clip(file: UploadFile):
                 break
             handle.write(chunk)
     if too_large:
-        CLIPS.pop(cid, None)
-        shutil.rmtree(cdir, ignore_errors=True)
+        _remove_clip(cid)
         return JSONResponse(
             {'error': f'upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit'},
             status_code=413)
@@ -702,12 +722,10 @@ async def upload_clip(file: UploadFile):
     try:
         frames, out_fps = await asyncio.to_thread(_decode_and_save)
     except Exception as exc:  # noqa: BLE001
-        CLIPS.pop(cid, None)
-        shutil.rmtree(cdir, ignore_errors=True)
+        _remove_clip(cid)
         return JSONResponse({'error': f'could not decode video: {exc}'}, status_code=400)
     if not frames:
-        CLIPS.pop(cid, None)
-        shutil.rmtree(cdir, ignore_errors=True)
+        _remove_clip(cid)
         return JSONResponse({'error': 'video contained no frames'}, status_code=400)
     h, w = frames[0].shape[:2]
     CLIPS[cid].update({'n': len(frames), 'fps': float(out_fps), 'w': w, 'h': h})
@@ -726,10 +744,11 @@ def _clip_frames(clip):
 
 @app.get('/api/clips/{cid}/first.jpg')
 def clip_first(cid: str):
-    clip = CLIPS.get(cid)
-    if not clip:
+    clip = _acquire_clip(cid)
+    if clip is None:
         return JSONResponse({'error': 'unknown clip'}, status_code=404)
-    return FileResponse(clip['dir'] / 'frames' / '0000.jpg', media_type='image/jpeg')
+    return FileResponse(clip['dir'] / 'frames' / '0000.jpg', media_type='image/jpeg',
+                        background=BackgroundTask(_release_clip, cid))
 
 
 @app.post('/api/clips/{cid}/detect')
@@ -864,38 +883,50 @@ def job_status(jid: str):
 
 @app.get('/api/clips/{cid}/tracked.mp4')
 def clip_tracked(cid: str):
-    clip = CLIPS.get(cid)
+    clip = _acquire_clip(cid)
     path = clip['dir'] / 'tracked.mp4' if clip else None
     if not path or not path.exists():
+        if clip is not None:
+            _release_clip(cid)
         return JSONResponse({'error': 'not tracked yet'}, status_code=404)
-    return FileResponse(path, media_type='video/mp4')
+    return FileResponse(path, media_type='video/mp4',
+                        background=BackgroundTask(_release_clip, cid))
 
 
 @app.get('/api/clips/{cid}/tracks.json')
 def clip_tracks(cid: str):
-    clip = CLIPS.get(cid)
+    clip = _acquire_clip(cid)
     path = clip['dir'] / 'tracks.json' if clip else None
     if not path or not path.exists():
+        if clip is not None:
+            _release_clip(cid)
         return JSONResponse({'error': 'not tracked yet'}, status_code=404)
-    return FileResponse(path, media_type='application/json', filename=f'{cid}-tracks.json')
+    return FileResponse(path, media_type='application/json', filename=f'{cid}-tracks.json',
+                        background=BackgroundTask(_release_clip, cid))
 
 
 @app.get('/api/clips/{cid}/depth.mp4')
 def clip_depth(cid: str):
-    clip = CLIPS.get(cid)
+    clip = _acquire_clip(cid)
     path = clip['dir'] / 'depth.mp4' if clip else None
     if not path or not path.exists():
+        if clip is not None:
+            _release_clip(cid)
         return JSONResponse({'error': 'no depth video'}, status_code=404)
-    return FileResponse(path, media_type='video/mp4')
+    return FileResponse(path, media_type='video/mp4',
+                        background=BackgroundTask(_release_clip, cid))
 
 
 @app.get('/api/clips/{cid}/predictions.json')
 def clip_predictions(cid: str):
-    clip = CLIPS.get(cid)
+    clip = _acquire_clip(cid)
     path = clip['dir'] / 'predictions.json' if clip else None
     if not path or not path.exists():
+        if clip is not None:
+            _release_clip(cid)
         return JSONResponse({'error': 'not tracked yet'}, status_code=404)
-    return FileResponse(path, media_type='application/json', filename=f'{cid}-predictions.json')
+    return FileResponse(path, media_type='application/json', filename=f'{cid}-predictions.json',
+                        background=BackgroundTask(_release_clip, cid))
 
 
 # ----------------------------------------------------------------------------------------------- live
