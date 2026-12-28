@@ -11,6 +11,7 @@ Usage:
 Prints a JSON summary and exits non-zero if any expected annotated frame or row is missing.
 """
 import asyncio
+import os
 import io
 import json
 import sys
@@ -48,7 +49,8 @@ async def main():
     frames = read_frames(video, 2.0, n)
     print(f'feeding {len(frames)} real frames from {video}', flush=True)
     results, annotated, notes = [], [], []
-    async with websockets.connect(url, max_size=64 * 2**20) as ws:
+    headers = {'X-WT3D-Token': os.environ['WT3D_TOKEN']} if os.environ.get('WT3D_TOKEN') else None
+    async with websockets.connect(url, max_size=64 * 2**20, additional_headers=headers) as ws:
         async def receiver():
             while True:
                 msg = await ws.recv()

@@ -210,20 +210,56 @@ def test_validate_detects_tree_change_during_validation(tmp_path, monkeypatch):
 
 
 def test_forwarded_headers_require_token(monkeypatch, tmp_path):
+    """Round 10 replaced the enumerated header refusal with a
+    trusted-proxy allowlist: forwarded headers from an untrusted
+    peer are ignored (the peer's own identity decides), a remote
+    peer cannot claim a loopback forwarded identity, and only a
+    proxy named in SPLAT2WORLD_TRUSTED_PROXIES may speak for
+    another client."""
     monkeypatch.setenv("SPLAT2WORLD_ALLOWED_ROOTS", str(tmp_path))
     monkeypatch.delenv("SPLAT2WORLD_API_TOKEN", raising=False)
+    monkeypatch.delenv("SPLAT2WORLD_TRUSTED_PROXIES", raising=False)
     import api
     from fastapi.testclient import TestClient
 
     client = TestClient(api.app, raise_server_exceptions=False)
     plain = client.get("/ply/header", params={"path": str(tmp_path / "x.ply")})
     assert plain.status_code == 404  # loopback client, no proxy headers
+    # Untrusted peer: the header is ignored, identity is the peer.
     proxied = client.get(
         "/ply/header",
         params={"path": str(tmp_path / "x.ply")},
         headers={"X-Forwarded-For": "203.0.113.9"},
     )
-    assert proxied.status_code == 401
+    assert proxied.status_code == 404
+    # A remote peer claiming a loopback forwarded identity is
+    # still refused: the header does not help it.
+    remote = TestClient(api.app, raise_server_exceptions=False,
+                        client=("203.0.113.9", 50000))
+    spoof = remote.get(
+        "/ply/header",
+        params={"path": str(tmp_path / "x.ply")},
+        headers={"X-Forwarded-For": "127.0.0.1"},
+    )
+    assert spoof.status_code == 401
+    # The same remote peer is refused outright without any header.
+    assert remote.get("/ply/header",
+                      params={"path": str(tmp_path / "x.ply")}).status_code == 401
+    # An allowlisted proxy may speak for a loopback client, and
+    # only for the client it names.
+    monkeypatch.setenv("SPLAT2WORLD_TRUSTED_PROXIES", "203.0.113.9")
+    trusted = remote.get(
+        "/ply/header",
+        params={"path": str(tmp_path / "x.ply")},
+        headers={"X-Forwarded-For": "127.0.0.1"},
+    )
+    assert trusted.status_code == 404
+    forwarded_remote = remote.get(
+        "/ply/header",
+        params={"path": str(tmp_path / "x.ply")},
+        headers={"X-Forwarded-For": "198.51.100.7"},
+    )
+    assert forwarded_remote.status_code == 401
 
 
 # ----------------------------------------------------------- LOW: publish
