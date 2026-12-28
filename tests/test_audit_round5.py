@@ -126,11 +126,14 @@ def test_download_release_on_missing_file(tmp_path):
     (d / "frames").mkdir(parents=True)  # no 0000.jpg inside
     assert server._register_clip("gone", {"dir": d, "n": 1})
     server._release_clip("gone")
+    # Round 7 minor: clip_first checks for the frame up front and
+    # answers 404 (releasing the hold) instead of returning a file
+    # response whose send fails with a 500. The held response's
+    # finally-release on send errors remains as the second line of
+    # defence for the other download paths.
     response = server.clip_first("gone")
-    assert server.CLIPS["gone"]["uses"] == 1
-    with pytest.raises(Exception):
-        _run_response(response)  # the send itself fails: file missing
-    assert server.CLIPS["gone"]["uses"] == 0  # hold still released
+    assert response.status_code == 404
+    assert server.CLIPS["gone"]["uses"] == 0  # hold released
 
 
 def test_download_release_exactly_once(tmp_path):
