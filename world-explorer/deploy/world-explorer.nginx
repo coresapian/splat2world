@@ -1,8 +1,9 @@
 # World Explorer (splat2world viewer) — CT 103 coresapian-web
-# Rate limiting (place the zone in the http context when deploying as
-# a standalone file it is declared here for documentation; nginx
-# requires limit_req_zone at http level):
-#   limit_req_zone $binary_remote_addr zone=world_explorer:10m rate=10r/s;
+# Rate limiting: this file is included at http level (for example
+# from /etc/nginx/nginx.conf or a conf.d include), so the zone is
+# declared here as a real directive and the limit_req rules in the
+# server blocks below apply it.
+limit_req_zone $binary_remote_addr zone=world_explorer:10m rate=10r/s;
 # Private first: reachable on the LAN by IP:port, plus a named block on port 80
 # that goes live publicly only when a Cloudflare Tunnel route is added for
 # explorer.coresapian.com (gated, not done here).

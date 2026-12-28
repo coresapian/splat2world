@@ -59,6 +59,66 @@ RETENTION_SECONDS = float(os.environ.get('WT3D_RETENTION_HOURS', '24')) * 3600
 _RATE_WINDOW = 60.0
 _RATE_MAX = int(os.environ.get('WT3D_RATE_MAX_PER_MIN', '60'))
 _RATE_HITS: dict = {}
+# Host allowlist: a request is served only when its Host header (and
+# any Origin header) names one of these hosts. This is a fixed
+# allowlist, not a comparison against the request's own Host header,
+# so a DNS-rebinding name never qualifies. Extend it for a named
+# deployment with WT3D_ALLOWED_HOSTS (comma separated).
+ALLOWED_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get(
+        'WT3D_ALLOWED_HOSTS', '127.0.0.1,localhost,::1').split(',')
+    if h.strip()
+}
+MAX_WS_TEXT_BYTES = int(os.environ.get('WT3D_MAX_WS_TEXT_KB', '64')) * 1024
+MAX_WS_FRAME_BYTES = int(os.environ.get('WT3D_MAX_WS_FRAME_MB', '8')) * 1024 * 1024
+MAX_FRAME_PIXELS = int(os.environ.get('WT3D_MAX_FRAME_PIXELS', '20000000'))
+MAX_SESSION_FRAMES = int(os.environ.get('WT3D_MAX_SESSION_FRAMES', '3600'))
+MAX_DETECT_TEXT = 200
+_CAP_LOCK = threading.Lock()
+
+
+def _host_allowed(value):
+    if not value:
+        return False
+    host = value.strip().lower()
+    if host.startswith('['):
+        host = host[1:].split(']')[0]
+    else:
+        host = host.rsplit(':', 1)[0] if host.count(':') == 1 else host
+    return host in ALLOWED_HOSTS
+
+
+def _origin_allowed(origin):
+    if not origin:
+        return True
+    from urllib.parse import urlparse
+    return _host_allowed(urlparse(origin).netloc or urlparse(origin).hostname or '')
+
+
+def _register_clip(cid, entry):
+    """Insert a clip under the cap lock, evicting the oldest clips
+    (and their stored data) to make room."""
+    import shutil
+    with _CAP_LOCK:
+        while len(CLIPS) >= MAX_CLIPS:
+            oldest = next(iter(CLIPS))
+            old = CLIPS.pop(oldest)
+            shutil.rmtree(old['dir'], ignore_errors=True)
+        CLIPS[cid] = entry
+
+
+def _register_job(jid, entry):
+    """Insert a job under the cap lock, evicting finished jobs
+    first. Returns False when every stored job is still running."""
+    with _CAP_LOCK:
+        while len(JOBS) >= MAX_JOBS:
+            finished = [k for k, v in JOBS.items() if v.get('state') in ('done', 'error')]
+            if not finished:
+                return False
+            JOBS.pop(finished[0])
+        JOBS[jid] = entry
+        return True
 
 
 def _rate_ok(key: str) -> bool:
@@ -73,17 +133,40 @@ def _rate_ok(key: str) -> bool:
 
 
 def _cleanup_runs() -> None:
+    """Remove expired stored data this server owns.
+
+    Only clip- and live- session directories are candidates, active
+    clips and live sessions are never removed, and nothing else in
+    the runs directory is touched.
+    """
     cutoff = time.time() - RETENTION_SECONDS
+    owned_active = set()
+    with _CAP_LOCK:
+        owned_active.update(str(v['dir']) for v in CLIPS.values())
+        owned_active.update(str(RUNS / f'live-{sid}') for sid in LIVE)
     try:
-        for child in RUNS.iterdir():
-            try:
-                if child.is_dir() and child.stat().st_mtime < cutoff:
-                    import shutil
-                    shutil.rmtree(child, ignore_errors=True)
-            except OSError:
-                pass
+        children = list(RUNS.iterdir())
     except OSError:
-        pass
+        return
+    for child in children:
+        try:
+            if not child.is_dir():
+                continue
+            if not (child.name.startswith('clip-') or child.name.startswith('live-')):
+                continue
+            if str(child) in owned_active:
+                continue
+            if child.stat().st_mtime < cutoff:
+                import shutil
+                shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _retention_loop() -> None:
+    while True:
+        time.sleep(3600)
+        _cleanup_runs()
 
 
 def _evict_oldest(store: dict, cap: int) -> None:
@@ -446,12 +529,10 @@ app = FastAPI(title='WildTrack3D Live')
 async def _auth_and_origin(request, call_next):
     # Origin check: a browser request from another site is rejected;
     # requests with no Origin header (local tools) pass this check.
-    origin = request.headers.get('origin')
-    if origin:
-        from urllib.parse import urlparse
-        origin_host = urlparse(origin).hostname
-        if origin_host not in ('127.0.0.1', 'localhost', '::1', request.url.hostname):
-            return JSONResponse({'error': 'origin not allowed'}, status_code=403)
+    if not _host_allowed(request.headers.get('host', '')):
+        return JSONResponse({'error': 'host not allowed'}, status_code=403)
+    if not _origin_allowed(request.headers.get('origin')):
+        return JSONResponse({'error': 'origin not allowed'}, status_code=403)
     if AUTH_TOKEN:
         supplied = request.headers.get('authorization', '')
         token = supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('x-wt3d-token', '')
@@ -472,6 +553,7 @@ def _startup():
         logging.getLogger(name).addHandler(_RingHandler())
     threading.Thread(target=load_model, daemon=True).start()
     _cleanup_runs()
+    threading.Thread(target=_retention_loop, daemon=True).start()
     say(f'server up; runs dir {RUNS}; chunk size {CHUNK_FRAMES} frames')
 
 
@@ -523,10 +605,9 @@ async def upload_clip(file: UploadFile):
     if MODEL is None:
         return JSONResponse({'error': 'model not loaded yet'}, status_code=503)
     from wilddet3d.tracker import read_video
-    if len(CLIPS) >= MAX_CLIPS:
-        return JSONResponse({'error': 'too many stored clips; try again later'}, status_code=429)
     cid = uuid.uuid4().hex[:12]
     cdir = RUNS / f'clip-{cid}'
+    _register_clip(cid, {'dir': cdir, 'n': 0, 'fps': 0.0, 'w': 0, 'h': 0})
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
     import shutil
     suffix = Path(file.filename or 'clip.mp4').suffix
@@ -548,6 +629,7 @@ async def upload_clip(file: UploadFile):
                 break
             handle.write(chunk)
     if too_large:
+        CLIPS.pop(cid, None)
         shutil.rmtree(cdir, ignore_errors=True)
         return JSONResponse(
             {'error': f'upload exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MiB limit'},
@@ -563,13 +645,15 @@ async def upload_clip(file: UploadFile):
     try:
         frames, out_fps = await asyncio.to_thread(_decode_and_save)
     except Exception as exc:  # noqa: BLE001
+        CLIPS.pop(cid, None)
         shutil.rmtree(cdir, ignore_errors=True)
         return JSONResponse({'error': f'could not decode video: {exc}'}, status_code=400)
     if not frames:
+        CLIPS.pop(cid, None)
         shutil.rmtree(cdir, ignore_errors=True)
         return JSONResponse({'error': 'video contained no frames'}, status_code=400)
     h, w = frames[0].shape[:2]
-    CLIPS[cid] = {'dir': cdir, 'n': len(frames), 'fps': float(out_fps), 'w': w, 'h': h}
+    CLIPS[cid].update({'n': len(frames), 'fps': float(out_fps), 'w': w, 'h': h})
     say(f'clip {cid}: {len(frames)} frames at {out_fps:.1f} fps, {w}x{h}')
     return {'clip_id': cid, 'n_frames': len(frames), 'fps': float(out_fps), 'w': w, 'h': h}
 
@@ -641,12 +725,11 @@ def clip_track(cid: str, body: TrackBody):
         clean_boxes.append(box)
     if len(clean_boxes) > MAX_BOXES:
         return JSONResponse({'error': 'too many prompt boxes'}, status_code=400)
-    if len(JOBS) >= MAX_JOBS:
-        return JSONResponse({'error': 'too many jobs; try again later'}, status_code=429)
     jid = uuid.uuid4().hex[:12]
     labels = [body.labels[i] if i < len(body.labels) and body.labels[i] else 'object'
               for i in range(len(clean_boxes))]
-    JOBS[jid] = {'state': 'running', 'progress': 0.0, 'message': 'starting'}
+    if not _register_job(jid, {'state': 'running', 'progress': 0.0, 'message': 'starting'}):
+        return JSONResponse({'error': 'too many jobs; try again later'}, status_code=429)
     threading.Thread(target=_run_track_job, args=(jid, cid, clean_boxes, labels), daemon=True).start()
     return {'job_id': jid}
 
@@ -799,14 +882,11 @@ async def live_ws(ws: WebSocket):
     if AUTH_TOKEN and ws.headers.get('x-wt3d-token', '') != AUTH_TOKEN and ws.query_params.get('token', '') != AUTH_TOKEN:
         await ws.close(code=4401)
         return
-    origin = ws.headers.get('origin')
-    if origin:
-        from urllib.parse import urlparse
-        if urlparse(origin).hostname not in ('127.0.0.1', 'localhost', '::1', ws.url.hostname):
-            await ws.close(code=4403)
-            return
-    if len(LIVE) >= MAX_LIVE_SESSIONS:
-        await ws.close(code=4429)
+    if not _host_allowed(ws.headers.get('host', '')):
+        await ws.close(code=4403)
+        return
+    if not _origin_allowed(ws.headers.get('origin')):
+        await ws.close(code=4403)
         return
     await ws.accept()
     if MODEL is None:
@@ -866,8 +946,16 @@ async def live_ws(ws: WebSocket):
         # still closes the chunk log, evicts the session, and returns
         # the counter instead of leaking all three.
         chunk_log = open(sdir / 'session.jsonl', 'a', encoding='utf-8')
-        LIVE[sid] = sess
-        STATE['live_sessions'] += 1
+        with _CAP_LOCK:
+            if len(LIVE) >= MAX_LIVE_SESSIONS:
+                chunk_log.close()
+                import shutil
+                shutil.rmtree(sdir, ignore_errors=True)
+                await ws.send_json({'type': 'error', 'message': 'too many live sessions'})
+                await ws.close()
+                return
+            LIVE[sid] = sess
+            STATE['live_sessions'] = len(LIVE)
         await ws.send_json({'type': 'ready', 'session': sid, 'chunk_frames': CHUNK_FRAMES,
                             'note': 'near-live chunked tracking: expect a few seconds of delay'})
         while True:
@@ -875,10 +963,22 @@ async def live_ws(ws: WebSocket):
             if msg['type'] == 'websocket.disconnect':
                 break
             if msg.get('text'):
+                if len(msg['text'].encode('utf-8')) > MAX_WS_TEXT_BYTES and 'image_b64' not in msg['text'][:64]:
+                    await ws.send_json({'type': 'error', 'message': 'message too large'})
+                    break
                 data = json.loads(msg['text'])
                 kind = data.get('type')
                 if kind == 'detect':
+                    if len(data.get('text', '')) > MAX_DETECT_TEXT:
+                        await ws.send_json({'type': 'error', 'message': 'text is too long'})
+                        continue
+                    if len(data.get('image_b64', '')) > MAX_WS_FRAME_BYTES * 2:
+                        await ws.send_json({'type': 'error', 'message': 'image too large'})
+                        continue
                     frame = decode_jpeg(base64.b64decode(data['image_b64']))
+                    if frame.shape[0] * frame.shape[1] > MAX_FRAME_PIXELS:
+                        await ws.send_json({'type': 'error', 'message': 'image has too many pixels'})
+                        continue
                     h, w = frame.shape[:2]
                     sess['K'] = default_intrinsics(h, w)
                     det = await loop.run_in_executor(
@@ -913,9 +1013,18 @@ async def live_ws(ws: WebSocket):
                     await flush_chunk(final=True)
                     break
             elif msg.get('bytes'):
+                if len(msg['bytes']) > MAX_WS_FRAME_BYTES:
+                    await ws.send_json({'type': 'error', 'message': 'frame too large'})
+                    break
+                if sess['next_frame'] >= MAX_SESSION_FRAMES:
+                    await ws.send_json({'type': 'error', 'message': 'session frame limit reached'})
+                    break
                 if not sess['started'] or sess['box'] is None:
                     continue
                 frame = decode_jpeg(msg['bytes'])
+                if frame.shape[0] * frame.shape[1] > MAX_FRAME_PIXELS:
+                    await ws.send_json({'type': 'error', 'message': 'frame has too many pixels'})
+                    continue
                 h, w = frame.shape[:2]
                 if sess['K'] is None or sess.get('frame_hw') != (h, w):
                     if sess['buffer']:
@@ -939,8 +1048,9 @@ async def live_ws(ws: WebSocket):
                 chunk_log.close()
             except Exception:
                 pass
-        if LIVE.pop(sid, None) is not None:
-            STATE['live_sessions'] = max(0, STATE['live_sessions'] - 1)
+        with _CAP_LOCK:
+            LIVE.pop(sid, None)
+            STATE['live_sessions'] = len(LIVE)
         STATE['chunk_state'] = 'idle'
         await loop.run_in_executor(None, _finish_live_session, sid, sess, sdir)
         say(f'live session {sid} ended: {sess["next_frame"]} frames, {sess["chunks"]} chunks')

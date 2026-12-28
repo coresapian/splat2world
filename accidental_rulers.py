@@ -49,6 +49,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import http.client
+import ssl
 import ipaddress
 import socket
 from dataclasses import dataclass, field
@@ -416,87 +418,167 @@ class SizeDistribution:
 
 
 _MAX_FETCH_BYTES = 2 * 1024 * 1024
+_MAX_REDIRECTS = 5
 
 
-class _BlockedRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _validate_public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _validate_public_url(url: str) -> None:
-    """Reject non-http(s) URLs and any host that resolves to a private,
-    loopback, link-local, multicast, reserved or unspecified address.
-
-    This is the server-side request forgery guard for every outbound
-    fetch in this module, including redirects (handled by
-    _BlockedRedirect) and the MCP ruler_fetch_page tool, which reaches
-    the network only through _http_get.
-    """
+def _check_url_shape(url: str):
+    """Scheme and host shape for a fetchable URL (no DNS here)."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"only http and https URLs may be fetched: {url!r}")
     host = parsed.hostname
     if not host:
         raise ValueError(f"URL has no host: {url!r}")
-    if host in ("localhost",) or host.endswith(".local"):
+    if host == "localhost" or host.endswith(".local"):
         raise ValueError(f"local hosts may not be fetched: {host!r}")
+    return parsed, host
+
+
+def _resolve_global_addresses(host: str) -> list:
+    """Resolve a host once and keep only globally routable addresses.
+
+    The allowlist is ``is_global``: private, loopback, link-local,
+    multicast, reserved, unspecified and carrier-grade NAT addresses
+    (100.64.0.0/10, which includes shared and tailnet-style ranges)
+    are all rejected.
+    """
     try:
         addresses = [ipaddress.ip_address(host)]
     except ValueError:
         try:
-            infos = socket.getaddrinfo(host, None)
+            infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
         except OSError as exc:
             raise ValueError(f"cannot resolve host {host!r}") from exc
         addresses = []
         for info in infos:
             try:
-                addresses.append(ipaddress.ip_address(info[4][0]))
+                addr = ipaddress.ip_address(info[4][0])
             except ValueError:
                 continue
-        if not addresses:
-            raise ValueError(f"cannot resolve host {host!r}")
-    for addr in addresses:
-        if (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_multicast or addr.is_reserved or addr.is_unspecified):
-            raise ValueError(f"host {host!r} resolves to a non-public address")
+            if addr not in addresses:
+                addresses.append(addr)
+    global_addresses = [a for a in addresses if a.is_global]
+    if not global_addresses:
+        raise ValueError(f"host {host!r} has no globally routable address")
+    return global_addresses
+
+
+def _validate_public_url(url: str) -> list:
+    """Validate a fetch URL and return its pinned global addresses."""
+    _, host = _check_url_shape(url)
+    return _resolve_global_addresses(host)
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTP connection to one pre-validated address.
+
+    The socket connects to the pinned address, never to a name, so
+    the address that was checked is the address that is connected
+    to (no DNS rebinding window). The peer address is verified
+    against the pin after connecting.
+    """
+
+    def __init__(self, *args, pinned_ip=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self.sock.getpeername()[0] != self._pinned_ip:
+            self.sock.close()
+            raise OSError("connected peer does not match the validated address")
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS variant: TLS uses the original host name for the
+    server name indication and certificate check while the socket
+    connects to the pinned address."""
+
+    def __init__(self, *args, pinned_ip=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self):
+        self.sock = socket.create_connection(
+            (self._pinned_ip, self.port), self.timeout, self.source_address)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if self.sock.getpeername()[0] != self._pinned_ip:
+            self.sock.close()
+            raise OSError("connected peer does not match the validated address")
+        if self._tunnel_host:
+            self._tunnel()
+        context = self._context or ssl.create_default_context()
+        self.sock = context.wrap_socket(self.sock, server_hostname=self.host)
+
+
+def _fetch_once(url: str, timeout: float) -> str:
+    """One GET with redirect following, address pinning and a size cap.
+
+    Every hop (the original URL and each redirect target) is shape
+    checked, resolved once, filtered to global addresses, and
+    connected to by pinned address. After each response arrives,
+    the connected peer is checked against the pin again.
+    """
+    current = url
+    for _ in range(_MAX_REDIRECTS + 1):
+        parsed, host = _check_url_shape(current)
+        addresses = _resolve_global_addresses(host)
+        pinned = str(addresses[0])
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        ua = USER_AGENT
+        if "wikipedia.org" in current or "wikimedia.org" in current:
+            ua = ("splat2world-accidental-rulers/0.1 "
+                  "(research prototype; github.com/coresapian/splat2world)")
+        conn_cls = _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
+        conn = conn_cls(host, port=port, timeout=timeout, pinned_ip=pinned)
+        try:
+            conn.request("GET", path, headers={
+                "User-Agent": ua,
+                "Accept-Language": "en-US,en;q=0.9,de;q=0.6",
+            })
+            resp = conn.getresponse()
+            if conn.sock is not None and conn.sock.getpeername()[0] != pinned:
+                raise OSError("response peer does not match the validated address")
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location")
+                resp.read()
+                if not location:
+                    raise urllib.error.HTTPError(current, resp.status, "redirect without a location", resp.headers, None)
+                current = urllib.parse.urljoin(current, location)
+                continue
+            if resp.status >= 400:
+                raise urllib.error.HTTPError(current, resp.status, resp.reason, resp.headers, None)
+            chunks = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_FETCH_BYTES:
+                    raise ValueError("response exceeds the fetch size limit")
+                chunks.append(chunk)
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return b"".join(chunks).decode(charset, errors="ignore")
+        finally:
+            conn.close()
+    raise ValueError("too many redirects")
 
 
 def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
-    _validate_public_url(url)
-    # Wikimedia asks API clients for a descriptive user agent and rate
-    # limits generic browser agents hard; identify ourselves there.
-    ua = USER_AGENT
-    if "wikipedia.org" in url or "wikimedia.org" in url:
-        ua = ("splat2world-accidental-rulers/0.1 "
-              "(research prototype; github.com/coresapian/splat2world)")
+    _check_url_shape(url)
     last_exc: Exception | None = None
     attempts = 1 if "duckduckgo.com" in url else 3
-    opener = urllib.request.build_opener(_BlockedRedirect())
     for attempt in range(attempts):
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": ua,
-                "Accept-Language": "en-US,en;q=0.9,de;q=0.6",
-            },
-        )
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                _validate_public_url(resp.geturl())
-                chunks = []
-                total = 0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > _MAX_FETCH_BYTES:
-                        raise ValueError("response exceeds the fetch size limit")
-                    chunks.append(chunk)
-                raw = b"".join(chunks)
-                charset = resp.headers.get_content_charset() or "utf-8"
-            return raw.decode(charset, errors="ignore")
+            return _fetch_once(url, timeout)
         except ValueError:
             raise
         except urllib.error.HTTPError as exc:

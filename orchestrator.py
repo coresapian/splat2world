@@ -195,6 +195,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import ipaddress
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -5201,10 +5202,16 @@ def _publish_upload(
     body streams from disk instead of being buffered in memory.
     """
     parsed_base = urllib.parse.urlparse(base_url)
-    _loopback_hosts = {"localhost", "127.0.0.1", "::1"}
-    if (
-        not parsed_base.netloc
-        or (parsed_base.scheme != "https" and parsed_base.hostname not in _loopback_hosts)
+    if parsed_base.username is not None or parsed_base.password is not None:
+        raise RuntimeError("publish: base_url must not contain user information")
+    _host = parsed_base.hostname or ""
+    try:
+        _is_loopback = ipaddress.ip_address(_host).is_loopback
+    except ValueError:
+        _is_loopback = _host == "localhost"
+    if not parsed_base.netloc or not (
+        parsed_base.scheme == "https"
+        or (parsed_base.scheme == "http" and _is_loopback)
     ):
         raise RuntimeError(
             "publish: base_url must be an https URL (plain http is "
@@ -5229,6 +5236,15 @@ def _publish_upload(
         headers["X-Final"] = "1"
     size = file_path.stat().st_size
     headers["Content-Length"] = str(size)
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        # The Authorization header must never be forwarded to a
+        # redirect target: refuse every redirect instead.
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    _previous_opener = urllib.request._opener
+    urllib.request.install_opener(urllib.request.build_opener(_NoRedirect()))
     try:
         with open(file_path, "rb") as body:
             request = urllib.request.Request(
@@ -5246,6 +5262,8 @@ def _publish_upload(
         raise RuntimeError(
             f"publish: upload of {file_path.name} failed: {error.reason}"
         ) from error
+    finally:
+        urllib.request.install_opener(_previous_opener)
     print(f"[publish] uploaded {file_path.name} ({size} bytes)", flush=True)
 
 
