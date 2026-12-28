@@ -174,7 +174,7 @@ def _assert_tree_within_roots(root: Path) -> dict:
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "service": "splat2world", "version": "0.1.0"}
+    return {"status": "ok"}
 
 
 @app.get("/ply/header")

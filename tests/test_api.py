@@ -23,8 +23,7 @@ def test_health():
     response = client.get("/health")
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "ok"
-    assert body["service"] == "splat2world"
+    assert body == {"status": "ok"}  # minimal health (round 9, F9)
 
 
 def test_ply_header_real_parser(tmp_path):

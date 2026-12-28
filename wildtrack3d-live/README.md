@@ -47,10 +47,12 @@ firewall change. The other addresses are secondary:
 - Camera-safe HTTPS (self-signed): https://<GPU_WORKSTATION_HOST>:7861 — for live mode from a
   phone or another computer. Browsers only allow camera access on secure pages (HTTPS or localhost);
   the plain http addresses above work for upload mode and for watching, but the camera will be
-  blocked there. The certificate is self-signed and generated on first start by `run_live.sh`, so
-  the browser shows a certificate warning the first time: choose "Advanced" then "Proceed" (Chrome)
+  blocked there. The preferred certificate is one issued for the host (a Tailscale certificate or a
+  local CA), supplied through `WT3D_TLS_CERT` and `WT3D_TLS_KEY` in `run_live.env`; only when none is
+  configured does `run_live.sh` generate a self-signed one on first start, and then the browser shows
+  a certificate warning the first time: choose "Advanced" then "Proceed" (Chrome)
   or "Visit this website" (Safari) once, after which the camera prompt appears normally. The
-  certificate covers the Tailscale name and both addresses above. (Tailscale Serve would give a
+  generated certificate covers the name and addresses configured in `run_live.env`. (Tailscale Serve would give a
   warning-free address but needs root on the GPU workstation:
   `sudo tailscale serve --bg --https=443 http://127.0.0.1:7860` — if that is ever run,
   https://<GPU_WORKSTATION_HOST> works with no warning and the self-signed listener is no
@@ -118,7 +120,10 @@ clip at the same model speed (32 frames in 18.7 seconds on the test clip).
   status and log endpoints, downloads.
 - `index.html` — the whole page (layout, canvas box drawing, camera pump, top view, table).
 - `run_live.sh` — the launcher used on the GPU workstation: sources the model's release environment file, points
-  the Hugging Face cache at the fast drive, and starts the server on port 7860.
+  the Hugging Face cache at the fast drive, and starts the server on port 7860. Every machine-specific
+  value (paths, bind address, certificate names) comes from `run_live.env`, copied from
+  `run_live.env.example` and never committed. The server log is rotated with logrotate; see
+  `logrotate.example.conf`.
 - `test_live_client.py` — the verification client: feeds frames from a real video file through the
   live websocket path exactly as the browser does and checks that annotated frames and table rows
   come back.

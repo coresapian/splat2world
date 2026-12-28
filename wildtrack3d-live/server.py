@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import hmac
 import io
 import json
 import logging
@@ -298,20 +299,30 @@ STATE = {
 def load_model():
     global MODEL, PROVENANCE, MODEL_ERROR
     try:
-        from wilddet3d.tracker import WildTrack3D
-        say(f'loading model from {CKPT} ...')
-        t0 = time.time()
-        MODEL = WildTrack3D.from_checkpoint(CKPT)
-        PROVENANCE = dict(getattr(MODEL, 'provenance', {}) or {})
-        try:
+        expected = os.environ.get('WT3D_CHECKPOINT_SHA256', '').strip().lower()
+        if expected:
             import hashlib
             digest = hashlib.sha256()
             with open(CKPT, 'rb') as handle:
                 for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b''):
                     digest.update(chunk)
-            PROVENANCE['checkpoint_sha256'] = digest.hexdigest()
-        except Exception:
-            pass
+            if digest.hexdigest() != expected:
+                # A computed-but-never-compared hash is decoration:
+                # a mismatch refuses the load before the checkpoint
+                # is handed to the model code.
+                raise RuntimeError(
+                    'checkpoint SHA-256 does not match WT3D_CHECKPOINT_SHA256; refusing to load')
+        from wilddet3d.tracker import WildTrack3D
+        say(f'loading model from {CKPT} ...')
+        t0 = time.time()
+        MODEL = WildTrack3D.from_checkpoint(CKPT)
+        PROVENANCE = dict(getattr(MODEL, 'provenance', {}) or {})
+        import hashlib
+        digest = hashlib.sha256()
+        with open(CKPT, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b''):
+                digest.update(chunk)
+        PROVENANCE['checkpoint_sha256'] = digest.hexdigest()
         say(f'model loaded in {time.time() - t0:.1f} s: {PROVENANCE}')
     except Exception as exc:  # noqa: BLE001
         MODEL_ERROR = f'{type(exc).__name__}: {exc}'
@@ -536,7 +547,7 @@ def build_tracks_payload(results, labels, boxes, K, fps, source):
     return {
         'schema_version': 2,
         'provenance': {
-            'checkpoint': CKPT,
+            'checkpoint': _checkpoint_label(),
             'checkpoint_sha256': PROVENANCE.get('checkpoint_sha256'),
             'intrinsics': {
                 'source': 'default_intrinsics',
@@ -593,7 +604,7 @@ def _valid_box(raw_box):
 
 
 # ----------------------------------------------------------------------------------------------- app
-from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect  # noqa: E402
+from fastapi import FastAPI, Request, UploadFile, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
@@ -637,13 +648,26 @@ def index():
     return FileResponse(APP_DIR / 'index.html')
 
 
-@app.get('/api/status')
-def status():
-    used, peak = gpu_mem_mib()
+def _checkpoint_label() -> str:
+    """The checkpoint's file name only: full paths are local
+    bookkeeping and never leave the server in a response or a
+    written payload."""
+    return Path(CKPT).name if CKPT else ''
+
+
+def _public_provenance() -> dict:
     return {
+        'checkpoint': _checkpoint_label(),
+        'checkpoint_sha256': PROVENANCE.get('checkpoint_sha256'),
+    }
+
+
+@app.get('/api/status')
+def status(request: Request):
+    used, peak = gpu_mem_mib()
+    result = {
         'model_loaded': MODEL is not None,
-        'model_error': MODEL_ERROR,
-        'provenance': PROVENANCE,
+        'model_error': 'model failed to load' if MODEL_ERROR else None,
         'gpu_mem_mib': used,
         'gpu_peak_mib': peak,
         'processing_fps': round(STATE['processing_fps'], 2),
@@ -652,8 +676,21 @@ def status():
         'chunk_state': STATE['chunk_state'],
         'chunk_frames': CHUNK_FRAMES,
         'live_sessions': STATE['live_sessions'],
-        'log': list(LOG_LINES)[-40:],
     }
+    # The detailed view (full error text, provenance, recent log
+    # lines) can carry local paths and exception detail, so it is
+    # gated: it is served only to a caller presenting
+    # WT3D_STATUS_TOKEN, and only when that token is configured.
+    token = os.environ.get('WT3D_STATUS_TOKEN', '')
+    supplied = request.headers.get('x-wt3d-token', '')
+    auth = request.headers.get('authorization', '')
+    if auth.startswith('Bearer '):
+        supplied = auth[7:]
+    if token and supplied and hmac.compare_digest(supplied, token):
+        result['model_error_detail'] = MODEL_ERROR
+        result['provenance'] = _public_provenance()
+        result['log'] = list(LOG_LINES)[-40:]
+    return result
 
 
 # ----------------------------------------------------------------------------------------------- uploads
@@ -739,7 +776,8 @@ async def _upload_clip_work(file: UploadFile, cid: str, cdir):
         frames, out_fps = await asyncio.to_thread(_decode_and_save)
     except Exception as exc:  # noqa: BLE001
         _remove_clip(cid)
-        return JSONResponse({'error': f'could not decode video: {exc}'}, status_code=400)
+        say(f'upload decode failed: {exc}')
+        return JSONResponse({'error': 'could not decode video'}, status_code=400)
     if not frames:
         _remove_clip(cid)
         return JSONResponse({'error': 'video contained no frames'}, status_code=400)
@@ -869,7 +907,7 @@ def clip_track(cid: str, body: TrackBody):
     try:
         threading.Thread(target=_run_track_job, args=(jid, cid, clean_boxes, labels), daemon=True).start()
     except Exception as exc:  # noqa: BLE001
-        JOBS[jid].update({'state': 'error', 'message': f'could not start job: {exc}'})
+        JOBS[jid].update({'state': 'error', 'message': 'could not start job'})
         _release_clip(cid)
         return JSONResponse({'error': 'could not start job'}, status_code=500)
     return {'job_id': jid}
@@ -916,7 +954,7 @@ def _run_track_job(jid, cid, boxes, labels):
         say(f'clip {cid} track done: {len(frames)} frames in {took:.1f} s')
     except Exception as exc:  # noqa: BLE001
         if job is not None:
-            job.update({'state': 'error', 'message': f'{type(exc).__name__}: {exc}'})
+            job.update({'state': 'error', 'message': 'tracking failed'})
         say(f'clip {cid} track FAILED: {exc}')
     finally:
         STATE['busy'] = ''
@@ -1232,7 +1270,7 @@ def _finish_live_session(sid, sess, sdir):
             tracks_payload = {
                 'schema_version': 2,
                 'provenance': {
-                    'checkpoint': CKPT,
+                    'checkpoint': _checkpoint_label(),
                     'checkpoint_sha256': PROVENANCE.get('checkpoint_sha256'),
                     'created_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                     'source': 'wildtrack3d-live session',
