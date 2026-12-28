@@ -22,6 +22,7 @@ Requires the `api` extra:  pip install "splat2world[api]"
 
 from __future__ import annotations
 
+import hmac
 import os
 import threading
 import time
@@ -66,7 +67,7 @@ async def _auth_and_rate_limit(request, call_next):
         return await call_next(request)
     client = request.client.host if request.client else "unknown"
     token = os.environ.get("SPLAT2WORLD_API_TOKEN", "")
-    if not token and ("x-forwarded-for" in request.headers or "forwarded" in request.headers):
+    if not token and any(name in request.headers for name in ("x-forwarded-for", "forwarded", "x-real-ip", "x-forwarded-host")):
         # The apparent client is a reverse proxy, so the loopback
         # determination below would describe the proxy, not the real
         # client. Forwarded headers are not trusted: without a token
@@ -76,7 +77,7 @@ async def _auth_and_rate_limit(request, call_next):
     if token:
         supplied = request.headers.get("authorization", "")
         given = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-splat2world-token", "")
-        if given != token:
+        if not hmac.compare_digest(given, token):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
     elif client not in _LOCAL_CLIENTS:
         return JSONResponse({"detail": "authentication required"}, status_code=401)
@@ -141,7 +142,7 @@ def _scan_tree(root: Path) -> dict:
             try:
                 resolved = Path(entry.path).resolve()
                 stat = entry.stat(follow_symlinks=True)
-                identity = (str(resolved), stat.st_size, stat.st_mtime_ns)
+                identity = (str(resolved), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
             except (OSError, ValueError):
                 raise HTTPException(status_code=403, detail="invalid path in directory tree") from None
             snapshot[entry.path] = identity
@@ -164,7 +165,8 @@ def _assert_tree_within_roots(root: Path) -> dict:
     """
     roots = _allowed_roots()
     snapshot = _scan_tree(root)
-    for resolved_str, _size, _mtime in snapshot.values():
+    for identity in snapshot.values():
+        resolved_str = identity[0]
         if not any(Path(resolved_str).is_relative_to(r) for r in roots):
             raise HTTPException(status_code=403, detail="path in directory tree is outside the allowed area")
     return snapshot

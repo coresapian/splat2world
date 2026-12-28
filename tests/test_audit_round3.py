@@ -240,7 +240,7 @@ def test_publish_opener_is_scoped_and_proxyless(monkeypatch, tmp_path):
         def __exit__(self, *a):
             return False
 
-        def read(self):
+        def read(self, size=-1):
             return b"{}"
 
     class FakeOpener:
