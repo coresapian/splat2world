@@ -49,7 +49,7 @@ def test_resolver_called_once_and_address_pinned(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     calls = {"n": 0}
 
-    def fake_resolve(host):
+    def fake_resolve(host, deadline=None):
         calls["n"] += 1
         if calls["n"] > 1:
             raise AssertionError("host resolved again after validation")

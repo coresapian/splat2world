@@ -82,7 +82,26 @@ def test_download_holds_clip_for_response_lifetime(tmp_path):
         d2.mkdir()
         assert server._register_clip("other", {"dir": d2, "n": 0}) is False
         assert (tmp_path / "clipdl").exists()
-        asyncio.run(response.background())  # response finished sending
+
+        # Send the response end to end; its release runs as the send
+        # completes (round 5 shape: exactly-once release in the
+        # response call itself, not a background task).
+        scope = {"type": "http", "method": "GET", "http_version": "1.1",
+                 "scheme": "http", "path": "/x", "query_string": b"",
+                 "headers": [], "server": ("test", 80), "client": ("test", 1)}
+        calls = {"n": 0}
+
+        async def receive():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.sleep(3600)
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            pass
+
+        asyncio.run(response(scope, receive, send))
         assert server.CLIPS["dl"]["uses"] == 0
         assert server._register_clip("other", {"dir": d2, "n": 0})
         assert not (tmp_path / "clipdl").exists()  # evictable again
@@ -125,7 +144,7 @@ def test_fetch_slow_drip_hits_total_deadline(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(
         ar, "_resolve_global_addresses",
-        lambda host: [ar.ipaddress.ip_address("127.0.0.1")],
+        lambda host, deadline=None: [ar.ipaddress.ip_address("127.0.0.1")],
     )
     monkeypatch.setattr(ar, "_TOTAL_FETCH_SECONDS", 1.0)
     started = time.monotonic()
