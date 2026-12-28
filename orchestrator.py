@@ -5201,9 +5201,14 @@ def _publish_upload(
     body streams from disk instead of being buffered in memory.
     """
     parsed_base = urllib.parse.urlparse(base_url)
-    if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+    _loopback_hosts = {"localhost", "127.0.0.1", "::1"}
+    if (
+        not parsed_base.netloc
+        or (parsed_base.scheme != "https" and parsed_base.hostname not in _loopback_hosts)
+    ):
         raise RuntimeError(
-            f"publish: base_url must be an http(s) URL, got {base_url!r}"
+            "publish: base_url must be an https URL (plain http is "
+            f"accepted only for a loopback host), got {base_url!r}"
         )
     url = base_url.rstrip("/") + "/api/publish"
     headers = {

@@ -33,4 +33,4 @@ if [ ! -f "$TLS_DIR/cert.pem" ]; then
 fi
 
 cd "$APP"
-exec "$WT/venv/bin/python" server.py --port 7860 >>"$LOG" 2>&1
+exec "$WT/venv/bin/python" server.py --host 127.0.0.1 --port 7860 >>"$LOG" 2>&1

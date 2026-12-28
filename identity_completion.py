@@ -637,7 +637,7 @@ def main(argv=None):
 
     vote_total = vote_margin = vote_entropy = None
     if args.vote_stats is not None:
-        with np.load(args.vote_stats) as stats:
+        with np.load(args.vote_stats, allow_pickle=False) as stats:
             vote_total = stats["vote_total"]
             vote_margin = stats["vote_margin"]
             vote_entropy = stats["vote_entropy"]

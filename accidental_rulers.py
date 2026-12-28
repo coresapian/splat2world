@@ -49,6 +49,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import ipaddress
+import socket
 from dataclasses import dataclass, field
 from html import unescape as _html_unescape
 from pathlib import Path
@@ -413,7 +415,55 @@ class SizeDistribution:
         return cls(**data)
 
 
+_MAX_FETCH_BYTES = 2 * 1024 * 1024
+
+
+class _BlockedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _validate_public_url(url: str) -> None:
+    """Reject non-http(s) URLs and any host that resolves to a private,
+    loopback, link-local, multicast, reserved or unspecified address.
+
+    This is the server-side request forgery guard for every outbound
+    fetch in this module, including redirects (handled by
+    _BlockedRedirect) and the MCP ruler_fetch_page tool, which reaches
+    the network only through _http_get.
+    """
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"only http and https URLs may be fetched: {url!r}")
+    host = parsed.hostname
+    if not host:
+        raise ValueError(f"URL has no host: {url!r}")
+    if host in ("localhost",) or host.endswith(".local"):
+        raise ValueError(f"local hosts may not be fetched: {host!r}")
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError as exc:
+            raise ValueError(f"cannot resolve host {host!r}") from exc
+        addresses = []
+        for info in infos:
+            try:
+                addresses.append(ipaddress.ip_address(info[4][0]))
+            except ValueError:
+                continue
+        if not addresses:
+            raise ValueError(f"cannot resolve host {host!r}")
+    for addr in addresses:
+        if (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_multicast or addr.is_reserved or addr.is_unspecified):
+            raise ValueError(f"host {host!r} resolves to a non-public address")
+
+
 def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
+    _validate_public_url(url)
     # Wikimedia asks API clients for a descriptive user agent and rate
     # limits generic browser agents hard; identify ourselves there.
     ua = USER_AGENT
@@ -421,11 +471,8 @@ def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
         ua = ("splat2world-accidental-rulers/0.1 "
               "(research prototype; github.com/coresapian/splat2world)")
     last_exc: Exception | None = None
-    # DuckDuckGo's HTML endpoint is bot-walled from some networks and
-    # answers only after long timeouts; retrying it three times per
-    # query added minutes to every live lookup in iteration 1 without
-    # ever producing a result.  One attempt is enough there.
     attempts = 1 if "duckduckgo.com" in url else 3
+    opener = urllib.request.build_opener(_BlockedRedirect())
     for attempt in range(attempts):
         req = urllib.request.Request(
             url,
@@ -435,10 +482,23 @@ def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
+            with opener.open(req, timeout=timeout) as resp:
+                _validate_public_url(resp.geturl())
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _MAX_FETCH_BYTES:
+                        raise ValueError("response exceeds the fetch size limit")
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
                 charset = resp.headers.get_content_charset() or "utf-8"
             return raw.decode(charset, errors="ignore")
+        except ValueError:
+            raise
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code not in (429, 500, 502, 503, 504):
@@ -7570,7 +7630,7 @@ def run_scale_workflow(spec: dict, out_dir, *, cache_dir: str | None = None,
     points = None
     render_info = None
     if kind == "point_map":
-        point_map = np.load(input_path)
+        point_map = np.load(input_path, allow_pickle=False)
     elif kind == "ply_points":
         points = load_ply_points(input_path)
         if "auto" in spec:

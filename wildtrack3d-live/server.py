@@ -47,6 +47,48 @@ UPLOAD_FPS = 2.0
 UPLOAD_MAX_FRAMES = 120
 LIVE_FPS = 2.0
 MAX_UPLOAD_BYTES = int(os.environ.get('WT3D_MAX_UPLOAD_MB', '512')) * 1024 * 1024
+# Audit hardening: authentication token, session caps and retention.
+# Set WT3D_TOKEN to require it; a non-loopback bind refuses to start
+# without one (see main()).
+AUTH_TOKEN = os.environ.get('WT3D_TOKEN', '')
+MAX_CLIPS = int(os.environ.get('WT3D_MAX_CLIPS', '8'))
+MAX_JOBS = int(os.environ.get('WT3D_MAX_JOBS', '16'))
+MAX_LIVE_SESSIONS = int(os.environ.get('WT3D_MAX_LIVE_SESSIONS', '2'))
+MAX_BOXES = int(os.environ.get('WT3D_MAX_BOXES', '16'))
+RETENTION_SECONDS = float(os.environ.get('WT3D_RETENTION_HOURS', '24')) * 3600
+_RATE_WINDOW = 60.0
+_RATE_MAX = int(os.environ.get('WT3D_RATE_MAX_PER_MIN', '60'))
+_RATE_HITS: dict = {}
+
+
+def _rate_ok(key: str) -> bool:
+    now = time.time()
+    hits = [h for h in _RATE_HITS.get(key, []) if now - h < _RATE_WINDOW]
+    if len(hits) >= _RATE_MAX:
+        _RATE_HITS[key] = hits
+        return False
+    hits.append(now)
+    _RATE_HITS[key] = hits
+    return True
+
+
+def _cleanup_runs() -> None:
+    cutoff = time.time() - RETENTION_SECONDS
+    try:
+        for child in RUNS.iterdir():
+            try:
+                if child.is_dir() and child.stat().st_mtime < cutoff:
+                    import shutil
+                    shutil.rmtree(child, ignore_errors=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _evict_oldest(store: dict, cap: int) -> None:
+    while len(store) >= cap:
+        store.pop(next(iter(store)), None)
 
 # Session ids are server-generated hex, but the download routes take
 # the id from the URL: anything outside this shape is rejected
@@ -400,6 +442,27 @@ from pydantic import BaseModel  # noqa: E402
 app = FastAPI(title='WildTrack3D Live')
 
 
+@app.middleware('http')
+async def _auth_and_origin(request, call_next):
+    # Origin check: a browser request from another site is rejected;
+    # requests with no Origin header (local tools) pass this check.
+    origin = request.headers.get('origin')
+    if origin:
+        from urllib.parse import urlparse
+        origin_host = urlparse(origin).hostname
+        if origin_host not in ('127.0.0.1', 'localhost', '::1', request.url.hostname):
+            return JSONResponse({'error': 'origin not allowed'}, status_code=403)
+    if AUTH_TOKEN:
+        supplied = request.headers.get('authorization', '')
+        token = supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('x-wt3d-token', '')
+        if token != AUTH_TOKEN:
+            return JSONResponse({'error': 'authentication required'}, status_code=401)
+    client = request.client.host if request.client else 'unknown'
+    if request.method in ('POST', 'PUT', 'PATCH') and not _rate_ok(client):
+        return JSONResponse({'error': 'rate limit exceeded'}, status_code=429)
+    return await call_next(request)
+
+
 @app.on_event('startup')
 def _startup():
     if getattr(_startup, '_done', False):
@@ -408,6 +471,7 @@ def _startup():
     for name in ('uvicorn', 'uvicorn.access', 'uvicorn.error'):
         logging.getLogger(name).addHandler(_RingHandler())
     threading.Thread(target=load_model, daemon=True).start()
+    _cleanup_runs()
     say(f'server up; runs dir {RUNS}; chunk size {CHUNK_FRAMES} frames')
 
 
@@ -443,6 +507,11 @@ JOBS = {}
 class DetectBody(BaseModel):
     text: str
 
+    def __init__(self, **data):
+        super().__init__(**data)
+        if len(self.text) > 200:
+            raise ValueError('text is too long')
+
 
 class TrackBody(BaseModel):
     boxes: list
@@ -454,6 +523,8 @@ async def upload_clip(file: UploadFile):
     if MODEL is None:
         return JSONResponse({'error': 'model not loaded yet'}, status_code=503)
     from wilddet3d.tracker import read_video
+    if len(CLIPS) >= MAX_CLIPS:
+        return JSONResponse({'error': 'too many stored clips; try again later'}, status_code=429)
     cid = uuid.uuid4().hex[:12]
     cdir = RUNS / f'clip-{cid}'
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
@@ -568,6 +639,10 @@ def clip_track(cid: str, body: TrackBody):
         if box is None:
             return JSONResponse({'error': 'each prompt box must be 4 finite numbers'}, status_code=400)
         clean_boxes.append(box)
+    if len(clean_boxes) > MAX_BOXES:
+        return JSONResponse({'error': 'too many prompt boxes'}, status_code=400)
+    if len(JOBS) >= MAX_JOBS:
+        return JSONResponse({'error': 'too many jobs; try again later'}, status_code=429)
     jid = uuid.uuid4().hex[:12]
     labels = [body.labels[i] if i < len(body.labels) and body.labels[i] else 'object'
               for i in range(len(clean_boxes))]
@@ -721,6 +796,18 @@ def _detect_frame(frame, K, text):
 
 @app.websocket('/ws/live')
 async def live_ws(ws: WebSocket):
+    if AUTH_TOKEN and ws.headers.get('x-wt3d-token', '') != AUTH_TOKEN and ws.query_params.get('token', '') != AUTH_TOKEN:
+        await ws.close(code=4401)
+        return
+    origin = ws.headers.get('origin')
+    if origin:
+        from urllib.parse import urlparse
+        if urlparse(origin).hostname not in ('127.0.0.1', 'localhost', '::1', ws.url.hostname):
+            await ws.close(code=4403)
+            return
+    if len(LIVE) >= MAX_LIVE_SESSIONS:
+        await ws.close(code=4429)
+        return
     await ws.accept()
     if MODEL is None:
         await ws.send_json({'type': 'error', 'message': 'model not loaded yet'})
@@ -945,8 +1032,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=7860)
     parser.add_argument('--tls-port', type=int, default=7861)
-    parser.add_argument('--host', default='0.0.0.0')
+    parser.add_argument('--host', default='127.0.0.1')
     args = parser.parse_args()
+    if args.host not in ('127.0.0.1', 'localhost', '::1') and not AUTH_TOKEN:
+        parser.error('a non-loopback --host requires WT3D_TOKEN to be set')
     import uvicorn
     # Optional second listener with the self-signed certificate, same process and same model:
     # browsers only allow camera access on secure pages, and Tailscale Serve needs root on this

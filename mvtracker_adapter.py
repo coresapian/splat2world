@@ -294,7 +294,7 @@ def assemble(rows, image_dir: Path, depth_dir: Path, cameras_by_name, allow_zero
         extrs[v, t] = cam["extr"]
         if r["depth"]:
             if r["depth"].endswith(".npy"):
-                d = np.load(depth_dir / r["depth"])
+                d = np.load(depth_dir / r["depth"], allow_pickle=False)
             else:
                 raw = cv2.imread(
                     str(depth_dir / r["depth"]), cv2.IMREAD_UNCHANGED)
