@@ -66,6 +66,13 @@ async def _auth_and_rate_limit(request, call_next):
         return await call_next(request)
     client = request.client.host if request.client else "unknown"
     token = os.environ.get("SPLAT2WORLD_API_TOKEN", "")
+    if not token and ("x-forwarded-for" in request.headers or "forwarded" in request.headers):
+        # The apparent client is a reverse proxy, so the loopback
+        # determination below would describe the proxy, not the real
+        # client. Forwarded headers are not trusted: without a token
+        # the request is refused. Deployments behind a proxy must
+        # set SPLAT2WORLD_API_TOKEN.
+        return JSONResponse({"detail": "authentication required"}, status_code=401)
     if token:
         supplied = request.headers.get("authorization", "")
         given = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-splat2world-token", "")
@@ -76,45 +83,6 @@ async def _auth_and_rate_limit(request, call_next):
     if not _api_rate_ok(client):
         return JSONResponse({"detail": "rate limit exceeded"}, status_code=429)
     return await call_next(request)
-
-
-def _assert_tree_within_roots(root: Path) -> None:
-    """Root-check every entry under a directory, following symlinks.
-
-    validate_run reads child files (metadata, images, sparse models,
-    segmentation output) and follows symlinks while doing so, so a
-    child symlink must not escape the allowed roots even when the
-    top-level directory is inside them. Every resolved child is
-    checked exactly like a top-level path.
-    """
-    roots = _allowed_roots()
-    seen: set[Path] = set()
-    stack = [root]
-    checked = 0
-    while stack:
-        current = stack.pop()
-        if current in seen:
-            continue
-        seen.add(current)
-        try:
-            entries = list(os.scandir(current))
-        except OSError:
-            continue
-        for entry in entries:
-            checked += 1
-            if checked > 100000:
-                raise HTTPException(status_code=403, detail="directory tree is too large to verify")
-            try:
-                resolved = Path(entry.path).resolve()
-            except (OSError, ValueError):
-                raise HTTPException(status_code=403, detail="invalid path in directory tree") from None
-            if not any(resolved.is_relative_to(r) for r in roots):
-                raise HTTPException(status_code=403, detail="path in directory tree is outside the allowed area")
-            try:
-                if entry.is_dir(follow_symlinks=True):
-                    stack.append(resolved)
-            except OSError:
-                continue
 
 
 def _allowed_roots() -> list[Path]:
@@ -149,6 +117,57 @@ def _resolve_checked_path(raw: str, label: str = "path") -> Path:
             detail=f"{label} is outside the allowed area",
         )
     return resolved
+
+
+def _scan_tree(root: Path) -> dict:
+    """Snapshot a directory tree: for every entry, its resolved path
+    and file identity. Used both for the root check and for detecting
+    a tree that changes while it is being validated."""
+    snapshot: dict = {}
+    seen: set[Path] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            if len(snapshot) > 100000:
+                raise HTTPException(status_code=403, detail="directory tree is too large to verify")
+            try:
+                resolved = Path(entry.path).resolve()
+                stat = entry.stat(follow_symlinks=True)
+                identity = (str(resolved), stat.st_size, stat.st_mtime_ns)
+            except (OSError, ValueError):
+                raise HTTPException(status_code=403, detail="invalid path in directory tree") from None
+            snapshot[entry.path] = identity
+            try:
+                if entry.is_dir(follow_symlinks=True):
+                    stack.append(resolved)
+            except OSError:
+                continue
+    return snapshot
+
+
+def _assert_tree_within_roots(root: Path) -> dict:
+    """Root-check every entry under a directory, following symlinks.
+
+    validate_run reads child files (metadata, images, sparse models,
+    segmentation output) and follows symlinks while doing so, so a
+    child symlink must not escape the allowed roots even when the
+    top-level directory is inside them. Every resolved child is
+    checked exactly like a top-level path.
+    """
+    roots = _allowed_roots()
+    snapshot = _scan_tree(root)
+    for resolved_str, _size, _mtime in snapshot.values():
+        if not any(Path(resolved_str).is_relative_to(r) for r in roots):
+            raise HTTPException(status_code=403, detail="path in directory tree is outside the allowed area")
+    return snapshot
 
 
 @app.get("/health")
@@ -206,10 +225,21 @@ def validate_run(output_dir: str, work_dir: str | None = None) -> dict:
         auto_work = any(candidate.is_relative_to(root) for root in roots)
         if auto_work and candidate.is_dir():
             effective_work = candidate
-    _assert_tree_within_roots(target)
+    before_target = _assert_tree_within_roots(target)
+    before_work = None
     if effective_work is not None and effective_work.is_dir():
-        _assert_tree_within_roots(effective_work)
+        before_work = _assert_tree_within_roots(effective_work)
     report = validate.validate_run(target, resolved_work, auto_work_dir=auto_work)
+    # A local writer could swap an entry between the check above and
+    # the reads inside validate_run. Re-scan and compare: any change
+    # discards the report. (A writer racing inside the validation
+    # window itself cannot be excluded by path checks alone; that
+    # residual needs descriptor-relative reads throughout the
+    # validator and is recorded as a known limit.)
+    if _scan_tree(target) != before_target:
+        raise HTTPException(status_code=403, detail="directory tree changed during validation")
+    if before_work is not None and _scan_tree(effective_work) != before_work:
+        raise HTTPException(status_code=403, detail="directory tree changed during validation")
     return {
         "output_dir": report.output_dir,
         "verdict": report.verdict,

@@ -5243,14 +5243,18 @@ def _publish_upload(
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
-    _previous_opener = urllib.request._opener
-    urllib.request.install_opener(urllib.request.build_opener(_NoRedirect()))
+    # The opener is scoped to this call (no global opener is
+    # installed) and carries an empty proxy map: environment proxy
+    # settings are deliberately not honoured for this upload, so the
+    # bearer token never transits a proxy taken from the environment.
+    opener = urllib.request.build_opener(
+        _NoRedirect(), urllib.request.ProxyHandler({}))
     try:
         with open(file_path, "rb") as body:
             request = urllib.request.Request(
                 url, data=body, method="POST", headers=headers
             )
-            with urllib.request.urlopen(request, timeout=300) as response:
+            with opener.open(request, timeout=300) as response:
                 response.read()
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", "replace")[:500]
@@ -5262,8 +5266,6 @@ def _publish_upload(
         raise RuntimeError(
             f"publish: upload of {file_path.name} failed: {error.reason}"
         ) from error
-    finally:
-        urllib.request.install_opener(_previous_opener)
     print(f"[publish] uploaded {file_path.name} ({size} bytes)", flush=True)
 
 

@@ -3245,13 +3245,18 @@ class PublishToSplatLibraryTests(unittest.TestCase):
                 def read(self):
                     return b"{}"
 
-            def fake_urlopen(req, **kwargs):
-                captured["req"] = req
-                captured["timeout"] = kwargs.get("timeout")
-                return _Resp()
+            class _Opener:
+                def open(self, req, timeout=None):
+                    captured["req"] = req
+                    captured["timeout"] = timeout
+                    return _Resp()
+
+            def fake_build_opener(*handlers):
+                captured["handlers"] = handlers
+                return _Opener()
 
             with mock.patch.object(
-                orchestrator.urllib.request, "urlopen", fake_urlopen
+                orchestrator.urllib.request, "build_opener", fake_build_opener
             ):
                 orchestrator._publish_upload(
                     f,
