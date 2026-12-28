@@ -12,6 +12,12 @@ Converts calibrated scene data into MVTracker's two input formats:
    "rgbs" / "depths" / "intrs" / "extrs", each a dict keyed by camera
    name, values stacked over time.
 
+   TRUSTED INPUT ONLY: a pickle file is executable code on load.
+   This adapter writes .pkl files for MVTracker's dataset loader;
+   never load a .pkl from a source you do not fully trust, and
+   prefer the .npz bundle (format 1) whenever the consumer accepts
+   it. Nothing in this repository loads pickle files.
+
 Sources for a splat2world run:
   - Cameras and poses: the undistorted COLMAP sparse model
     (PINHOLE only, same rule as tsdf_mesh.py), read with pycolmap.
@@ -381,6 +387,8 @@ def main():
     np.savez(args.out_prefix.with_suffix(".npz"), rgbs=rgbs, depths=depths,
              intrs=intrs, extrs=extrs, query_points=qp)
     view_names = [f"view{v}" for v in range(rgbs.shape[0])]
+    # Pickle output: see the module docstring. The file is only
+    # safe for a consumer that trusts its source completely.
     with open(args.out_prefix.with_suffix(".pkl"), "wb") as f:
         pickle.dump(bundle_to_scene_pkl(rgbs, depths, intrs, extrs, view_names), f)
     args.out_prefix.with_suffix(".json").write_text(json.dumps(report, indent=2))

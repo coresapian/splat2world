@@ -11,15 +11,17 @@
 # target machine class (ai-gpu system Python, checked 2026-11-30).
 # The remaining five are provided by the FasterGS environment
 # itself; their floors are the oldest versions the stage code is
-# written against, and the exact installed versions should be
-# recorded here at the next live environment build.
+# written against, each with an upper bound so a rebuild cannot
+# silently take a new major version (Open3D is held below 0.20),
+# and the exact installed versions should be recorded here at the
+# next live environment build.
 numpy==2.5.4
 scipy==1.18.1
-gsplat>=1.4
-open3d>=0.18
-pycolmap>=3.10
-torch>=2.4
-plyfile>=1.0
+gsplat>=1.4,<2
+open3d>=0.18,<0.20
+pycolmap>=3.10,<4
+torch>=2.4,<3
+plyfile>=1.0,<2
 
 # splat-packages 0.1.0 (gaussio + gausscam), extracted 2026-12-07 into
 # the standalone coresapian/splat-packages repo. tsdf_mesh.py,
