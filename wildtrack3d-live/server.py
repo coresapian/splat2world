@@ -679,6 +679,14 @@ async def upload_clip(file: UploadFile):
         return JSONResponse({'error': 'too many stored clips; try again later'}, status_code=429)
     try:
         return await _upload_clip_work(file, cid, cdir)
+    except Exception:
+        # The worker removes the clip on the failures it handles;
+        # anything it does not (the decoder import failing, the
+        # directory not being creatable, a stream error outside its
+        # guards) must not leave a registered clip and a partial
+        # directory behind either.
+        _remove_clip(cid)
+        raise
     finally:
         _release_clip(cid)
 
@@ -775,7 +783,11 @@ def clip_first(cid: str):
     clip = _acquire_clip(cid)
     if clip is None:
         return JSONResponse({'error': 'unknown clip'}, status_code=404)
-    return _HeldFileResponse(clip['dir'] / 'frames' / '0000.jpg', media_type='image/jpeg',
+    path = clip['dir'] / 'frames' / '0000.jpg'
+    if not path.exists():
+        _release_clip(cid)
+        return JSONResponse({'error': 'no first frame'}, status_code=404)
+    return _HeldFileResponse(path, media_type='image/jpeg',
                              release=lambda: _release_clip(cid))
 
 

@@ -548,7 +548,17 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if self._tunnel_host:
             self._tunnel()
         context = self._context or ssl.create_default_context()
-        self.sock = context.wrap_socket(self.sock, server_hostname=self.host)
+        # Assign the wrapped socket before the handshake starts.
+        # wrap_socket with the handshake inline detaches the raw
+        # socket's file descriptor first, so during a stalled
+        # handshake self.sock still pointed at the detached raw
+        # socket and the deadline cleanup's shutdown could not
+        # reach the connection doing the handshake; the abandoned
+        # worker held its thread and socket until the peer gave up.
+        self.sock = context.wrap_socket(
+            self.sock, server_hostname=self.host,
+            do_handshake_on_connect=False)
+        self.sock.do_handshake()
 
 
 def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
