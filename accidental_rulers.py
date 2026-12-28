@@ -581,25 +581,27 @@ def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
             raise TimeoutError("fetch exceeded its total time budget")
         conn_cls = _PinnedHTTPSConnection if parsed.scheme == "https" else _PinnedHTTPConnection
         conn = conn_cls(host, port=port, timeout=min(timeout, remaining), pinned_ip=pinned)
-        try:
-            conn.request("GET", path, headers={
-                "User-Agent": ua,
-                "Accept-Language": "en-US,en;q=0.9,de;q=0.6",
-            })
 
-            def _close_socket():
-                if conn.sock is not None:
-                    try:
-                        conn.sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    conn.sock.close()
-
-            resp = _call_with_deadline(conn.getresponse, deadline, on_timeout=_close_socket)
+        def _close_socket():
             if conn.sock is not None:
-                # Re-clamp for the body phase: the time spent on
-                # headers is not available to the body.
-                conn.sock.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                conn.sock.close()
+
+        try:
+            # The request call performs the connection and, for
+            # https, the TLS handshake before sending; neither has a
+            # usable per-call timeout against a stalling peer, so
+            # the whole phase runs under the deadline.
+            _call_with_deadline(
+                lambda: conn.request("GET", path, headers={
+                    "User-Agent": ua,
+                    "Accept-Language": "en-US,en;q=0.9,de;q=0.6",
+                }),
+                deadline, on_timeout=_close_socket)
+            resp = _call_with_deadline(conn.getresponse, deadline, on_timeout=_close_socket)
             if conn.sock is not None and conn.sock.getpeername()[0] != pinned:
                 raise OSError("response peer does not match the validated address")
             if resp.status in (301, 302, 303, 307, 308):
@@ -624,6 +626,13 @@ def _fetch_once(url: str, timeout: float, deadline: float | None = None) -> str:
             while True:
                 if time.monotonic() > deadline:
                     raise TimeoutError("fetch exceeded its total time budget")
+                if conn.sock is not None:
+                    # Re-clamp per read: each receive window is the
+                    # smaller of the caller's timeout and the time
+                    # left in the budget, so a drip followed by a
+                    # stall ends at the deadline, not a full socket
+                    # timeout after the last byte.
+                    conn.sock.settimeout(max(0.05, min(timeout, deadline - time.monotonic())))
                 chunk = read_chunk(65536)
                 if not chunk:
                     break
@@ -663,7 +672,10 @@ def _http_get(url: str, timeout: float = _HTTP_TIMEOUT) -> str:
         except Exception as exc:  # transient network errors
             last_exc = exc
         if attempt < attempts - 1:
-            time.sleep(1.5 * (attempt + 1))
+            # The backoff never sleeps past the budget: the last
+            # attempt starts (and immediately fails its deadline
+            # check) at the deadline instead of after it.
+            time.sleep(min(1.5 * (attempt + 1), max(0.0, deadline - time.monotonic())))
     raise last_exc if last_exc else RuntimeError(f"fetch failed: {url}")
 
 

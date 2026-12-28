@@ -589,7 +589,6 @@ def _valid_box(raw_box):
 # ----------------------------------------------------------------------------------------------- app
 from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
-from starlette.background import BackgroundTask  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 app = FastAPI(title='WildTrack3D Live')
@@ -687,7 +686,6 @@ async def upload_clip(file: UploadFile):
 async def _upload_clip_work(file: UploadFile, cid: str, cdir):
     from wilddet3d.tracker import read_video
     (cdir / 'frames').mkdir(parents=True, exist_ok=True)
-    import shutil
     suffix = Path(file.filename or 'clip.mp4').suffix
     if not re.fullmatch(r'\.[A-Za-z0-9]{1,8}', suffix):
         suffix = '.mp4'
