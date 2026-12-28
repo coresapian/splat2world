@@ -41,6 +41,13 @@ mcp = [
     "mcp>=1.2,<2",
     "numpy>=1.26,<3.0",
 ]
+depthpro2 = [
+    # Private distribution, not on PyPI: install from the GitHub commit, e.g.
+    # pip install "depth-pro-2-adapter @ git+https://github.com/coresapian/depth-pro-2-adapter@1f3833f2aa58ab507235d89ab7228fc43a8b43a6"
+    # The adapter's own upstream extra pulls the Depth Pro 2 model package;
+    # model weights download at run time and are never stored in this repo.
+    "depth-pro-2-adapter @ git+https://github.com/coresapian/depth-pro-2-adapter@1f3833f2aa58ab507235d89ab7228fc43a8b43a6",
+]
 
 [project.scripts]
 splat2world-rulers = "accidental_rulers:main"
@@ -50,6 +57,7 @@ splat2world = "orchestrator:main"
 splat2world-validate = "validate:main"
 splat2world-4k4world = "fourk4world_adapter:main"
 splat2world-identity-completion = "identity_completion:main"
+splat2world-depthpro2 = "depthpro2_runner:main"
 
 [tool.setuptools]
-py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter", "accidental_rulers", "accidental_rulers_mcp", "detection_runner", "identity_completion"]
+py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter", "accidental_rulers", "accidental_rulers_mcp", "detection_runner", "identity_completion", "depth_validation_gating", "depthpro2_runner"]
