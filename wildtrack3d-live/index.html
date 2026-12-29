@@ -68,6 +68,14 @@
   <div class="stat"><div class="k">Chunk state</div><div class="v" id="st-chunk" style="font-size:12.5px">idle</div></div>
 </div>
 
+<div id="token-row" style="padding:2px 16px 8px;font-size:13px;color:#93a5b8">
+  <label for="token-input">Access token (only when the server requires one):</label>
+  <input type="password" id="token-input" autocomplete="off" size="28" placeholder="paste token">
+  <button id="token-save" type="button">Save token</button>
+  <button id="token-clear" type="button">Clear token</button>
+  <span id="token-state"></span>
+</div>
+
 <nav>
   <button class="tab active" id="tab-upload">Upload a clip</button>
   <button class="tab" id="tab-live">Live camera</button>
@@ -203,6 +211,9 @@ const state = {
 function wt3dStoredToken() {
   try { return localStorage.getItem('wt3d_token'); } catch (e) { return null; }
 }
+function wt3dForgetToken() {
+  try { localStorage.removeItem('wt3d_token'); } catch (e) { /* storage unavailable */ }
+}
 function wt3dAskToken() {
   const entered = window.prompt('This server requires an access token. Enter it to continue:');
   if (entered) {
@@ -211,6 +222,11 @@ function wt3dAskToken() {
   }
   return null;
 }
+/* Once a prompt is cancelled, or an entered token is still
+   refused, the one-second status poll must not ask again on
+   every tick. The mute lasts until a token is saved through the
+   entry row below, or the page is reloaded. */
+let wt3dPromptMuted = false;
 async function apiFetch(url, options = {}) {
   const send = token => {
     const headers = new Headers(options.headers || {});
@@ -218,12 +234,64 @@ async function apiFetch(url, options = {}) {
     return fetch(url, {...options, headers});
   };
   let res = await send(wt3dStoredToken());
-  if (res.status === 401) {
+  if (res.status === 401 && !wt3dPromptMuted) {
     const token = wt3dAskToken();
-    if (token) res = await send(token);
+    if (token) {
+      res = await send(token);
+      if (res.status === 401) { wt3dForgetToken(); wt3dPromptMuted = true; }
+    } else {
+      wt3dPromptMuted = true;
+    }
   }
   return res;
 }
+/* Media elements and download links cannot send a header, so
+   results load through apiFetch as blobs. The token never
+   appears in a URL. */
+async function loadAuthedMedia(el, url) {
+  const res = await apiFetch(url);
+  if (!res.ok) return;
+  if (el.src && el.src.startsWith('blob:')) URL.revokeObjectURL(el.src);
+  el.src = URL.createObjectURL(await res.blob());
+}
+function setDownload(id, url) {
+  const a = $(id);
+  a.dataset.url = url;
+  if (a.dataset.wired) return;
+  a.dataset.wired = '1';
+  a.addEventListener('click', async ev => {
+    ev.preventDefault();
+    if (!a.dataset.url) return;
+    const res = await apiFetch(a.dataset.url);
+    if (!res.ok) return;
+    const obj = URL.createObjectURL(await res.blob());
+    const tmp = document.createElement('a');
+    tmp.href = obj;
+    tmp.download = a.dataset.url.split('/').pop();
+    tmp.click();
+    setTimeout(() => URL.revokeObjectURL(obj), 5000);
+  });
+}
+/* The explicit token entry: masked, saved or cleared on demand,
+   and saving un-mutes the prompt. */
+function wt3dNoteTokenState() {
+  $('token-state').textContent = wt3dStoredToken() ? 'A token is saved in this browser.' : 'No token saved.';
+}
+$('token-save').onclick = () => {
+  const v = $('token-input').value.trim();
+  if (v) {
+    try { localStorage.setItem('wt3d_token', v); } catch (e) { /* storage unavailable */ }
+    wt3dPromptMuted = false;
+    $('token-input').value = '';
+  }
+  wt3dNoteTokenState();
+};
+$('token-clear').onclick = () => {
+  wt3dForgetToken();
+  $('token-input').value = '';
+  wt3dNoteTokenState();
+};
+wt3dNoteTokenState();
 
 /* ---------------- status ---------------- */
 async function pollStatus() {
@@ -444,11 +512,12 @@ $('up-track').onclick = async () => {
         state.upRows = job.rows;
         addRows(job.rows, false);
         const v = $('up-video');
-        v.src = `/api/clips/${state.clip.clip_id}/tracked.mp4`;
+        loadAuthedMedia(v, `/api/clips/${state.clip.clip_id}/tracked.mp4`);
         v.style.display = '';
-        $('up-dl-video').href = v.src; $('up-dl-json').href = `/api/clips/${state.clip.clip_id}/predictions.json`;
-        $('up-dl-tracks').href = `/api/clips/${state.clip.clip_id}/tracks.json`;
-        $('up-dl-depth').href = `/api/clips/${state.clip.clip_id}/depth.mp4`;
+        setDownload('up-dl-video', `/api/clips/${state.clip.clip_id}/tracked.mp4`);
+        setDownload('up-dl-json', `/api/clips/${state.clip.clip_id}/predictions.json`);
+        setDownload('up-dl-tracks', `/api/clips/${state.clip.clip_id}/tracks.json`);
+        setDownload('up-dl-depth', `/api/clips/${state.clip.clip_id}/depth.mp4`);
         $('up-downloads').style.display = '';
         $('up-track').disabled = false;
       } else if (job.state === 'error') {
@@ -569,9 +638,9 @@ function connectWs() {
     }
     if (m.type === 'stopped') {
       $('lv-state').textContent = `Session ended: ${m.frames} frames tracked. Downloads ready.`;
-      $('lv-dl-video').href = `/api/live/${m.session}/tracked.mp4`;
-      $('lv-dl-json').href = `/api/live/${m.session}/data.json`;
-      $('lv-dl-tracks').href = `/api/live/${m.session}/tracks.json`;
+      setDownload('lv-dl-video', `/api/live/${m.session}/tracked.mp4`);
+      setDownload('lv-dl-json', `/api/live/${m.session}/data.json`);
+      setDownload('lv-dl-tracks', `/api/live/${m.session}/tracks.json`);
       $('lv-downloads').style.display = '';
     }
     if (m.type === 'error') $('lv-state').textContent = 'Server: ' + m.message;
