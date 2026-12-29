@@ -42,6 +42,10 @@ async def _sentinel(request):
 
 def test_mapped_and_plain_peer_share_one_rate_bucket(monkeypatch):
     monkeypatch.delenv("SPLAT2WORLD_API_TOKEN", raising=False)
+    # And the trusted-proxies list: inherited from the session
+    # environment, it would reroute this scenario through the
+    # forwarded path (round 26 isolation tail).
+    monkeypatch.delenv("SPLAT2WORLD_TRUSTED_PROXIES", raising=False)
     monkeypatch.setattr(api, "_API_RATE_MAX", 1)
     api._API_RATE_HITS.clear()
     try:
