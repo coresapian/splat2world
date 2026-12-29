@@ -110,7 +110,8 @@ def _trusted_proxies() -> set:
                 print(
                     f"WARNING: SPLAT2WORLD_TRUSTED_PROXIES entry {part!r} is "
                     f"{problem} and is ignored; use plain, specific IP "
-                    "addresses only (no hostnames, CIDR ranges, or ports).",
+                    "addresses only (no hostnames, CIDR ranges, ports, "
+                    "unspecified addresses, or scope ids).",
                     file=sys.stderr,
                 )
         else:
@@ -155,7 +156,10 @@ app = FastAPI(title="splat2world", version="0.1.0", lifespan=_lifespan)
 # ports, unspecified addresses, and scope ids are not accepted
 # there: such an entry can never match a peer, so it is refused
 # at startup rather than silently un-trusting the proxy. A
-# per-client rate limit applies either way.
+# link-local entry is interface-agnostic for the same reason:
+# with no scope to name an interface, it trusts that address
+# on any interface it arrives on. A per-client rate limit
+# applies either way.
 _API_RATE_WINDOW = 60.0
 _API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
 _API_RATE_HITS: dict = {}
