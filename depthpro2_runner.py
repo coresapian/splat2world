@@ -145,7 +145,8 @@ def _resolve_contained(base, name: str, label: str) -> Path:
     return target
 
 
-def _projected_view_bytes(base, view, cache: dict) -> int:
+def _projected_view_bytes(base, view, cache: dict,
+                          header_cache: dict | None = None) -> int:
     """What one view will cost a bundle load, from the file
     headers alone: each not-yet-retained original at its declared
     size, plus the two conversion copies (float32 depth, boolean
@@ -156,13 +157,19 @@ def _projected_view_bytes(base, view, cache: dict) -> int:
     seen = set(cache)
     for key, converted_itemsize in (("depth", 4), ("sky", 1)):
         target = _resolve_contained(base, view["files"][key], key)
-        shape, dtype = _npy_header(target)
-        _check_header(shape, dtype, key)
-        elements = 1
-        for dim in shape:
-            elements *= int(dim)
+        if header_cache is not None and target in header_cache:
+            elements, itemsize = header_cache[target]
+        else:
+            shape, dtype = _npy_header(target)
+            _check_header(shape, dtype, key)
+            elements = 1
+            for dim in shape:
+                elements *= int(dim)
+            itemsize = dtype.itemsize
+            if header_cache is not None:
+                header_cache[target] = (elements, itemsize)
         if target not in seen:
-            total += elements * dtype.itemsize
+            total += elements * itemsize
             seen.add(target)
         total += elements * converted_itemsize
     return total
@@ -420,11 +427,16 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
             f"The bundle index is {index_path.stat().st_size} bytes; "
             f"the cap is {MAX_INDEX_BYTES}.")
     index = json.loads(index_path.read_text(encoding="utf-8"))
-    recorded_warning = (index.get("weights") or {}).get("warning")
+    weights = index.get("weights")
+    recorded_warning = (
+        weights.get("warning") if isinstance(weights, dict) else None)
     if recorded_warning:
+        # A fixed text, never the file's own words: the index is
+        # input, and a crafted bundle could put anything in that
+        # field, including text meant to be mistaken for ours.
         print(
-            "warning: this bundle was produced from Depth Pro 2 weights "
-            f"that were not fully verified ({recorded_warning}).",
+            "warning: this bundle's index records that its Depth Pro 2 "
+            "weights were not fully verified when the bundle was produced.",
             file=sys.stderr,
         )
     listed = index.get("views", [])
@@ -434,10 +446,12 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
         raise ValueError(f"The bundle index lists {len(listed)} views; the cap is {MAX_BUNDLE_VIEWS}.")
     views = []
     load_cache: dict = {}
+    header_cache: dict = {}
     counted: set = set()
     total_bytes = 0
     for view in listed:
-        projected = _projected_view_bytes(bundle_dir, view, load_cache)
+        projected = _projected_view_bytes(
+            bundle_dir, view, load_cache, header_cache)
         if total_bytes + projected > MAX_BUNDLE_TOTAL_BYTES:
             raise ValueError(
                 f"The bundle's arrays would total over "

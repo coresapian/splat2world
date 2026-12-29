@@ -124,7 +124,11 @@ identity and run unverified, with the warning printed before and
 after the run and recorded in the index, until their weights have
 been downloaded and measured on a machine here. A tier's hash is
 pinned only from weights actually in hand, never from a
-published value.
+published value. The pinned tier has a first run of its own
+kind: on a machine where its weights have not been downloaded
+yet, the first run downloads them and runs unverified, with the
+warning printed before and after; the pin gates every run from
+the second one on.
 
 ## Documentation
 
