@@ -431,8 +431,12 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
         raise ValueError(
             f"Bundle index {index_path} is malformed: its top level "
             "is not a JSON object.")
+    # An absent weights record is an old bundle and stays
+    # silent; a present one that is not a dict (an explicit
+    # null included) is malformed, and .get alone cannot tell
+    # those apart, so presence is tested directly.
     weights = index.get("weights")
-    if weights is not None and not isinstance(weights, dict):
+    if "weights" in index and not isinstance(weights, dict):
         # Not a crash and not silence either: the record cannot
         # say whether this bundle's weights were verified, and
         # the loader's caller should hear that, in our words.

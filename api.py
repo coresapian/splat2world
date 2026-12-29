@@ -161,28 +161,58 @@ app = FastAPI(title="splat2world", version="0.1.0", lifespan=_lifespan)
 # on any interface it arrives on. A per-client rate limit
 # applies either way.
 _API_RATE_WINDOW = 60.0
+_RATE_MAX_DEFAULT = 120
+_RATE_MAX_CEILING = 100_000
+
+
+def _echo_env_value(raw: str) -> str:
+    """A bounded rendering of an environment value for a warning:
+    the value itself when short, a truncated form with its full
+    length when not, so a huge value cannot flood the log."""
+    if len(raw) <= 40:
+        return f"'{raw}'"
+    return f"'{raw[:40]}'... ({len(raw)} characters total)"
+
+
 def _rate_max() -> int:
     """The per-client rate limit, from the environment.
 
-    An unusable value (not a whole number, or below one) falls
-    back to the default with a loud warning: the raw parse used
-    to crash the import on a typo, and a zero would have refused
-    every request without saying why.
+    The grammar is ours, not the integer parser's: after
+    stripping, the value must be ASCII digits only (the parser
+    would also accept underscores, signs, and non-ASCII digits).
+    Zero is unusable, not a setting: it falls back to the
+    default like any other bad value, because a typo must
+    neither refuse every request (zero as a limit) nor lift the
+    limit entirely (zero as unlimited). A value above the
+    ceiling clamps to the ceiling with a warning, so the limit
+    cannot be disabled by a large number in silence either.
+    Every fallback and clamp is loud, and the echoed value is
+    bounded.
     """
-    raw = os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120")
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        value = 0
-    if value < 1:
-        print(
-            f"WARNING: SPLAT2WORLD_API_RATE_MAX_PER_MIN {raw!r} is not "
-            "a positive whole number; using the default of 120 "
-            "requests per minute.",
-            file=sys.stderr,
-        )
-        return 120
-    return value
+    raw = os.environ.get(
+        "SPLAT2WORLD_API_RATE_MAX_PER_MIN", str(_RATE_MAX_DEFAULT))
+    text = raw.strip()
+    if text and all(ch in "0123456789" for ch in text):
+        value = int(text)
+        if value >= 1:
+            if value > _RATE_MAX_CEILING:
+                print(
+                    "WARNING: SPLAT2WORLD_API_RATE_MAX_PER_MIN "
+                    f"{_echo_env_value(raw)} is above the ceiling of "
+                    f"{_RATE_MAX_CEILING}; using {_RATE_MAX_CEILING} "
+                    "requests per minute.",
+                    file=sys.stderr,
+                )
+                return _RATE_MAX_CEILING
+            return value
+    print(
+        "WARNING: SPLAT2WORLD_API_RATE_MAX_PER_MIN "
+        f"{_echo_env_value(raw)} is not a positive whole number; "
+        f"using the default of {_RATE_MAX_DEFAULT} requests per "
+        "minute.",
+        file=sys.stderr,
+    )
+    return _RATE_MAX_DEFAULT
 
 
 _API_RATE_MAX = _rate_max()
