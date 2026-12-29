@@ -103,7 +103,11 @@ def test_readme_pins_match_the_code():
     readme = (ROOT / "README.md").read_text()
     match = re.search(r"depth-pro-2-adapter@([0-9a-f]{40})", readme)
     assert match, "README install command lost its pinned adapter commit"
-    assert match.group(1) in runner.ADAPTER_DEPENDENCY
+    code_pin = re.search(r"@([0-9a-f]{40})", runner.ADAPTER_DEPENDENCY)
+    assert code_pin, "ADAPTER_DEPENDENCY lost its pinned commit"
+    # Equality, not substring: a README naming a string that merely
+    # contains the commit (or the reverse) is drift too.
+    assert match.group(1) == code_pin.group(1)
     for tier in runner.MODEL_TIERS:
         assert tier in readme
     assert "apple/DepthPro2" in readme

@@ -137,6 +137,37 @@ def _checked_bundle_array(array, label: str) -> np.ndarray:
     return array
 
 
+def _resolve_contained(base, name: str, label: str) -> Path:
+    base = Path(base).resolve()
+    target = (base / name).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"Bundle {label} file {name!r} escapes its folder.")
+    return target
+
+
+def _projected_view_bytes(base, view, cache: dict) -> int:
+    """What one view will cost a bundle load, from the file
+    headers alone: each not-yet-retained original at its declared
+    size, plus the two conversion copies (float32 depth, boolean
+    sky). The aggregate cap is checked against this projection
+    before anything for the view is allocated, so a refusal does
+    not happen only after the peak it exists to prevent."""
+    total = 0
+    seen = set(cache)
+    for key, converted_itemsize in (("depth", 4), ("sky", 1)):
+        target = _resolve_contained(base, view["files"][key], key)
+        shape, dtype = _npy_header(target)
+        _check_header(shape, dtype, key)
+        elements = 1
+        for dim in shape:
+            elements *= int(dim)
+        if target not in seen:
+            total += elements * dtype.itemsize
+            seen.add(target)
+        total += elements * converted_itemsize
+    return total
+
+
 def _npy_header(target: Path):
     """The (shape, dtype) declared by a .npy file's header, read
     without loading any array data."""
@@ -176,10 +207,7 @@ def _load_contained(base, name: str, label: str, cache: dict | None = None) -> n
     by resolved path makes repeated references to one file (many
     views naming the same array) load it once.
     """
-    base = Path(base).resolve()
-    target = (base / name).resolve()
-    if not target.is_relative_to(base):
-        raise ValueError(f"Bundle {label} file {name!r} escapes its folder.")
+    target = _resolve_contained(base, name, label)
     if cache is not None and target in cache:
         return cache[target]
     shape, dtype = _npy_header(target)
@@ -392,6 +420,13 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
             f"The bundle index is {index_path.stat().st_size} bytes; "
             f"the cap is {MAX_INDEX_BYTES}.")
     index = json.loads(index_path.read_text(encoding="utf-8"))
+    recorded_warning = (index.get("weights") or {}).get("warning")
+    if recorded_warning:
+        print(
+            "warning: this bundle was produced from Depth Pro 2 weights "
+            f"that were not fully verified ({recorded_warning}).",
+            file=sys.stderr,
+        )
     listed = index.get("views", [])
     if not listed:
         raise ValueError("The bundle index lists no views.")
@@ -402,6 +437,13 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
     counted: set = set()
     total_bytes = 0
     for view in listed:
+        projected = _projected_view_bytes(bundle_dir, view, load_cache)
+        if total_bytes + projected > MAX_BUNDLE_TOTAL_BYTES:
+            raise ValueError(
+                f"The bundle's arrays would total over "
+                f"{MAX_BUNDLE_TOTAL_BYTES} bytes across its views "
+                "(retained originals plus per-view conversion copies); "
+                "refusing before the view that crosses the cap is loaded.")
         depth_raw = _load_contained(bundle_dir, view["files"]["depth"], "depth", load_cache)
         sky_raw = _load_contained(bundle_dir, view["files"]["sky"], "sky", load_cache)
         for raw in (depth_raw, sky_raw):

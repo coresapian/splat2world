@@ -118,7 +118,13 @@ The default tier's checkpoint and the shared focal checkpoint are
 pinned by SHA-256 in `depthpro2_runner.py`, measured from the
 downloaded weights: a cached file that does not match its pin
 refuses the run before any image is processed, and every bundle
-index records the per-file verification state.
+index records the per-file verification state. Only the default
+tier is pinned today: the other three tiers are recorded by
+identity and run unverified, with the warning printed before and
+after the run and recorded in the index, until their weights have
+been downloaded and measured on a machine here. A tier's hash is
+pinned only from weights actually in hand, never from a
+published value.
 
 ## Documentation
 
