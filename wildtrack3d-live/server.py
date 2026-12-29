@@ -642,11 +642,27 @@ async def _auth_and_origin(request, call_next):
         return JSONResponse({'error': 'host not allowed'}, status_code=403)
     if not _origin_allowed(request.headers.get('origin')):
         return JSONResponse({'error': 'origin not allowed'}, status_code=403)
+    # The page itself is public: it carries no data, and its script
+    # can only obtain the token after the page has loaded (it reads
+    # the token from browser storage and presents it on every API
+    # call and on the live socket). Gating the page behind the token
+    # would lock a cold browser out for good. Every API path and the
+    # WebSocket stay gated below.
+    if request.method in ('GET', 'HEAD') and request.url.path == '/':
+        return await call_next(request)
     if AUTH_TOKEN:
         supplied = request.headers.get('authorization', '')
         token = supplied[7:] if supplied.startswith('Bearer ') else request.headers.get('x-wt3d-token', '')
         if not _tokens_match(token, AUTH_TOKEN):
-            return JSONResponse({'error': 'authentication required'}, status_code=401)
+            # The status path also accepts its own token: the status
+            # handler compares the presented credential against
+            # WT3D_STATUS_TOKEN to decide the detailed view, so this
+            # path must let that credential through, or the detailed
+            # view could never be served when the two tokens differ.
+            status_token = os.environ.get('WT3D_STATUS_TOKEN', '')
+            if not (request.url.path == '/api/status' and status_token
+                    and _tokens_match(token, status_token)):
+                return JSONResponse({'error': 'authentication required'}, status_code=401)
     client = request.client.host if request.client else 'unknown'
     if request.method in ('POST', 'PUT', 'PATCH') and not _rate_ok(client):
         return JSONResponse({'error': 'rate limit exceeded'}, status_code=429)
