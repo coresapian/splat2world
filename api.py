@@ -166,12 +166,16 @@ _RATE_MAX_CEILING = 100_000
 
 
 def _echo_env_value(raw: str) -> str:
-    """A bounded rendering of an environment value for a warning:
-    the value itself when short, a truncated form with its full
-    length when not, so a huge value cannot flood the log."""
-    if len(raw) <= 40:
-        return f"'{raw}'"
-    return f"'{raw[:40]}'... ({len(raw)} characters total)"
+    """A bounded, escaped rendering of an environment value for
+    a warning: control characters are escaped (a newline or an
+    escape sequence in the value must not reach the log
+    verbatim), the rendering is truncated past forty characters,
+    and the value's full length is stated, so a huge or hostile
+    value can neither flood nor forge the log."""
+    escaped = raw.encode("unicode_escape").decode("ascii")
+    if len(escaped) <= 40:
+        return f"'{escaped}'"
+    return f"'{escaped[:40]}'... ({len(raw)} characters total)"
 
 
 def _rate_max() -> int:
@@ -186,14 +190,22 @@ def _rate_max() -> int:
     limit entirely (zero as unlimited). A value above the
     ceiling clamps to the ceiling with a warning, so the limit
     cannot be disabled by a large number in silence either.
-    Every fallback and clamp is loud, and the echoed value is
-    bounded.
+    A digit string too long for the interpreter to convert
+    falls back the same way. Every fallback and clamp is loud,
+    and the echoed value is bounded and escaped.
     """
     raw = os.environ.get(
         "SPLAT2WORLD_API_RATE_MAX_PER_MIN", str(_RATE_MAX_DEFAULT))
     text = raw.strip()
     if text and all(ch in "0123456789" for ch in text):
-        value = int(text)
+        try:
+            value = int(text)
+        except ValueError:
+            # A digit string past the interpreter's conversion
+            # limit (4,300 digits by default) cannot be converted
+            # at all; it is unusable here and falls back like any
+            # other bad value, rather than crashing the import.
+            value = 0
         if value >= 1:
             if value > _RATE_MAX_CEILING:
                 print(
