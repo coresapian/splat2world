@@ -23,6 +23,7 @@ Requires the `api` extra:  pip install "splat2world[api]"
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import os
 import threading
 import time
@@ -68,24 +69,59 @@ def _trusted_proxies() -> set:
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
+_UNTRUSTED_FORWARD = "untrusted-forward"
+
+
 def _effective_client(request, peer: str) -> str:
     """The client identity for the loopback rule and the rate limit.
 
     Forwarded headers are read only from an allowlisted proxy
-    (SPLAT2WORLD_TRUSTED_PROXIES, a comma-separated list of peer
-    addresses). From anyone else they are ignored entirely, so
-    which header names exist no longer matters: a direct client's
-    identity is its peer address, and a trusted proxy's forwarded
-    chain supplies the real client. A remote client therefore
-    cannot present itself as loopback, directly or through an
-    untrusted proxy, and a trusted proxy forwarding a remote
-    client still yields that remote identity.
+    (SPLAT2WORLD_TRUSTED_PROXIES). The chain is walked from the
+    right: the peer is the one address the server actually
+    observed, each hop to the left is believed only while the hop
+    to its right is a trusted proxy, and the first untrusted entry
+    from the right is the client. Taking the first entry instead
+    would let any client prepend a loopback claim that the proxy
+    then appends its own observation behind.
+
+    Fail closed throughout: a trusted peer that supplies no chain,
+    or a chain containing anything that is not a valid IP address,
+    yields an identity that is not local and rate-limits on its
+    own, rather than the proxy's own possibly-loopback identity.
     """
-    if peer in _trusted_proxies():
-        forwarded = request.headers.get("x-forwarded-for", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip() or peer
-    return peer
+    if peer not in _trusted_proxies():
+        return peer
+    forwarded = request.headers.get("x-forwarded-for", "")
+    entries = [part.strip() for part in forwarded.split(",") if part.strip()]
+    if not entries:
+        return _UNTRUSTED_FORWARD
+    for entry in entries:
+        try:
+            ipaddress.ip_address(entry)
+        except ValueError:
+            return _UNTRUSTED_FORWARD
+    trusted = _trusted_proxies()
+    chain = entries + [peer]
+    index = len(chain) - 1
+    while index > 0 and chain[index] in trusted:
+        index -= 1
+    return chain[index]
+
+
+def _client_is_local(identity: str, peer: str) -> bool:
+    """Whether an identity counts as a local client.
+
+    A direct peer is judged by the socket: the loopback names the
+    local tooling and the test harness use count, as does a
+    loopback address. A forwarded identity must be a loopback IP
+    address; a forwarded name such as "localhost" proves nothing.
+    """
+    try:
+        if ipaddress.ip_address(identity).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return identity == peer and identity in _LOCAL_CLIENTS
 
 
 @app.middleware("http")
@@ -100,7 +136,7 @@ async def _auth_and_rate_limit(request, call_next):
         given = supplied[7:] if supplied.startswith("Bearer ") else request.headers.get("x-splat2world-token", "")
         if not hmac.compare_digest(given.encode("utf-8"), token.encode("utf-8")):
             return JSONResponse({"detail": "authentication required"}, status_code=401)
-    elif client not in _LOCAL_CLIENTS:
+    elif not _client_is_local(client, peer):
         return JSONResponse({"detail": "authentication required"}, status_code=401)
     if not _api_rate_ok(client):
         return JSONResponse({"detail": "rate limit exceeded"}, status_code=429)

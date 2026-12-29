@@ -35,3 +35,8 @@ checkpoints/
 .DS_Store
 .idea/
 .vscode/
+
+# Live server deployment environment (machine-specific values,
+# copied from run_live.env.example; never commit the filled file)
+wildtrack3d-live/run_live.env
+run_live.env
