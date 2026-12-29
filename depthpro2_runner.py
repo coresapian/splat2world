@@ -31,11 +31,17 @@ Depth Pro 2 package, nor any model weights. No adapter or upstream
 code is stored in this repository, and no weights are stored here
 either; weights download at run time on the first real run. The
 Depth Pro 2 model weights are licensed for research purposes only.
+Model tiers are allowlisted in this module (``MODEL_TIERS``): each
+tier names the checkpoint file the pinned upstream downloads, and
+the default tier's checkpoint SHA-256, measured from the downloaded
+weights, is pinned and verified whenever that file is present in
+the torch hub cache.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -50,16 +56,48 @@ ADAPTER_DEPENDENCY = (
 )
 INSTALL_MESSAGE = (
     "The Depth Pro 2 runner needs the shared adapter, which is not "
-    "installed. Install the optional dependency: "
+    "installed. Install this repository's optional dependency: "
     "pip install -e \".[depthpro2]\" "
-    f"(which installs {ADAPTER_DEPENDENCY}), and install the adapter's "
-    "upstream extra for real model runs. Model weights download at "
-    "run time on the first run; no weights are stored in this "
-    "repository."
+    f"(which installs {ADAPTER_DEPENDENCY}; that repository is "
+    "private, so the machine needs GitHub access to the coresapian "
+    "organization, by SSH key or token). Real model runs also need "
+    "the adapter's upstream extra: pip install "
+    "\"depth-pro-2-adapter[upstream] @ "
+    "git+https://github.com/coresapian/depth-pro-2-adapter@"
+    f"{ADAPTER_COMMIT}\" (the upstream package is pinned inside the "
+    "adapter). The gating stage's OpenCV dependency is included in "
+    "the depthpro2 extra. Model weights download at run time from "
+    "Apple's content delivery network (no credential needed) or the "
+    "public Hugging Face repository apple/DepthPro2 (set HF_TOKEN "
+    "only if your Hugging Face setup requires authentication); no "
+    "weights are stored in this repository."
 )
 
 DEFAULT_MODEL = "depthpro2-s"
 DEPTH_SOURCE = "depth-pro-2"
+
+# The upstream model tiers (presets in the pinned upstream package),
+# each with the checkpoint file that tier downloads. The SHA-256 is
+# pinned where it has been measured from the downloaded weights in
+# this project (currently the default tier and the shared focal
+# checkpoint); a tier without a pinned hash records its checkpoint
+# identity in the bundle index and is verified once a hash is added.
+MODEL_TIERS = {
+    "depthpro2-s": {
+        "checkpoint": "depthpro2-s-bgcc6f8bg3.pt",
+        "checkpoint_sha256": "23ce46c7b39678e2e9d6983fbcfa2366e0f691ffedc300f6cb3efa082f2fc590",
+    },
+    "depthpro2-b": {"checkpoint": "depthpro2-b-xb7m9egktw.pt", "checkpoint_sha256": None},
+    "depthpro2-l": {"checkpoint": "depthpro2-l-tegstu7fim.pt", "checkpoint_sha256": None},
+    "depthpro2-h": {"checkpoint": "depthpro2-h-eivtm5w7m5.pt", "checkpoint_sha256": None},
+}
+FOV_CHECKPOINT = "depthpro2-fov-ew55zg4kq7.pt"
+FOV_CHECKPOINT_SHA256 = "37fd480f30883879bfed412716fc26e6f5fdd1dbc22fe7a3e37fa659a0a817c4"
+
+# Bundle sanity caps: a depth or sky array is one image, and a
+# bundle is one scene's views.
+MAX_BUNDLE_PIXELS = 67_108_864
+MAX_BUNDLE_VIEWS = 10_000
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 
@@ -77,6 +115,73 @@ def load_adapter(adapter_module=None):
     except ImportError as exc:
         raise RuntimeError(INSTALL_MESSAGE) from exc
     return depth_pro_2_adapter
+
+
+def _checked_bundle_array(array, label: str) -> np.ndarray:
+    """Validate one bundle array: 2D, non-empty, under the pixel cap."""
+    array = np.asarray(array)
+    if array.ndim != 2:
+        raise ValueError(f"Bundle {label} must be a 2D array, got shape {array.shape}.")
+    if array.size == 0 or array.size > MAX_BUNDLE_PIXELS:
+        raise ValueError(f"Bundle {label} has an implausible size {array.shape}.")
+    return array
+
+
+def _load_contained(base, name: str, label: str) -> np.ndarray:
+    """Load one array file named by a bundle index.
+
+    The name comes from the index, which is data: it must resolve
+    inside the bundle folder (a crafted index must not be able to
+    point a load anywhere on disk), and the load never unpickles.
+    """
+    base = Path(base).resolve()
+    target = (base / name).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"Bundle {label} file {name!r} escapes its folder.")
+    return _checked_bundle_array(np.load(target, allow_pickle=False), label)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _weights_provenance(model_name: str) -> dict:
+    """The weights identity for one tier, verified when possible.
+
+    The upstream downloads each tier's checkpoint into the torch
+    hub cache. When a pinned SHA-256 exists and that file is
+    present, it is checked: a mismatch refuses the run. When the
+    file or torch is absent, the identity is recorded unverified.
+    """
+    tier = MODEL_TIERS[model_name]
+    info = {
+        "checkpoint": tier["checkpoint"],
+        "checkpoint_sha256": tier["checkpoint_sha256"],
+        "fov_checkpoint": FOV_CHECKPOINT,
+        "fov_checkpoint_sha256": FOV_CHECKPOINT_SHA256,
+        "verified": False,
+    }
+    try:
+        import torch
+
+        cache = Path(torch.hub.get_dir()) / "checkpoints"
+    except Exception:
+        return info
+    expected = tier["checkpoint_sha256"]
+    path = cache / tier["checkpoint"]
+    if expected and path.exists():
+        if _sha256_file(path) != expected:
+            raise RuntimeError(
+                f"Depth Pro 2 weights for {model_name} do not match the pinned "
+                f"SHA-256 for {tier['checkpoint']}; refusing to write a bundle "
+                "from unverified weights."
+            )
+        info["verified"] = True
+    return info
 
 
 def _view_stem(image_name: str) -> str:
@@ -104,6 +209,11 @@ def run_depth_bundle(
     ``index.json`` in the saved-intermediates shape, and returns the
     index record.
     """
+    if model_name not in MODEL_TIERS:
+        raise ValueError(
+            f"Unknown Depth Pro 2 model tier {model_name!r}; "
+            f"choose one of {', '.join(sorted(MODEL_TIERS))}."
+        )
     adapter = load_adapter(adapter_module)
     paths = [Path(p) for p in image_paths]
     if not paths:
@@ -116,16 +226,27 @@ def run_depth_bundle(
     # subdirectories cannot overwrite each other.
     raw_root = output_dir / "_adapter"
     views = []
+    used_stems: set = set()
     for position, path in enumerate(paths):
         raw_dir = raw_root / f"{position:05d}"
         raw = adapter.run_image(path, raw_dir, model_name=model_name, model=model)
-        depth = np.load(raw_dir / raw["depth_file"]).astype(np.float32)
-        sky = np.load(raw_dir / raw["sky_file"]).astype(bool)
+        depth = _load_contained(raw_dir, raw["depth_file"], "depth").astype(np.float32)
+        sky = _load_contained(raw_dir, raw["sky_file"], "sky").astype(bool)
+        if depth.shape != sky.shape:
+            raise ValueError(
+                f"Adapter depth and sky shapes differ for {path.name}: "
+                f"{depth.shape} vs {sky.shape}."
+            )
         stem = _view_stem(path.name)
         # Fold the parent folder name in when two inputs share a file
         # name, so their bundle files cannot collide either.
         if sum(1 for other in paths if other.name == path.name) > 1:
             stem = _view_stem(f"{path.parent.name}/{path.name}")
+        # Uniqueness is guaranteed, not just likely: a folded stem
+        # can still meet an unrelated file name head-on.
+        if stem in used_stems:
+            stem = f"{stem}_{position:05d}"
+        used_stems.add(stem)
         depth_file = f"{stem}.depth.npy"
         sky_file = f"{stem}.sky.npy"
         np.save(output_dir / depth_file, depth)
@@ -147,6 +268,7 @@ def run_depth_bundle(
     index = {
         "depth_source": DEPTH_SOURCE,
         "model": model_name,
+        "weights": _weights_provenance(model_name),
         "depth_renderer": "Depth Pro 2 (monocular, via depth-pro-2-adapter)",
         "views": views,
     }
@@ -165,15 +287,25 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
     """
     bundle_dir = Path(bundle_dir)
     index = json.loads((bundle_dir / "index.json").read_text(encoding="utf-8"))
+    listed = index.get("views", [])
+    if not listed:
+        raise ValueError("The bundle index lists no views.")
+    if len(listed) > MAX_BUNDLE_VIEWS:
+        raise ValueError(f"The bundle index lists {len(listed)} views; the cap is {MAX_BUNDLE_VIEWS}.")
     views = []
-    for view in index.get("views", []):
+    for view in listed:
+        depth = _load_contained(bundle_dir, view["files"]["depth"], "depth").astype(np.float32)
+        sky = _load_contained(bundle_dir, view["files"]["sky"], "sky").astype(bool)
+        if depth.shape != sky.shape:
+            raise ValueError(
+                f"Bundle depth and sky shapes differ for {view.get('image')}: "
+                f"{depth.shape} vs {sky.shape}."
+            )
         views.append(
             {
                 "image": view["image"],
-                "depth": np.load(bundle_dir / view["files"]["depth"]).astype(
-                    np.float32
-                ),
-                "sky": np.load(bundle_dir / view["files"]["sky"]).astype(bool),
+                "depth": depth,
+                "sky": sky,
                 "focallength_px": view.get("focallength_px"),
                 "depth_source": index.get("depth_source", DEPTH_SOURCE),
                 "model": index.get("model", DEFAULT_MODEL),
@@ -202,9 +334,14 @@ def candidate_arrays(bundle_views: Sequence[dict]):
     with ``bundle_views``.
     """
     depths, confs, valids, skies = [], [], [], []
-    for view in bundle_views:
+    for position, view in enumerate(bundle_views):
         depth = np.asarray(view["depth"], dtype=np.float32)
         sky = np.asarray(view["sky"], dtype=bool)
+        if depth.shape != sky.shape:
+            raise ValueError(
+                f"Bundle view {position} depth and sky shapes differ: "
+                f"{depth.shape} vs {sky.shape}."
+            )
         valid = np.isfinite(depth) & (depth > 0) & ~sky
         depths.append(np.where(valid, depth, 0.0).astype(np.float32))
         confs.append(valid.astype(np.float32))
@@ -229,6 +366,14 @@ def gate_depth_bundle(
     and fill totals). Splat depth is never replaced outside the gated
     fill pixels.
     """
+    if not bundle_views:
+        raise ValueError("No bundle views were given to gate.")
+    if not (len(splat_depths) == len(splat_opacities) == len(bundle_views)):
+        raise ValueError(
+            "Splat depths, splat opacities, and bundle views must have the "
+            f"same length; got {len(splat_depths)}, {len(splat_opacities)}, "
+            f"and {len(bundle_views)}."
+        )
     from depth_validation_gating import GateConfig, validate_and_gate_all_views
 
     depths, confs, valids, skies = candidate_arrays(bundle_views)
@@ -282,7 +427,8 @@ def main(argv: list[str] | None = None) -> int:
         "-o", "--output-dir", required=True, help="Depth bundle output folder."
     )
     parser.add_argument(
-        "-m", "--model", default=DEFAULT_MODEL, help="Depth Pro 2 model tier."
+        "-m", "--model", default=DEFAULT_MODEL, choices=sorted(MODEL_TIERS),
+        help="Depth Pro 2 model tier.",
     )
     args = parser.parse_args(argv)
     paths = _collect_images(Path(args.images))
