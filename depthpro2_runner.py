@@ -104,6 +104,10 @@ MAX_BUNDLE_PIXELS = 67_108_864
 MAX_BUNDLE_BYTES = 536_870_912
 MAX_BUNDLE_VIEWS = 10_000
 MAX_INDEX_BYTES = 16_777_216
+# The aggregate bound: per-array caps alone do not bound a whole
+# load, where the cache retains every distinct array and each
+# view's conversion copies it again.
+MAX_BUNDLE_TOTAL_BYTES = 4_294_967_296
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 
@@ -278,7 +282,16 @@ def run_depth_bundle(
     # The weights gate runs before anything executes: a cached
     # checkpoint that does not match its pin refuses the run here,
     # not after the adapter has processed every image.
-    _weights_provenance(model_name)
+    pre_run_weights = _weights_provenance(model_name)
+    if not pre_run_weights["verified"]:
+        print(
+            f"warning: Depth Pro 2 weights for {model_name} are not yet "
+            "fully verified before this run. On a first run they download "
+            "during execution and are checked immediately after; on later "
+            "runs a missing cache file or an unpinned tier is what this "
+            "means. The bundle index records the outcome.",
+            file=sys.stderr,
+        )
     adapter = load_adapter(adapter_module)
     paths = [Path(p) for p in image_paths]
     if not paths:
@@ -340,7 +353,11 @@ def run_depth_bundle(
     # during execution, and a just-downloaded mismatch must still
     # refuse the bundle before its index is written.
     weights = _weights_provenance(model_name)
+    weights["warning"] = None
     if not weights["verified"]:
+        weights["warning"] = (
+            "weights not fully verified; the per-file state in this "
+            "record says which file was absent or unpinned")
         print(
             f"warning: Depth Pro 2 weights for {model_name} are not fully "
             "verified (checkpoint or focal file absent from the torch hub "
@@ -382,9 +399,23 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
         raise ValueError(f"The bundle index lists {len(listed)} views; the cap is {MAX_BUNDLE_VIEWS}.")
     views = []
     load_cache: dict = {}
+    counted: set = set()
+    total_bytes = 0
     for view in listed:
-        depth = _load_contained(bundle_dir, view["files"]["depth"], "depth", load_cache).astype(np.float32)
-        sky = _load_contained(bundle_dir, view["files"]["sky"], "sky", load_cache).astype(bool)
+        depth_raw = _load_contained(bundle_dir, view["files"]["depth"], "depth", load_cache)
+        sky_raw = _load_contained(bundle_dir, view["files"]["sky"], "sky", load_cache)
+        for raw in (depth_raw, sky_raw):
+            if id(raw) not in counted:
+                counted.add(id(raw))
+                total_bytes += raw.nbytes
+        depth = depth_raw.astype(np.float32)
+        sky = sky_raw.astype(bool)
+        total_bytes += depth.nbytes + sky.nbytes
+        if total_bytes > MAX_BUNDLE_TOTAL_BYTES:
+            raise ValueError(
+                f"The bundle's arrays total over {MAX_BUNDLE_TOTAL_BYTES} "
+                "bytes across its views (retained originals plus per-view "
+                "conversion copies); refusing to load it whole.")
         if depth.shape != sky.shape:
             raise ValueError(
                 f"Bundle depth and sky shapes differ for {view.get('image')}: "
