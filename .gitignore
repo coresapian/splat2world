@@ -47,3 +47,6 @@ run_live.env
 **/tls/cert.pem
 **/tls/key.pem
 wildtrack3d-live/tls/
+
+# Private keys, wherever they are generated or dropped
+*.key
