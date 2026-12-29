@@ -50,3 +50,6 @@ wildtrack3d-live/tls/
 
 # Private keys, wherever they are generated or dropped
 *.key
+
+# Certificate and key material in PEM form, wherever it lands
+*.pem
