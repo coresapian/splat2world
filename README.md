@@ -97,6 +97,29 @@ No adapter code, upstream code, or model weights are stored in this
 repository; the weights download at run time on the first run. The
 Depth Pro 2 model weights are licensed for research purposes only.
 
+Installing for a real run takes one more step than the line above.
+The adapter repository is private and the dependency URL is
+git+https, so the machine needs HTTPS access to it: a GitHub token
+or credential helper for the coresapian organization (an SSH key
+alone does not authenticate an HTTPS clone). The model package
+itself comes from the adapter's upstream extra, pinned inside the
+adapter:
+
+```bash
+pip install "depth-pro-2-adapter[upstream] @ git+https://github.com/coresapian/depth-pro-2-adapter@1f3833f2aa58ab507235d89ab7228fc43a8b43a6"
+```
+
+Weights download at run time from Apple's content delivery network
+(no credential needed) or the public Hugging Face repository
+apple/DepthPro2; set HF_TOKEN only if your Hugging Face setup
+requires authentication. The runner allowlists the four upstream
+model tiers (depthpro2-s, depthpro2-b, depthpro2-l, depthpro2-h).
+The default tier's checkpoint and the shared focal checkpoint are
+pinned by SHA-256 in `depthpro2_runner.py`, measured from the
+downloaded weights: a cached file that does not match its pin
+refuses the run before any image is processed, and every bundle
+index records the per-file verification state.
+
 ## Documentation
 
 - [Agent guide](AGENTS.md)
