@@ -40,3 +40,10 @@ checkpoints/
 # copied from run_live.env.example; never commit the filled file)
 wildtrack3d-live/run_live.env
 run_live.env
+
+# Generated TLS material: the live server's self-signed fallback
+# writes tls/cert.pem and tls/key.pem under its app folder, and a
+# private key must never be committed wherever it is generated
+**/tls/cert.pem
+**/tls/key.pem
+wildtrack3d-live/tls/

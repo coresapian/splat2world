@@ -608,6 +608,21 @@ from fastapi import FastAPI, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
+_SUBPROTOCOL_SAFE = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    "!#$%&'*+-.^_`|~")
+
+
+def _token_travels_in_subprotocol(token: str) -> bool:
+    """Whether a token can travel in a WebSocket subprotocol value.
+
+    A subprotocol is an HTTP token: ASCII letters and digits and a
+    fixed punctuation set. (str.isalnum is Unicode-aware and would
+    wave through non-ASCII letters a subprotocol cannot carry.)
+    """
+    return bool(token) and all(ch in _SUBPROTOCOL_SAFE for ch in token)
+
+
 def _tokens_match(supplied: str, expected: str) -> bool:
     """Constant-time token comparison on UTF-8 bytes: comparing
     str values with hmac.compare_digest raises TypeError on
@@ -1371,7 +1386,7 @@ def main():
     args = parser.parse_args()
     if args.host not in ('127.0.0.1', 'localhost', '::1') and not AUTH_TOKEN:
         parser.error('a non-loopback --host requires WT3D_TOKEN to be set')
-    if AUTH_TOKEN and not all(ch.isalnum() or ch in "!#$%&'*+-.^_`|~" for ch in AUTH_TOKEN):
+    if AUTH_TOKEN and not _token_travels_in_subprotocol(AUTH_TOKEN):
         # A subprotocol value must be an HTTP token: a WT3D_TOKEN
         # outside that charset cannot travel in the browser's
         # subprotocol list, so browser live view could never

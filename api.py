@@ -25,6 +25,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import os
+import sys
 import threading
 import time
 from dataclasses import asdict
@@ -43,8 +44,13 @@ app = FastAPI(title="splat2world", version="0.1.0")
 # outside /health must carry it (Authorization: Bearer or
 # X-Splat2world-Token). When it is not set, only loopback clients
 # are served. Forwarded headers are honoured only from proxies
-# named in SPLAT2WORLD_TRUSTED_PROXIES. A per-client rate limit
-# applies either way.
+# named in SPLAT2WORLD_TRUSTED_PROXIES, a comma-separated list of
+# plain IP addresses (IPv4 or IPv6, any standard form; entries are
+# canonicalised before comparison). Hostnames, CIDR ranges, and
+# ports are not accepted there: an entry that is not an IP address
+# can never match a peer, so it is refused at startup rather than
+# silently un-trusting the proxy. A per-client rate limit applies
+# either way.
 _API_RATE_WINDOW = 60.0
 _API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
 _API_RATE_HITS: dict = {}
@@ -64,9 +70,63 @@ def _api_rate_ok(client: str) -> bool:
         return True
 
 
+def _canonical_ip(text: str):
+    """The canonical string form of an IP address, or None."""
+    try:
+        return str(ipaddress.ip_address(text.strip()))
+    except ValueError:
+        return None
+
+
+_INVALID_PROXY_WARNED: set = set()
+
+
 def _trusted_proxies() -> set:
+    """Canonical IP addresses of the trusted proxies.
+
+    Entries that are not IP addresses are dropped, with a loud
+    warning: silently trusting nothing would hand forwarded
+    clients the proxy's own (possibly loopback) identity, which
+    is the fail-open this list exists to prevent. The startup
+    check below refuses to serve at all while such an entry is
+    configured.
+    """
     raw = os.environ.get("SPLAT2WORLD_TRUSTED_PROXIES", "")
-    return {part.strip() for part in raw.split(",") if part.strip()}
+    trusted = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        canonical = _canonical_ip(part)
+        if canonical is None:
+            if part not in _INVALID_PROXY_WARNED:
+                _INVALID_PROXY_WARNED.add(part)
+                print(
+                    f"WARNING: SPLAT2WORLD_TRUSTED_PROXIES entry {part!r} is not "
+                    "an IP address and is ignored; use plain IP addresses only "
+                    "(no hostnames, CIDR ranges, or ports).",
+                    file=sys.stderr,
+                )
+        else:
+            trusted.add(canonical)
+    return trusted
+
+
+def _invalid_proxy_entries() -> list:
+    raw = os.environ.get("SPLAT2WORLD_TRUSTED_PROXIES", "")
+    return [part.strip() for part in raw.split(",")
+            if part.strip() and _canonical_ip(part) is None]
+
+
+@app.on_event("startup")
+def _validate_proxy_config() -> None:
+    invalid = _invalid_proxy_entries()
+    if invalid:
+        raise RuntimeError(
+            f"SPLAT2WORLD_TRUSTED_PROXIES entries are not IP addresses: "
+            f"{invalid}; use plain IP addresses only (no hostnames, "
+            "CIDR ranges, or ports)."
+        )
 
 
 _UNTRUSTED_FORWARD = "untrusted-forward"
@@ -89,19 +149,30 @@ def _effective_client(request, peer: str) -> str:
     yields an identity that is not local and rate-limits on its
     own, rather than the proxy's own possibly-loopback identity.
     """
-    if peer not in _trusted_proxies():
+    peer_ip = _canonical_ip(peer)
+    if peer_ip is None or peer_ip not in _trusted_proxies():
         return peer
-    forwarded = request.headers.get("x-forwarded-for", "")
-    entries = [part.strip() for part in forwarded.split(",") if part.strip()]
+    # Every X-Forwarded-For header line forms the chain, in order:
+    # a proxy chain may arrive as several lines, and reading only
+    # one would drop the hops the later lines carry.
+    forwarded = ",".join(
+        value.decode("latin-1")
+        for name, value in request.scope.get("headers", [])
+        if name.lower() == b"x-forwarded-for"
+    )
+    entries = []
+    for part in forwarded.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        canonical = _canonical_ip(part)
+        if canonical is None:
+            return _UNTRUSTED_FORWARD
+        entries.append(canonical)
     if not entries:
         return _UNTRUSTED_FORWARD
-    for entry in entries:
-        try:
-            ipaddress.ip_address(entry)
-        except ValueError:
-            return _UNTRUSTED_FORWARD
     trusted = _trusted_proxies()
-    chain = entries + [peer]
+    chain = entries + [peer_ip]
     index = len(chain) - 1
     while index > 0 and chain[index] in trusted:
         index -= 1
