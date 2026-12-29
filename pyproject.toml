@@ -26,7 +26,7 @@ mesh = [
     "pycolmap>=3.10",
     "torch>=2.4",
     "plyfile>=1.0",
-    "opencv-python>=4.8",
+    "opencv-python>=4.8,<5.0",
     # Private distribution, not on PyPI: install from the GitHub tag, e.g.
     # pip install "splat-packages @ git+ssh://git@github.com/coresapian/splat-packages.git@93db9ca7a9ba63427ef0869bcba337b2400a8742"
     # The extract-gaussio-gausscam branch of this repo imports gaussio and
@@ -47,6 +47,9 @@ depthpro2 = [
     # The adapter's own upstream extra pulls the Depth Pro 2 model package;
     # model weights download at run time and are never stored in this repo.
     "depth-pro-2-adapter @ git+https://github.com/coresapian/depth-pro-2-adapter@1f3833f2aa58ab507235d89ab7228fc43a8b43a6",
+    # depth_validation_gating imports OpenCV at module level, and the
+    # depthpro2 gating path must work without the mesh extra installed.
+    "opencv-python>=4.8,<5.0",
 ]
 
 [project.scripts]
