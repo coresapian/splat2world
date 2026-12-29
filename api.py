@@ -73,6 +73,12 @@ def _entry_problem(part: str):
         return "not an IP address"
     if address.is_unspecified:
         return "an unspecified address, which is not a proxy"
+    # The mapped form of the unspecified address is not itself
+    # unspecified, but it canonicalises to it, and the trusted
+    # set stores canonical forms: refuse it here too.
+    canonical = _canonical_ip(part)
+    if canonical is not None and ipaddress.ip_address(canonical).is_unspecified:
+        return "an unspecified address, which is not a proxy"
     if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
         return "an address with a scope id, which a peer never reports"
     return None
@@ -124,8 +130,8 @@ def _validate_proxy_config() -> None:
         raise RuntimeError(
             f"SPLAT2WORLD_TRUSTED_PROXIES entries are not usable IP "
             f"addresses: {invalid}; use plain, specific IP addresses "
-            "only (no hostnames, CIDR ranges, ports, or unspecified "
-            "addresses)."
+            "only (no hostnames, CIDR ranges, ports, unspecified "
+            "addresses, or scope ids)."
         )
 
 
@@ -241,7 +247,12 @@ def _client_is_local(identity: str, peer: str) -> bool:
 async def _auth_and_rate_limit(request, call_next):
     if request.url.path == "/health":
         return await call_next(request)
-    peer = request.client.host if request.client else "unknown"
+    raw_peer = request.client.host if request.client else "unknown"
+    # Canonicalised once, here: a peer that arrives in mapped
+    # form is the same client as its plain form, for the local
+    # check and for the rate-limit bucket alike. Names the local
+    # tooling uses are not addresses and pass through unchanged.
+    peer = _canonical_ip(raw_peer) or raw_peer
     client = _effective_client(request, peer)
     token = os.environ.get("SPLAT2WORLD_API_TOKEN", "")
     if token:
