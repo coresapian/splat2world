@@ -59,8 +59,10 @@ INSTALL_MESSAGE = (
     "installed. Install this repository's optional dependency: "
     "pip install -e \".[depthpro2]\" "
     f"(which installs {ADAPTER_DEPENDENCY}; that repository is "
-    "private, so the machine needs GitHub access to the coresapian "
-    "organization, by SSH key or token). Real model runs also need "
+    "private and the dependency URL is git+https, so the machine "
+    "needs HTTPS access to it: a GitHub token or credential helper "
+    "for the coresapian organization; an SSH key alone does not "
+    "authenticate an HTTPS clone). Real model runs also need "
     "the adapter's upstream extra: pip install "
     "\"depth-pro-2-adapter[upstream] @ "
     "git+https://github.com/coresapian/depth-pro-2-adapter@"
@@ -95,9 +97,13 @@ FOV_CHECKPOINT = "depthpro2-fov-ew55zg4kq7.pt"
 FOV_CHECKPOINT_SHA256 = "37fd480f30883879bfed412716fc26e6f5fdd1dbc22fe7a3e37fa659a0a817c4"
 
 # Bundle sanity caps: a depth or sky array is one image, and a
-# bundle is one scene's views.
+# bundle is one scene's views. The byte caps are enforced from the
+# file headers and the index size before anything is loaded, so a
+# hostile bundle cannot exhaust memory on the way to a check.
 MAX_BUNDLE_PIXELS = 67_108_864
+MAX_BUNDLE_BYTES = 536_870_912
 MAX_BUNDLE_VIEWS = 10_000
+MAX_INDEX_BYTES = 16_777_216
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 
@@ -127,18 +133,57 @@ def _checked_bundle_array(array, label: str) -> np.ndarray:
     return array
 
 
-def _load_contained(base, name: str, label: str) -> np.ndarray:
+def _npy_header(target: Path):
+    """The (shape, dtype) declared by a .npy file's header, read
+    without loading any array data."""
+    with open(target, "rb") as handle:
+        version = np.lib.format.read_magic(handle)
+        if version == (1, 0):
+            shape, _fortran, dtype = np.lib.format.read_array_header_1_0(handle)
+        elif version in ((2, 0), (3, 0)):
+            shape, _fortran, dtype = np.lib.format.read_array_header_2_0(handle)
+        else:
+            raise ValueError(f"Bundle file {target.name!r} has an unsupported .npy version {version}.")
+    return shape, dtype
+
+
+def _check_header(shape, dtype, label: str) -> None:
+    """Refuse an array on its header alone, before it is loaded:
+    the pixel cap applied after a full load would be no cap at
+    all against a file that exhausts memory while loading."""
+    if len(shape) != 2:
+        raise ValueError(f"Bundle {label} must be a 2D array, got shape {shape}.")
+    pixels = int(shape[0]) * int(shape[1])
+    if pixels == 0 or pixels > MAX_BUNDLE_PIXELS:
+        raise ValueError(f"Bundle {label} header declares an implausible size {shape}.")
+    if pixels * dtype.itemsize > MAX_BUNDLE_BYTES:
+        raise ValueError(
+            f"Bundle {label} header declares {pixels * dtype.itemsize} bytes, "
+            f"over the {MAX_BUNDLE_BYTES} byte cap.")
+
+
+def _load_contained(base, name: str, label: str, cache: dict | None = None) -> np.ndarray:
     """Load one array file named by a bundle index.
 
     The name comes from the index, which is data: it must resolve
     inside the bundle folder (a crafted index must not be able to
-    point a load anywhere on disk), and the load never unpickles.
+    point a load anywhere on disk), the header is validated before
+    any data is read, and the load never unpickles. A cache keyed
+    by resolved path makes repeated references to one file (many
+    views naming the same array) load it once.
     """
     base = Path(base).resolve()
     target = (base / name).resolve()
     if not target.is_relative_to(base):
         raise ValueError(f"Bundle {label} file {name!r} escapes its folder.")
-    return _checked_bundle_array(np.load(target, allow_pickle=False), label)
+    if cache is not None and target in cache:
+        return cache[target]
+    shape, dtype = _npy_header(target)
+    _check_header(shape, dtype, label)
+    array = _checked_bundle_array(np.load(target, allow_pickle=False), label)
+    if cache is not None:
+        cache[target] = array
+    return array
 
 
 def _sha256_file(path: Path) -> str:
@@ -149,20 +194,41 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _weights_provenance(model_name: str) -> dict:
-    """The weights identity for one tier, verified when possible.
+def _check_weights_file(cache: Path, filename: str, expected_sha256, model_name: str) -> bool:
+    """One weights file against its pin: True when the file is
+    present and matches, False when it is absent or unpinned. A
+    mismatch raises: verified weights are a gate, not a note."""
+    if not expected_sha256:
+        return False
+    path = cache / filename
+    if not path.exists():
+        return False
+    if _sha256_file(path) != expected_sha256:
+        raise RuntimeError(
+            f"Depth Pro 2 weights for {model_name} do not match the pinned "
+            f"SHA-256 ({filename}); refusing to run on unverified weights."
+        )
+    return True
 
-    The upstream downloads each tier's checkpoint into the torch
-    hub cache. When a pinned SHA-256 exists and that file is
-    present, it is checked: a mismatch refuses the run. When the
-    file or torch is absent, the identity is recorded unverified.
+
+def _weights_provenance(model_name: str) -> dict:
+    """The weights identity for one tier, per file.
+
+    Both checkpoints (the tier's own and the shared focal one) are
+    checked against their pins whenever they are present in the
+    torch hub cache. ``verified`` is true only when both are
+    present and matching; an absent cache leaves the record
+    unverified, which the runner reports loudly rather than
+    proceeding in silence.
     """
     tier = MODEL_TIERS[model_name]
     info = {
         "checkpoint": tier["checkpoint"],
         "checkpoint_sha256": tier["checkpoint_sha256"],
+        "checkpoint_verified": False,
         "fov_checkpoint": FOV_CHECKPOINT,
         "fov_checkpoint_sha256": FOV_CHECKPOINT_SHA256,
+        "fov_verified": False,
         "verified": False,
     }
     try:
@@ -171,16 +237,11 @@ def _weights_provenance(model_name: str) -> dict:
         cache = Path(torch.hub.get_dir()) / "checkpoints"
     except Exception:
         return info
-    expected = tier["checkpoint_sha256"]
-    path = cache / tier["checkpoint"]
-    if expected and path.exists():
-        if _sha256_file(path) != expected:
-            raise RuntimeError(
-                f"Depth Pro 2 weights for {model_name} do not match the pinned "
-                f"SHA-256 for {tier['checkpoint']}; refusing to write a bundle "
-                "from unverified weights."
-            )
-        info["verified"] = True
+    info["checkpoint_verified"] = _check_weights_file(
+        cache, tier["checkpoint"], tier["checkpoint_sha256"], model_name)
+    info["fov_verified"] = _check_weights_file(
+        cache, FOV_CHECKPOINT, FOV_CHECKPOINT_SHA256, model_name)
+    info["verified"] = info["checkpoint_verified"] and info["fov_verified"]
     return info
 
 
@@ -214,6 +275,10 @@ def run_depth_bundle(
             f"Unknown Depth Pro 2 model tier {model_name!r}; "
             f"choose one of {', '.join(sorted(MODEL_TIERS))}."
         )
+    # The weights gate runs before anything executes: a cached
+    # checkpoint that does not match its pin refuses the run here,
+    # not after the adapter has processed every image.
+    _weights_provenance(model_name)
     adapter = load_adapter(adapter_module)
     paths = [Path(p) for p in image_paths]
     if not paths:
@@ -243,9 +308,15 @@ def run_depth_bundle(
         if sum(1 for other in paths if other.name == path.name) > 1:
             stem = _view_stem(f"{path.parent.name}/{path.name}")
         # Uniqueness is guaranteed, not just likely: a folded stem
-        # can still meet an unrelated file name head-on.
-        if stem in used_stems:
-            stem = f"{stem}_{position:05d}"
+        # can still meet an unrelated file name head-on, and the
+        # suffixed form can itself already be taken (a file really
+        # named that way), so the suffix is rechecked until free.
+        candidate = stem
+        suffix = position
+        while candidate in used_stems:
+            suffix += 1
+            candidate = f"{stem}_{suffix:05d}"
+        stem = candidate
         used_stems.add(stem)
         depth_file = f"{stem}.depth.npy"
         sky_file = f"{stem}.sky.npy"
@@ -265,10 +336,22 @@ def run_depth_bundle(
             }
         )
 
+    # Recomputed after the run: a first run downloads the weights
+    # during execution, and a just-downloaded mismatch must still
+    # refuse the bundle before its index is written.
+    weights = _weights_provenance(model_name)
+    if not weights["verified"]:
+        print(
+            f"warning: Depth Pro 2 weights for {model_name} are not fully "
+            "verified (checkpoint or focal file absent from the torch hub "
+            "cache, or the tier has no pinned hash); the bundle index "
+            "records the per-file state.",
+            file=sys.stderr,
+        )
     index = {
         "depth_source": DEPTH_SOURCE,
         "model": model_name,
-        "weights": _weights_provenance(model_name),
+        "weights": weights,
         "depth_renderer": "Depth Pro 2 (monocular, via depth-pro-2-adapter)",
         "views": views,
     }
@@ -286,16 +369,22 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
     and the bundle's depth source and model tier.
     """
     bundle_dir = Path(bundle_dir)
-    index = json.loads((bundle_dir / "index.json").read_text(encoding="utf-8"))
+    index_path = bundle_dir / "index.json"
+    if index_path.stat().st_size > MAX_INDEX_BYTES:
+        raise ValueError(
+            f"The bundle index is {index_path.stat().st_size} bytes; "
+            f"the cap is {MAX_INDEX_BYTES}.")
+    index = json.loads(index_path.read_text(encoding="utf-8"))
     listed = index.get("views", [])
     if not listed:
         raise ValueError("The bundle index lists no views.")
     if len(listed) > MAX_BUNDLE_VIEWS:
         raise ValueError(f"The bundle index lists {len(listed)} views; the cap is {MAX_BUNDLE_VIEWS}.")
     views = []
+    load_cache: dict = {}
     for view in listed:
-        depth = _load_contained(bundle_dir, view["files"]["depth"], "depth").astype(np.float32)
-        sky = _load_contained(bundle_dir, view["files"]["sky"], "sky").astype(bool)
+        depth = _load_contained(bundle_dir, view["files"]["depth"], "depth", load_cache).astype(np.float32)
+        sky = _load_contained(bundle_dir, view["files"]["sky"], "sky", load_cache).astype(bool)
         if depth.shape != sky.shape:
             raise ValueError(
                 f"Bundle depth and sky shapes differ for {view.get('image')}: "
