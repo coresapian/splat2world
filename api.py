@@ -161,7 +161,31 @@ app = FastAPI(title="splat2world", version="0.1.0", lifespan=_lifespan)
 # on any interface it arrives on. A per-client rate limit
 # applies either way.
 _API_RATE_WINDOW = 60.0
-_API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
+def _rate_max() -> int:
+    """The per-client rate limit, from the environment.
+
+    An unusable value (not a whole number, or below one) falls
+    back to the default with a loud warning: the raw parse used
+    to crash the import on a typo, and a zero would have refused
+    every request without saying why.
+    """
+    raw = os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 0
+    if value < 1:
+        print(
+            f"WARNING: SPLAT2WORLD_API_RATE_MAX_PER_MIN {raw!r} is not "
+            "a positive whole number; using the default of 120 "
+            "requests per minute.",
+            file=sys.stderr,
+        )
+        return 120
+    return value
+
+
+_API_RATE_MAX = _rate_max()
 _API_RATE_HITS: dict = {}
 _API_RATE_LOCK = threading.Lock()
 _LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}

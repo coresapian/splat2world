@@ -427,7 +427,20 @@ def load_depth_bundle(bundle_dir) -> list[dict]:
             f"The bundle index is {index_path.stat().st_size} bytes; "
             f"the cap is {MAX_INDEX_BYTES}.")
     index = json.loads(index_path.read_text(encoding="utf-8"))
+    if not isinstance(index, dict):
+        raise ValueError(
+            f"Bundle index {index_path} is malformed: its top level "
+            "is not a JSON object.")
     weights = index.get("weights")
+    if weights is not None and not isinstance(weights, dict):
+        # Not a crash and not silence either: the record cannot
+        # say whether this bundle's weights were verified, and
+        # the loader's caller should hear that, in our words.
+        print(
+            "warning: this bundle's index carries a malformed weights "
+            "record, so its verification state is unknown.",
+            file=sys.stderr,
+        )
     recorded_warning = (
         weights.get("warning") if isinstance(weights, dict) else None)
     if recorded_warning:
