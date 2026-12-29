@@ -11,10 +11,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 ROOT = Path(__file__).resolve().parents[1]
 
 import api
+
+
+@pytest.fixture(autouse=True)
+def _warned_entry_isolation():
+    # The warning tests arm the entry by discarding it first;
+    # discard it again afterwards so the warned set is left as
+    # it was found (round 24 isolation tail).
+    yield
+    api._INVALID_PROXY_WARNED.discard("not-an-address")
 
 
 def test_warning_pin_covers_all_five_refused_forms(monkeypatch, capsys):
@@ -42,19 +53,29 @@ def test_header_pin_covers_the_reasoning_clause():
 
 
 def _rate_max_in_fresh_interpreter(value):
-    env = dict(os.environ, SPLAT2WORLD_API_RATE_MAX_PER_MIN=value)
+    # The child starts from an environment cleared of every
+    # SPLAT2WORLD_* variable, so nothing the test session
+    # happens to carry can reach it (round 24 isolation tail);
+    # the second printed line reports whether the trusted-
+    # proxies variable is present in the child, for the probe.
+    env = {key: val for key, val in os.environ.items()
+           if not key.startswith("SPLAT2WORLD_")}
+    env["SPLAT2WORLD_API_RATE_MAX_PER_MIN"] = value
     out = subprocess.run(
-        [sys.executable, "-c", "import api; print(api._API_RATE_MAX)"],
+        [sys.executable, "-c",
+         "import os, api; print(api._API_RATE_MAX); "
+         "print(os.environ.get('SPLAT2WORLD_TRUSTED_PROXIES', '<absent>'))"],
         capture_output=True, text=True, cwd=str(ROOT), env=env,
         timeout=120)
     assert out.returncode == 0, out.stderr
-    return int(out.stdout.strip()), out.stderr
+    lines = out.stdout.strip().splitlines()
+    return int(lines[0]), out.stderr, lines[1]
 
 
 def test_bucket_environment_value_end_to_end():
-    value, err = _rate_max_in_fresh_interpreter("2")
+    value, err, _proxies = _rate_max_in_fresh_interpreter("2")
     assert value == 2
     assert "not a positive whole number" not in err
-    value, err = _rate_max_in_fresh_interpreter("abc")
+    value, err, _proxies = _rate_max_in_fresh_interpreter("abc")
     assert value == 120
     assert "not a positive whole number" in err
