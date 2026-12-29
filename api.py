@@ -38,39 +38,6 @@ from fastapi.responses import JSONResponse
 import orchestrator
 import validate
 
-app = FastAPI(title="splat2world", version="0.1.0")
-
-# Authentication and rate limiting, consistent with the live
-# tracking server: when SPLAT2WORLD_API_TOKEN is set, every request
-# outside /health must carry it (Authorization: Bearer or
-# X-Splat2world-Token). When it is not set, only loopback clients
-# are served. Forwarded headers are honoured only from proxies
-# named in SPLAT2WORLD_TRUSTED_PROXIES, a comma-separated list of
-# plain IP addresses (IPv4 or IPv6, any standard form; entries are
-# canonicalised before comparison). Hostnames, CIDR ranges, and
-# ports are not accepted there: an entry that is not an IP address
-# can never match a peer, so it is refused at startup rather than
-# silently un-trusting the proxy. A per-client rate limit applies
-# either way.
-_API_RATE_WINDOW = 60.0
-_API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
-_API_RATE_HITS: dict = {}
-_API_RATE_LOCK = threading.Lock()
-_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
-
-
-def _api_rate_ok(client: str) -> bool:
-    now = time.time()
-    with _API_RATE_LOCK:
-        hits = [h for h in _API_RATE_HITS.get(client, []) if now - h < _API_RATE_WINDOW]
-        if len(hits) >= _API_RATE_MAX:
-            _API_RATE_HITS[client] = hits
-            return False
-        hits.append(now)
-        _API_RATE_HITS[client] = hits
-        return True
-
-
 def _canonical_ip(text: str):
     """The canonical string form of an IP address, or None.
 
@@ -100,11 +67,14 @@ def _entry_problem(part: str):
     silently un-trust it, so both are refused rather than
     quietly dropped at request time.
     """
-    canonical = _canonical_ip(part)
-    if canonical is None:
+    try:
+        address = ipaddress.ip_address(part.strip())
+    except ValueError:
         return "not an IP address"
-    if ipaddress.ip_address(canonical).is_unspecified:
+    if address.is_unspecified:
         return "an unspecified address, which is not a proxy"
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
+        return "an address with a scope id, which a peer never reports"
     return None
 
 
@@ -165,7 +135,40 @@ async def _lifespan(_app):
     yield
 
 
-app.router.lifespan_context = _lifespan
+app = FastAPI(title="splat2world", version="0.1.0", lifespan=_lifespan)
+
+# Authentication and rate limiting, consistent with the live
+# tracking server: when SPLAT2WORLD_API_TOKEN is set, every request
+# outside /health must carry it (Authorization: Bearer or
+# X-Splat2world-Token). When it is not set, only loopback clients
+# are served. Forwarded headers are honoured only from proxies
+# named in SPLAT2WORLD_TRUSTED_PROXIES, a comma-separated list of
+# plain, specific IP addresses (IPv4 or IPv6, any standard form;
+# entries are canonicalised before comparison, and IPv4-mapped
+# forms compare as their IPv4 address). Hostnames, CIDR ranges,
+# ports, unspecified addresses, and scope ids are not accepted
+# there: such an entry can never match a peer, so it is refused
+# at startup rather than silently un-trusting the proxy. A
+# per-client rate limit applies either way.
+_API_RATE_WINDOW = 60.0
+_API_RATE_MAX = int(os.environ.get("SPLAT2WORLD_API_RATE_MAX_PER_MIN", "120"))
+_API_RATE_HITS: dict = {}
+_API_RATE_LOCK = threading.Lock()
+_LOCAL_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _api_rate_ok(client: str) -> bool:
+    now = time.time()
+    with _API_RATE_LOCK:
+        hits = [h for h in _API_RATE_HITS.get(client, []) if now - h < _API_RATE_WINDOW]
+        if len(hits) >= _API_RATE_MAX:
+            _API_RATE_HITS[client] = hits
+            return False
+        hits.append(now)
+        _API_RATE_HITS[client] = hits
+        return True
+
+
 
 
 _UNTRUSTED_FORWARD = "untrusted-forward"
@@ -226,11 +229,11 @@ def _client_is_local(identity: str, peer: str) -> bool:
     loopback address. A forwarded identity must be a loopback IP
     address; a forwarded name such as "localhost" proves nothing.
     """
-    try:
-        if ipaddress.ip_address(identity).is_loopback:
-            return True
-    except ValueError:
-        pass
+    # Canonicalised first: an IPv4-mapped loopback is loopback,
+    # which the raw mapped form does not report.
+    canonical = _canonical_ip(identity)
+    if canonical is not None and ipaddress.ip_address(canonical).is_loopback:
+        return True
     return identity == peer and identity in _LOCAL_CLIENTS
 
 
