@@ -192,10 +192,43 @@ const state = {
   currentFrame: -1,
 };
 
+/* ---------------- access token ----------------
+   The server may require a token. It is kept in browser storage,
+   where the live socket already reads it. API calls go through
+   apiFetch, which presents the stored token; when a call is
+   refused with 401 it asks for the token once, stores what was
+   entered, and retries the call once. A server without a token
+   never prompts, and a wrong or rotated token can be corrected
+   in the page instead of locking it. */
+function wt3dStoredToken() {
+  try { return localStorage.getItem('wt3d_token'); } catch (e) { return null; }
+}
+function wt3dAskToken() {
+  const entered = window.prompt('This server requires an access token. Enter it to continue:');
+  if (entered) {
+    try { localStorage.setItem('wt3d_token', entered); } catch (e) { /* storage unavailable */ }
+    return entered;
+  }
+  return null;
+}
+async function apiFetch(url, options = {}) {
+  const send = token => {
+    const headers = new Headers(options.headers || {});
+    if (token) headers.set('X-WT3D-Token', token);
+    return fetch(url, {...options, headers});
+  };
+  let res = await send(wt3dStoredToken());
+  if (res.status === 401) {
+    const token = wt3dAskToken();
+    if (token) res = await send(token);
+  }
+  return res;
+}
+
 /* ---------------- status ---------------- */
 async function pollStatus() {
   try {
-    const s = await (await fetch('/api/status')).json();
+    const s = await (await apiFetch('/api/status')).json();
     $('st-model').innerHTML = s.model_loaded ? '<span class="ok">loaded</span>'
       : (s.model_error ? '<span class="bad">failed</span>' : 'loading…');
     $('st-gpu').textContent = s.gpu_mem_mib ? `${s.gpu_mem_mib} MiB (peak ${s.gpu_peak_mib})` : '–';
@@ -350,11 +383,12 @@ $('up-file').addEventListener('change', async ev => {
   if (!file) return;
   $('up-info').textContent = 'Uploading and sampling frames…';
   const fd = new FormData(); fd.append('file', file);
-  const res = await fetch('/api/clips', {method: 'POST', body: fd});
+  const res = await apiFetch('/api/clips', {method: 'POST', body: fd});
   const data = await res.json();
   if (!res.ok) { $('up-info').textContent = 'Upload failed: ' + (data.error || res.status); return; }
   state.clip = data; state.upBoxes = [];
-  $('up-first').src = `/api/clips/${data.clip_id}/first.jpg`;
+  const firstRes = await apiFetch(`/api/clips/${data.clip_id}/first.jpg`);
+  if (firstRes.ok) $('up-first').src = URL.createObjectURL(await firstRes.blob());
   $('up-wrap').style.display = '';
   $('up-first').onload = () => upRedraw();
   $('up-info').textContent = `${data.n_frames} frames at ${data.fps.toFixed(1)} frames per second, ${data.w}x${data.h}. Draw a box or auto-detect, then Track.`;
@@ -365,7 +399,7 @@ $('up-file').addEventListener('change', async ev => {
 $('up-detect').onclick = async () => {
   if (!state.clip) return;
   $('up-progress').textContent = 'Detecting…';
-  const res = await fetch(`/api/clips/${state.clip.clip_id}/detect`, {
+  const res = await apiFetch(`/api/clips/${state.clip.clip_id}/detect`, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({text: $('up-text').value || 'object'})});
   const data = await res.json();
@@ -387,7 +421,7 @@ $('up-track').onclick = async () => {
   clearResults();
   $('up-track').disabled = true; $('up-progress').textContent = 'Tracking…';
   const label = $('up-label').value || 'object';
-  const res = await fetch(`/api/clips/${state.clip.clip_id}/track`, {
+  const res = await apiFetch(`/api/clips/${state.clip.clip_id}/track`, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({boxes: state.upBoxes, labels: state.upBoxes.map(() => label)})});
   const data = await res.json();
@@ -395,7 +429,7 @@ $('up-track').onclick = async () => {
   const jid = data.job_id;
   const timer = setInterval(async () => {
     try {
-      const r = await fetch(`/api/jobs/${jid}`);
+      const r = await apiFetch(`/api/jobs/${jid}`);
       if (!r.ok) {
         clearInterval(timer);
         $('up-progress').textContent = `Tracking status error (HTTP ${r.status})`;
@@ -501,7 +535,7 @@ function connectWs() {
     try { state.ws.close(); } catch (e) { /* ignore */ }
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wt3dToken = localStorage.getItem('wt3d_token');
+  const wt3dToken = wt3dStoredToken();
   state.ws = wt3dToken
     ? new WebSocket(`${proto}//${location.host}/ws/live`, ['wt3d-auth', wt3dToken])
     : new WebSocket(`${proto}//${location.host}/ws/live`);
