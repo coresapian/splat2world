@@ -1089,9 +1089,13 @@ def _ws_token_ok(ws) -> bool:
     answers with the marker only, never the token."""
     if _tokens_match(ws.headers.get('x-wt3d-token', ''), AUTH_TOKEN):
         return True
-    offered = [part.strip() for part in ws.headers.get('sec-websocket-protocol', '').split(',')]
-    return 'wt3d-auth' in offered and any(
-        _tokens_match(part, AUTH_TOKEN) for part in offered)
+    offered = [part.strip() for part in ws.headers.get('sec-websocket-protocol', '').split(',') if part.strip()]
+    if 'wt3d-auth' not in offered:
+        return False
+    marker = offered.index('wt3d-auth')
+    # The token is the entry immediately after the marker, not
+    # just anywhere in the list.
+    return marker + 1 < len(offered) and _tokens_match(offered[marker + 1], AUTH_TOKEN)
 
 
 @app.websocket('/ws/live')
@@ -1367,6 +1371,13 @@ def main():
     args = parser.parse_args()
     if args.host not in ('127.0.0.1', 'localhost', '::1') and not AUTH_TOKEN:
         parser.error('a non-loopback --host requires WT3D_TOKEN to be set')
+    if AUTH_TOKEN and not all(ch.isalnum() or ch in "!#$%&'*+-.^_`|~" for ch in AUTH_TOKEN):
+        # A subprotocol value must be an HTTP token: a WT3D_TOKEN
+        # outside that charset cannot travel in the browser's
+        # subprotocol list, so browser live view could never
+        # authenticate with it. Header clients are unaffected.
+        say('warning: WT3D_TOKEN contains characters a WebSocket subprotocol cannot carry; '
+            'browser live view will not be able to authenticate')
     import uvicorn
     # Optional second listener with the self-signed certificate, same process and same model:
     # browsers only allow camera access on secure pages, and Tailscale Serve needs root on this
