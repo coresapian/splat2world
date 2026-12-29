@@ -62,8 +62,19 @@ def test_right_walk_through_two_trusted_proxies(monkeypatch, tmp_path):
 
 
 def test_trusted_peer_without_chain_fails_closed(monkeypatch, tmp_path):
-    client = _api_client(monkeypatch, tmp_path, trusted="203.0.113.9")
+    """Round 13 (R3): the peer here is loopback, which is what
+    makes the test discriminate. With a remote peer the old
+    fall-back to the peer identity is refused anyway; with a
+    loopback proxy peer the fall-back would credit every
+    forwarded client with a loopback identity, so only this
+    shape proves the missing chain fails closed."""
+    client = _api_client(monkeypatch, tmp_path, peer=("127.0.0.1", 50000),
+                         trusted="127.0.0.1")
     assert _header_status(client, tmp_path, None) == 401
+    # The same loopback proxy may still speak for a loopback
+    # client, and only for the client it names.
+    assert _header_status(client, tmp_path, "127.0.0.1") == 404
+    assert _header_status(client, tmp_path, "198.51.100.7") == 401
 
 
 def test_forwarded_names_and_garbage_fail_closed(monkeypatch, tmp_path):
