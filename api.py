@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+from contextlib import asynccontextmanager
 import os
 import sys
 import threading
@@ -71,11 +72,40 @@ def _api_rate_ok(client: str) -> bool:
 
 
 def _canonical_ip(text: str):
-    """The canonical string form of an IP address, or None."""
+    """The canonical string form of an IP address, or None.
+
+    IPv4-mapped IPv6 forms compare as their IPv4 address (a peer
+    arrives in whichever form the socket reports), and a scope id
+    is dropped: a peer never carries one, so keeping it would
+    make the entry unmatchable.
+    """
     try:
-        return str(ipaddress.ip_address(text.strip()))
+        address = ipaddress.ip_address(text.strip())
     except ValueError:
         return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        if address.scope_id:
+            address = ipaddress.IPv6Address(int(address))
+    return str(address)
+
+
+def _entry_problem(part: str):
+    """Why a trusted-proxy entry cannot be used, or None.
+
+    An entry that is not an IP address can never match a peer,
+    and an unspecified address (0.0.0.0 or ::) is not a proxy: an
+    operator who writes one means "the local proxy" and would
+    silently un-trust it, so both are refused rather than
+    quietly dropped at request time.
+    """
+    canonical = _canonical_ip(part)
+    if canonical is None:
+        return "not an IP address"
+    if ipaddress.ip_address(canonical).is_unspecified:
+        return "an unspecified address, which is not a proxy"
+    return None
 
 
 _INVALID_PROXY_WARNED: set = set()
@@ -97,36 +127,45 @@ def _trusted_proxies() -> set:
         part = part.strip()
         if not part:
             continue
-        canonical = _canonical_ip(part)
-        if canonical is None:
+        problem = _entry_problem(part)
+        if problem is not None:
             if part not in _INVALID_PROXY_WARNED:
                 _INVALID_PROXY_WARNED.add(part)
                 print(
-                    f"WARNING: SPLAT2WORLD_TRUSTED_PROXIES entry {part!r} is not "
-                    "an IP address and is ignored; use plain IP addresses only "
-                    "(no hostnames, CIDR ranges, or ports).",
+                    f"WARNING: SPLAT2WORLD_TRUSTED_PROXIES entry {part!r} is "
+                    f"{problem} and is ignored; use plain, specific IP "
+                    "addresses only (no hostnames, CIDR ranges, or ports).",
                     file=sys.stderr,
                 )
         else:
-            trusted.add(canonical)
+            trusted.add(_canonical_ip(part))
     return trusted
 
 
 def _invalid_proxy_entries() -> list:
     raw = os.environ.get("SPLAT2WORLD_TRUSTED_PROXIES", "")
     return [part.strip() for part in raw.split(",")
-            if part.strip() and _canonical_ip(part) is None]
+            if part.strip() and _entry_problem(part) is not None]
 
 
-@app.on_event("startup")
 def _validate_proxy_config() -> None:
     invalid = _invalid_proxy_entries()
     if invalid:
         raise RuntimeError(
-            f"SPLAT2WORLD_TRUSTED_PROXIES entries are not IP addresses: "
-            f"{invalid}; use plain IP addresses only (no hostnames, "
-            "CIDR ranges, or ports)."
+            f"SPLAT2WORLD_TRUSTED_PROXIES entries are not usable IP "
+            f"addresses: {invalid}; use plain, specific IP addresses "
+            "only (no hostnames, CIDR ranges, ports, or unspecified "
+            "addresses)."
         )
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    _validate_proxy_config()
+    yield
+
+
+app.router.lifespan_context = _lifespan
 
 
 _UNTRUSTED_FORWARD = "untrusted-forward"

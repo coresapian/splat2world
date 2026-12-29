@@ -53,10 +53,9 @@ def test_invalid_proxy_entries_warn_and_refuse_at_startup(monkeypatch, capsys):
         "localhost", "10.0.0.0/8", "127.0.0.1:8080"]
     assert api._trusted_proxies() == {"127.0.0.1"}
     assert "not an IP address" in capsys.readouterr().err
-    with pytest.raises(RuntimeError, match="not IP addresses"):
-        api._validate_proxy_config()
-    monkeypatch.setenv("SPLAT2WORLD_TRUSTED_PROXIES", "127.0.0.1")
-    api._validate_proxy_config()  # a clean list starts fine
+    # The startup refusal itself is proven through the real
+    # lifespan hook in tests/test_audit_round14_followup.py
+    # (round 14 follow-up, board update 337).
 
 
 # --------------------------------------------------------------- R2
