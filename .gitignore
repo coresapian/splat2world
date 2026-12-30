@@ -56,3 +56,4 @@ wildtrack3d-live/tls/
 .venv-physics/
 physics-test-output/
 physics-out/
+*.egg-info/
