@@ -1,0 +1,10 @@
+[console_scripts]
+splat2world = orchestrator:main
+splat2world-4k4world = fourk4world_adapter:main
+splat2world-depthpro2 = depthpro2_runner:main
+splat2world-identity-completion = identity_completion:main
+splat2world-physics = physics_settle:main
+splat2world-rulers = accidental_rulers:main
+splat2world-rulers-mcp = accidental_rulers_mcp:main
+splat2world-scale = accidental_rulers:scale_main
+splat2world-validate = validate:main

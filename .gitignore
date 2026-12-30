@@ -53,3 +53,6 @@ wildtrack3d-live/tls/
 
 # Certificate and key material in PEM form, wherever it lands
 *.pem
+.venv-physics/
+physics-test-output/
+physics-out/
