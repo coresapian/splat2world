@@ -1,0 +1,15 @@
+accidental_rulers
+accidental_rulers_mcp
+api
+depth_validation_gating
+depthpro2_runner
+detection_runner
+fourk4world_adapter
+identity_completion
+mvtracker_adapter
+mvtracker_capture
+orchestrator
+physics_settle
+shared_parsers
+tsdf_mesh
+validate

@@ -52,6 +52,11 @@ depthpro2 = [
     "opencv-python>=4.8,<5.0",
 ]
 
+physics = [
+    # Private distribution, not on PyPI: install from the GitHub commit.
+    "physika-adapter @ git+ssh://git@github.com/coresapian/physika-adapter.git@2c1d068d5a1dc94db83ffdb769c6b218ee306c9b",
+]
+
 [project.scripts]
 splat2world-rulers = "accidental_rulers:main"
 splat2world-rulers-mcp = "accidental_rulers_mcp:main"
@@ -61,6 +66,7 @@ splat2world-validate = "validate:main"
 splat2world-4k4world = "fourk4world_adapter:main"
 splat2world-identity-completion = "identity_completion:main"
 splat2world-depthpro2 = "depthpro2_runner:main"
+splat2world-physics = "physics_settle:main"
 
 [tool.setuptools]
-py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter", "accidental_rulers", "accidental_rulers_mcp", "detection_runner", "identity_completion", "depth_validation_gating", "depthpro2_runner"]
+py-modules = ["orchestrator", "validate", "tsdf_mesh", "shared_parsers", "mvtracker_adapter", "mvtracker_capture", "api", "fourk4world_adapter", "accidental_rulers", "accidental_rulers_mcp", "detection_runner", "identity_completion", "depth_validation_gating", "depthpro2_runner", "physics_settle"]
