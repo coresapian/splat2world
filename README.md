@@ -142,8 +142,8 @@ the second one on.
 
 ## Physics settle step (Physika)
 
- drops one reconstructed mesh onto a floor with the
-Physika engine, through the shared  package. Install the
-extra with , then run
-.
-Test: .
+`splat2world-physics` drops one reconstructed mesh onto a floor with the
+Physika engine, through the shared `physika-adapter` package. Install the
+extra with `pip install -e ".[physics]"`, then run
+`splat2world-physics prop-prototype/truck_target.ply --material steel -o physics-out`.
+Test: `python -m pytest tests/test_physics_settle.py -v`.
