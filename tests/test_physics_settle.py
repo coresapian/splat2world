@@ -8,6 +8,13 @@ Blender profile with the Physika extension. Run:
 import os
 from pathlib import Path
 
+import pytest
+
+pytest.importorskip(
+    "physika_adapter",
+    reason='physics extra not installed (pip install -e ".[physics]")',
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 MESH = ROOT / "prop-prototype" / "truck_target.ply"
 OUT = Path(os.environ.get("PHYSICS_TEST_OUT", "physics-test-output"))
