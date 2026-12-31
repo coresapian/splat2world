@@ -1,18 +1,74 @@
-![splat2world — coresapian inc.](assets/readme-banner.png)
+<p align="center">
+  <img src="assets/readme-banner.png" alt="splat2world — coresapian inc." width="100%">
+</p>
 
-# splat2world
+<h1 align="center">splat2world</h1>
 
-Automated, fully local, open-source pipeline that converts iPhone 15 Pro Max video into segmented, collision-ready hybrid assets for Blender and Unreal Engine 5.6/5.7+.
+<p align="center"><strong>Walk a room with a phone. Get back a world you can collide with.</strong></p>
 
-- **High-quality mesh** (TSDF depth fusion from the trained FasterGS splat) is the source of truth for geometry, collisions, navigation, and gameplay.
-- **Gaussian splat** provides photoreal visual appearance in Unreal via NanoGS or StarLightGS.
-- **Segmentation** (VCAR) enables object-level isolation and editing.
+<p align="center">
+  An automated, fully local pipeline that turns iPhone 15 Pro Max video into segmented,
+  collision-ready hybrid assets for Blender and Unreal Engine 5.6/5.7+.
+</p>
 
-Primary path: COLMAP → FasterGS training (NeRFICG framework) → TSDF depth fusion mesh → VCAR → splat-transform → hybrid export.
+<p align="center">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-%E2%89%A53.10-3776AB?style=flat-square">
+  <img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-orange?style=flat-square">
+  <img alt="Target GPU: NVIDIA RTX 4060 Ti 16 GB" src="https://img.shields.io/badge/GPU-RTX_4060_Ti_16_GB-76B900?style=flat-square">
+  <img alt="Output: Blender and Unreal Engine 5.6/5.7+" src="https://img.shields.io/badge/Output-Blender_%2B_Unreal_5.6%2F5.7%2B-444444?style=flat-square">
+</p>
 
-Feed-forward front end: `fourk4world_adapter.py` runs 4K4World (3-9 still images, 5 preferred, no per-scene training) and exports into the same output layout (`visuals/scene.ply` master, `web/scene.spz` web copy, rendered videos, `metadata.json` with a `front_end` key). Measured on the RTX 4060 Ti 16 GB target with five 5712x3213 phone images: 1,347,328 Gaussians, 6.13 s of feed-forward reconstruction; the 4K4World default three-base field-of-view mode ran out of graphics memory on this card, so the adapter defaults to the single-base mode and never retries in another mode. See USAGE.md.
+## What comes out the other end
 
-Target hardware: NVIDIA RTX 4060 Ti 16 GB.
+A capture goes in as video. What comes back is built for a game engine, not just for looking at:
+
+- **A mesh that tells the truth** — TSDF depth fusion from the trained FasterGS splat produces the high-quality mesh that owns geometry, collisions, navigation, and gameplay.
+- **A splat that does the looking** — the Gaussian splat carries the photoreal appearance in Unreal, via NanoGS or StarLightGS.
+- **Objects you can pick up** — VCAR segmentation isolates objects so they can be edited on their own, instead of being baked into one lump of scene.
+- **An export layout, not a pile of files** — `geometry/` (mesh and collision GLBs), `visuals/scene.ply`, `segmentation/object_*.ply`, and a `metadata.json` that records what the run actually did.
+- **Checks before you trust it** — quality checks read the outputs the pipeline produced; a missing tool or a failed stage stops the run and names itself. Nothing is silently substituted.
+
+<p align="center">
+  <img src="blender-verification/Lucy100k-blender.png" alt="Lucy100k mesh converted to GLB and rendered in Blender" width="420">
+</p>
+
+<p align="center"><em>Proof the export end holds up: the Lucy100k verification mesh, converted to GLB and rendered in Blender with exact counts (see <a href="blender-verification/README.md">blender-verification</a> and <a href="VALIDATION.md">VALIDATION.md</a>). A fixture, not a pipeline capture.</em></p>
+
+## The route the frames take
+
+```text
+iPhone video
+  → COLMAP poses
+  → FasterGS training (NeRFICG)
+  → TSDF depth-fusion mesh
+  → VCAR segmentation
+  → splat-transform collision mesh
+  → hybrid export for Blender / Unreal
+```
+
+There is also a feed-forward front door: `fourk4world_adapter.py` runs 4K4World on 3–9 still images (5 preferred, no per-scene training) and lands in the same output layout. It exports into the same output layout (`visuals/scene.ply` master, `web/scene.spz` web copy, rendered videos, `metadata.json` with a `front_end` key). Measured on the target card with five 5712×3213 phone images: 1,347,328 Gaussians in 6.13 s of feed-forward reconstruction; the 4K4World default three-base field-of-view mode ran out of graphics memory on this card, so the adapter defaults to the single-base mode and never retries in another mode. See [USAGE.md](USAGE.md).
+
+Everything runs locally, tuned around one specific machine class: an **NVIDIA RTX 4060 Ti with 16 GB** of video memory.
+
+## First walkthrough: dry run before you commit
+
+The orchestrator is a single Python file using only the standard library; the heavy lifting is done by external tools it checks for up front (COLMAP, ffmpeg, FasterGS/NeRFICG, and friends — [SETUP.md](SETUP.md) walks the whole bench). Before any real run, print the exact command for every stage without executing any of them:
+
+```bash
+python orchestrator.py --input capture.mov --output-dir output --nerficg-dir /path/to/NeRFICG --dry-run
+```
+
+Read the printed commands, check the paths and settings, then run it for real. [USAGE.md](USAGE.md) covers the real run, pose-source options, segmentation, and how to read the outputs.
+
+## Where it stands
+
+Honestly: built, not yet battle-tested on a real capture. `orchestrator.py` runs the minimal pipeline end to end (COLMAP → FasterGS train → TSDF mesh → splat-transform collision mesh) with unit tests in `tests/`, and Phase 1 is awaiting its real-capture run. VRAM monitoring, VCAR segmentation, and quality checks are in; validation on real iPhone captures is the road ahead. The full status and roadmap are below.
+
+---
+
+## The long version
+
+Everything after this line is the technical record: method scope, status, outputs, depth validation, documentation, and the physics settle step.
 
 ## Method scope
 
@@ -149,3 +205,11 @@ Physika engine, through the shared `physika-adapter` package. Install the
 extra with `pip install -e ".[physics]"`, then run
 `splat2world-physics prop-prototype/truck_target.ply --material steel -o physics-out`.
 Test: `python -m pytest tests/test_physics_settle.py -v`.
+
+---
+
+## License
+
+MIT + NO CLAUDE License (MITNC-1.0) — see [LICENSE](LICENSE).
+
+<p align="center"><em>splat2world — coresapian inc. Protect the CORE.</em></p>
