@@ -1,3 +1,5 @@
+![splat2world — coresapian inc.](assets/readme-banner.png)
+
 # splat2world
 
 Automated, fully local, open-source pipeline that converts iPhone 15 Pro Max video into segmented, collision-ready hybrid assets for Blender and Unreal Engine 5.6/5.7+.
