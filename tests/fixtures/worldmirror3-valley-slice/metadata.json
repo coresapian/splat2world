@@ -1,0 +1,26 @@
+{
+  "model": "worldmirror3",
+  "schema_version": 1,
+  "mode": "window",
+  "formats": [
+    "depth_vis",
+    "frames",
+    "glb",
+    "npz",
+    "ply",
+    "svg"
+  ],
+  "frame_count": 3,
+  "fps": 2.0,
+  "point_stride": null,
+  "max_points": 2000000,
+  "min_confidence": null,
+  "depth_tolerance": null,
+  "pose_convention": "OpenCV c2w",
+  "depth": "camera Z, monocular scale",
+  "image_size_order": "width,height",
+  "glb": {
+    "axes": "glTF (x, -y, -z)",
+    "confidence": null
+  }
+}
