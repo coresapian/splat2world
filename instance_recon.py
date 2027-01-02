@@ -404,15 +404,37 @@ def _load_splat(path: Path):
         dim=1)
     quats = quats / quats.norm(dim=1, keepdim=True).clamp_min(1e-12)
     opacities = torch.sigmoid(column("opacity"))
-    colours = 0.5 + 0.28209479177387814 * torch.stack(
+    # Full harmonics: f_dc plus every f_rest coefficient present,
+    # reshaped to (N, coefficients, 3) for the rasterizer. The PLY
+    # f_rest order is coefficient-major, then channel. Degree is
+    # derived from the coefficient count and never reduced.
+    rest_names = sorted(
+        (name for name in names if name.startswith("f_rest_")),
+        key=lambda name: int(name.split("_")[-1]))
+    if len(rest_names) % 3:
+        raise ValueError(
+            f"f_rest count {len(rest_names)} is not a multiple of 3")
+    dc = torch.stack(
         [column("f_dc_0"), column("f_dc_1"), column("f_dc_2")], dim=1)
-    colours = colours.clamp(0.0, 1.0)
+    if rest_names:
+        rest = torch.stack([column(name) for name in rest_names], dim=1)
+        rest = rest.reshape(-1, len(rest_names) // 3, 3)
+        colours = torch.cat([dc.unsqueeze(1), rest], dim=1)
+    else:
+        colours = dc.unsqueeze(1)
+    coeff_count = colours.shape[1]
+    sh_degree = int(round(coeff_count ** 0.5)) - 1
+    if (sh_degree + 1) ** 2 != coeff_count:
+        raise ValueError(
+            f"harmonic coefficient count {coeff_count} is not a "
+            "complete degree")
     return {
         "means": means.cuda(),
         "scales": scales.cuda(),
         "quats": quats.cuda(),
         "opacities": opacities.cuda(),
         "colours": colours.cuda(),
+        "sh_degree": sh_degree,
     }
 
 
@@ -513,6 +535,7 @@ def _render_depths(splat, views, opacity_threshold: float):
                 scales=splat["scales"],
                 opacities=splat["opacities"],
                 colors=splat["colours"],
+                sh_degree=splat["sh_degree"],
                 viewmats=viewmat,
                 Ks=K_torch,
                 width=view["width"],

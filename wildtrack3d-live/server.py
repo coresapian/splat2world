@@ -575,6 +575,10 @@ def mask_box(mask):
 
 
 def jpeg_bytes(frame_rgb, quality=88):
+    # Distribution copy only: live stream frames for the browser.
+    # Saved frames are lossless PNG (see _decode_and_save); the
+    # original upload is preserved beside them. Never use this
+    # lossy encode as a saved master or judging frame.
     from PIL import Image
     buf = io.BytesIO()
     Image.fromarray(frame_rgb).save(buf, format='JPEG', quality=quality)
@@ -809,7 +813,7 @@ async def _upload_clip_work(file: UploadFile, cid: str, cdir):
             return frames_local, out_fps_local
         from PIL import Image
         for i, f in enumerate(frames_local):
-            Image.fromarray(f).save(cdir / 'frames' / f'{i:04d}.jpg', quality=90)
+            Image.fromarray(f).save(cdir / 'frames' / f'{i:04d}.png')  # lossless master frame
         return frames_local, out_fps_local
     try:
         frames, out_fps = await asyncio.to_thread(_decode_and_save)
@@ -830,7 +834,7 @@ def _clip_frames(clip):
     from PIL import Image
     out = []
     for i in range(clip['n']):
-        with Image.open(clip['dir'] / 'frames' / f'{i:04d}.jpg') as im:
+        with Image.open(clip['dir'] / 'frames' / f'{i:04d}.png') as im:
             out.append(np.asarray(im.convert('RGB')))
     return out
 
@@ -865,16 +869,17 @@ class _HeldFileResponse(FileResponse):
             self._release_once()
 
 
-@app.get('/api/clips/{cid}/first.jpg')
+@app.get('/api/clips/{cid}/first.png')
+@app.get('/api/clips/{cid}/first.jpg')  # legacy route, serves lossless PNG
 def clip_first(cid: str):
     clip = _acquire_clip(cid)
     if clip is None:
         return JSONResponse({'error': 'unknown clip'}, status_code=404)
-    path = clip['dir'] / 'frames' / '0000.jpg'
+    path = clip['dir'] / 'frames' / '0000.png'
     if not path.exists():
         _release_clip(cid)
         return JSONResponse({'error': 'no first frame'}, status_code=404)
-    return _HeldFileResponse(path, media_type='image/jpeg',
+    return _HeldFileResponse(path, media_type='image/png',
                              release=lambda: _release_clip(cid))
 
 
