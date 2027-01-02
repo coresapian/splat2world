@@ -6,6 +6,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+- Lossless delivery: the PLY master is the judged default in the 4K4World adapter metadata and the world explorer; SPZ and RAD are labelled lossy distribution copies (scene.distribution.spz / .rad) with manifest roles, never the default web copy.
+
 ### Added
 
 - Depth validation gating module (`depth_validation_gating.py`) ported into the repository from the run deployment, with behavior unchanged and test coverage in `tests/test_depth_validation_gating.py`.

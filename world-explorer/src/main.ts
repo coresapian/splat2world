@@ -48,12 +48,12 @@ async function resolveScene(): Promise<SceneCfg> {
     if (/\.(ply|ksplat|splat|spz|sog|rad)$/i.test(scene)) { out.splat = scene; out.label = scene; }
     else {
       const base = scene.replace(/\/?$/, '/');
-      // Web delivery order (measured, hybrid): .spz first - Spark
-      // reads it natively and it is ~10x smaller than the raw .ply
-      // (~250 MB per million splats), which stays as the fallback
-      // for run folders that have no .spz copy.
-      out.splat = out.splat || base + 'visuals/scene.spz';
-      out.splatFallbacks = [base + 'visuals/scene.ply', base + 'visuals/scene.splat', base + 'visuals/scene.ksplat'];
+      // Lossless delivery order: the PLY master is the judged
+      // default. SPZ is a lossy distribution copy and is only a
+      // fallback when no PLY exists; when it is shown, the label
+      // says so on screen (see distributionNote below).
+      out.splat = out.splat || base + 'visuals/scene.ply';
+      out.splatFallbacks = [base + 'web/scene.distribution.spz', base + 'visuals/scene.spz', base + 'visuals/scene.splat', base + 'visuals/scene.ksplat'];
       out.mesh = out.mesh === '' ? null : (out.mesh || base + 'geometry/high_quality_mesh.glb');
       out.collision = out.collision === '' ? null : (out.collision || base + 'geometry/collision_mesh.glb');
       out.metadataUrl = base + 'metadata.json'; out.label = scene;
@@ -68,7 +68,8 @@ async function resolveScene(): Promise<SceneCfg> {
 }
 
 const cfg = await resolveScene();
-$('h-scene').textContent = cfg.label;
+$('h-scene').textContent = cfg.label + (/\.spz(\?|$)/i.test(cfg.splat || '')
+  ? ' [lossy SPZ distribution copy, not the lossless PLY master]' : '');
 if (cfg.sourceUrl) {
   const link = $('h-source') as HTMLAnchorElement;
   link.href = cfg.sourceUrl;
