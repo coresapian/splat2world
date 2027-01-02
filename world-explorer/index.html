@@ -1,39 +1,94 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 <title>splat2world — World Explorer</title>
 <style>
-  html,body{margin:0;height:100%;overflow:hidden;background:#111;color:#eee;font-family:system-ui,sans-serif}
-  #app{position:fixed;inset:0} canvas{display:block}
-  #hud{position:fixed;top:12px;left:12px;background:rgba(0,0,0,.72);padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.55;max-width:340px;z-index:10}
-  #hud b{font-size:14px} #hud button{margin:2px 2px 2px 0;padding:5px 9px;border-radius:6px;border:1px solid #555;background:#222;color:#eee;cursor:pointer}
-  #hud button.on{background:#2b6cb0;border-color:#63b3ed}
-  #loading{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;background:rgba(0,0,0,.55);z-index:20;text-align:center;padding:20px}
-  #barwrap{width:min(480px,80vw);height:14px;background:#333;border-radius:7px;overflow:hidden}
-  #bar{height:100%;width:0%;background:#63b3ed;transition:width .15s}
-  #clickToPlay{font-size:15px;color:#bee3f8}
-  .muted{color:#a0aec0} kbd{background:#2d3748;padding:1px 5px;border-radius:4px}
+  /* coresapian brand bible v1.1: Paper (light) and Screen (dark)
+     faces, IBM Plex Mono, square corners on shipped surfaces. */
+  :root{
+    --bg:#090704; --surface:#100c07; --surface-2:#191007;
+    --text:#ffb45f; --muted:#be7a35; --line:#6d350d;
+    --accent:#ff7a18; --accent-soft:#2b1508; --focus:#ffd09a;
+    --scanline:rgba(255,138,43,.032);
+    color-scheme:dark;
+  }
+  :root[data-theme="light"]{
+    --bg:#efe4cd; --surface:#f7eedc; --surface-2:#e5d4b5;
+    --text:#39220f; --muted:#755433; --line:#9f7141;
+    --accent:#bd4b0b; --accent-soft:#edc79a; --focus:#9b3b05;
+    --scanline:transparent;
+    color-scheme:light;
+  }
+  *{box-sizing:border-box;border-radius:0}
+  html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text);
+    font-family:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:30;
+    background:repeating-linear-gradient(0deg,var(--scanline) 0 1px,transparent 1px 3px)}
+  #app{position:fixed;inset:0} canvas{display:block;touch-action:none}
+  #hud{position:fixed;top:12px;left:12px;background:var(--surface);border:1px solid var(--line);
+    padding:12px 14px;font-size:13px;line-height:1.55;z-index:10;
+    width:min(360px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow-y:auto}
+  .lockup{font-size:14px;font-weight:700;color:var(--text)}
+  .lockup .rune{color:var(--accent)}
+  .tagline{color:var(--muted);margin:2px 0 8px}
+  .muted{color:var(--muted)}
+  #hud button{margin:2px 4px 2px 0;padding:4px 8px;border:1px solid var(--line);
+    background:var(--surface-2);color:var(--text);cursor:pointer;font:inherit;font-size:12px}
+  #hud button:hover{border-color:var(--accent)}
+  #hud button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+  #hud button.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+  #hud button:disabled{opacity:.45;cursor:default}
+  .theme-row{margin:0 0 8px}
+  .counts{margin:0 0 6px;overflow-wrap:anywhere}
+  #h-source{color:var(--accent);word-break:break-all}
+  .help{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);color:var(--text)}
+  kbd{background:var(--surface-2);border:1px solid var(--line);padding:0 4px;font:inherit;font-size:12px}
+  #loading{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;
+    justify-content:center;background:var(--bg);z-index:20;text-align:center;padding:20px}
+  #barwrap{width:min(480px,80vw);height:14px;background:var(--surface-2);border:1px solid var(--line);overflow:hidden}
+  #bar{height:100%;width:0%;background:var(--accent);transition:width .15s}
+  #clickToPlay{font-size:15px;color:var(--accent)}
+  @media (max-width:480px){
+    #hud{top:8px;left:8px;padding:8px 10px;font-size:11.5px;line-height:1.45;
+      width:calc(100vw - 16px);max-height:58vh}
+    .lockup{font-size:12.5px}
+    .tagline{display:none}
+    .theme-row{margin-bottom:4px}
+    .help{margin-top:6px;padding-top:6px}
+    .cam-line{display:none}
+  }
+  @media (pointer:coarse){
+    .help-fly{display:none}
+  }
 </style>
 </head>
 <body>
 <div id="app"></div>
 <div id="hud">
-  <b>splat2world World Explorer</b><br/>
-  <span class="muted">Scene:</span> <span id="h-scene">—</span><br/>
-  <span class="muted">Splats:</span> <span id="h-splats">—</span>
-  <span class="muted">FPS:</span> <span id="h-fps">—</span><br/>
-  <span class="muted">Camera:</span> <span id="h-cam">—</span><br/>
-  <span class="muted">Mode:</span> <span id="h-mode">fly</span>
-  <span class="muted">Speed:</span> <span id="h-speed">—</span><br/>
-  <div>
-    <button id="b-mode">Fly / Walk (F)</button>
-    <button id="b-mesh" class="on">Mesh (M)</button>
-    <button id="b-wire">Wireframe (N)</button>
-    <button id="b-splat" class="on">Splat (B)</button>
+  <div class="lockup"><span class="rune">ᛉ</span> coresapian inc <span class="muted">// splat2world</span></div>
+  <div class="tagline">Walk a room with a phone. Get back a world you can collide with.</div>
+  <div class="theme-row" role="group" aria-label="Theme">
+    <button id="t-paper" type="button" aria-pressed="false">[ Paper ]</button><button id="t-screen" type="button" class="on" aria-pressed="true">[ Screen ]</button>
   </div>
-  <span class="muted">Click world to lock pointer. <kbd>W A S D</kbd> move, <kbd>Space/Ctrl</kbd> up/down in fly, <kbd>Shift</kbd> fast, wheel changes speed, <kbd>Esc</kbd> unlock.</span>
+  <div class="counts">
+    <div><span class="muted">Scene</span> <span id="h-scene">—</span></div>
+    <div id="h-source-row" hidden><span class="muted">Source</span> <a id="h-source" href="#" target="_blank" rel="noopener"></a></div>
+    <div><span class="muted">Splats</span> <span id="h-splats">—</span> <span class="muted">FPS</span> <span id="h-fps">—</span></div>
+    <div class="cam-line"><span class="muted">Camera</span> <span id="h-cam">—</span></div>
+    <div><span class="muted">Mode</span> <span id="h-mode">fly</span> <span class="muted">Speed</span> <span id="h-speed">—</span></div>
+  </div>
+  <div>
+    <button id="b-mode" type="button">Fly / Walk (F)</button>
+    <button id="b-mesh" type="button" class="on">Mesh (M)</button>
+    <button id="b-wire" type="button">Wireframe (N)</button>
+    <button id="b-splat" type="button" class="on">Splat (B)</button>
+  </div>
+  <div class="help">
+    <div><span class="muted">Orbit</span> drag &nbsp;<span class="muted">Zoom</span> wheel / pinch &nbsp;<span class="muted">Pan</span> right-drag</div>
+    <div class="help-fly"><span class="muted">Fly</span> click world to lock pointer. <kbd>W A S D</kbd> move, <kbd>Space</kbd>/<kbd>Ctrl</kbd> up/down, <kbd>Shift</kbd> fast, wheel changes speed, <kbd>Esc</kbd> unlock.</div>
+  </div>
 </div>
 <div id="loading">
   <div id="loadmsg">Loading world…</div>
