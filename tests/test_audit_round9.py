@@ -108,6 +108,14 @@ def test_no_private_or_tailnet_literals_in_code():
         rel = path.relative_to(ROOT)
         if rel.parts[0] in ("tests", ".git", "__pycache__", ".pytest_cache"):
             continue
+        # Installed dependency and build trees are gitignored and
+        # are not shipped code: scanning them makes the suite fail
+        # on any machine that has run npm ci or created a venv.
+        if any(
+            part in ("node_modules", "dist", "venv") or part.startswith(".venv")
+            for part in rel.parts
+        ):
+            continue
         if path.suffix not in (".py", ".sh", ".js", ".ts", ".html", ".conf"):
             continue
         text = path.read_text(errors="ignore")
