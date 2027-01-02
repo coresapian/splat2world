@@ -120,7 +120,7 @@ def test_end_to_end_fake_checkout(tmp_path: Path) -> None:
     )
 
     assert (output / "visuals" / "scene.ply").is_file()
-    assert (output / "web" / "scene.spz").is_file()
+    assert (output / "web" / "scene.distribution.spz").is_file()
     assert (output / "interpolation.mp4").read_bytes() == b"video-a"
     assert (output / "spiral.mp4").read_bytes() == b"video-b"
     assert metadata["front_end"]["gaussians"] == 7
@@ -170,7 +170,16 @@ def test_over_threshold_with_rad_builder_builds_rad(tmp_path: Path) -> None:
         splat_transform=_fake_transform(tmp_path),
         rad_builder=_fake_rad_builder(tmp_path),
     )
-    assert (output / "web" / "scene.spz").is_file()
-    assert (output / "web" / "scene.rad").is_file()
+    assert (output / "web" / "scene.distribution.spz").is_file()
+    assert (output / "web" / "scene.distribution.rad").is_file()
     assert metadata["front_end"]["rad_required"] is True
-    assert metadata["outputs"]["web/scene.rad"]["bytes"] > 0
+    assert metadata["outputs"]["web/scene.distribution.rad"]["bytes"] > 0
+
+
+def test_spz_is_labelled_distribution_not_master() -> None:
+    m = adapter.build_metadata(scene_name="s", input_dir=Path("."), images=[], fov_mode="none", iterations=0, gaussians=1, timings={}, ply_bytes=10, spz_bytes=2, rad_bytes=3)
+    assert m["outputs"]["visuals/scene.ply"]["judged_default"] is True
+    assert m["outputs"]["visuals/scene.ply"]["lossless"] is True
+    for k in ("web/scene.distribution.spz", "web/scene.distribution.rad"):
+        assert m["outputs"][k]["lossless"] is False
+        assert m["outputs"][k]["judged_default"] is False

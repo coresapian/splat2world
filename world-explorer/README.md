@@ -34,11 +34,11 @@ Keys/buttons: F fly/walk, M mesh overlay, N wireframe, B splat on/off.
 
 Switched 2026-11-30 on the research/coordinator pick: @mkkellogg/gaussian-splats-3d was dropped (dormant, last publish January 2025, its README points users to Spark, no streamed level of detail). The first version ran on it and passed the same headless check; the Spark version is the current one.
 
-Scene folders also accept a compressed version with no code change: if visuals/scene.ply fails to load, the app tries visuals/scene.spz, then scene.splat, then scene.ksplat through the same ?scene= parameter. Raw .ply is about 250 MB per million splats; .spz is roughly 10x smaller (convert offline with the splat-transform tool).
+Scene folders also accept a compressed version with no code change: the lossless visuals/scene.ply is the judged default; only if it fails to load does the app try the lossy SPZ distribution copy web/scene.distribution.spz (labelled on screen), then visuals/scene.spz, then scene.splat, then scene.ksplat through the same ?scene= parameter. Raw .ply is about 250 MB per million splats; .spz is roughly 10x smaller (convert offline with the splat-transform tool).
 
 ## Web delivery formats (hybrid, adopted 2026-11-30)
 
-- **Default web copy: SPZ.** Scene folders fall back to `visuals/scene.spz` automatically when the PLY fails to load (see above); convert offline with the splat-transform tool.
+- **Judged default: lossless PLY.** SPZ is a lossy distribution copy only, named scene.distribution.spz, labelled on screen when shown, and never presented instead of the PLY master without that label.
 - **Large scenes (over 2,000,000 Gaussians): RAD with paged streaming.** Load the chunked RAD file directly and add `&paged=1`, e.g. `?scene=<file.rad>&paged=1`. The bundle is a small header `.rad` plus `.radc` chunk files and must be served over HTTP with range-request support (the Vite dev server does this natively). Build the RAD from the scene PLY with Spark's own `build-lod` tool (`--quality --rad-chunked`).
 - Single-file `.sog` also loads directly, but SOG is not a delivery format we generate (quality, below). Streamed SOG (`lod-meta.json` bundles) is not supported by Spark 2.4.0 at all, so the loader does not accept `.json` scene files.
 
@@ -63,7 +63,7 @@ Movement limits, stated plainly: walk/collision code is written and builds, but 
 
 ## Sample used for testing
 
-Bonsai, from the Hugging Face dataset `dylanebert/3dgs`, file `bonsai/bonsai-7k-mini.splat` (8,734,592 bytes, about 273k splats). This is the real Mip-NeRF 360 bonsai capture trained by the INRIA Gaussian Splatting project — a real published sample, not generated test data. The full .ply of the same scene is 287 MB, so the mini .splat conversion is bundled for fast local testing; the app's scene-folder path loads the splat2world output folder directly (scene.spz first, scene.ply as fallback).
+Bonsai, from the Hugging Face dataset `dylanebert/3dgs`, file `bonsai/bonsai-7k-mini.splat` (8,734,592 bytes, about 273k splats). This is the real Mip-NeRF 360 bonsai capture trained by the INRIA Gaussian Splatting project — a real published sample, not generated test data. The full .ply of the same scene is 287 MB, so the mini .splat conversion is bundled for fast local testing; the app's scene-folder path loads the splat2world output folder directly (scene.ply first, lossy SPZ distribution copy as labelled fallback).
 
 Note: the library author's demo-data zip at projects.markkellogg.org was downloaded first (510 MB) but was not used — the download did not verify as a readable zip on this machine, so the Hugging Face single file above was used instead and verified byte-for-byte against the dataset listing.
 

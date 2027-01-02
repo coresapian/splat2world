@@ -12,8 +12,10 @@ Pipeline (one input, end to end):
                                     visuals/scene.ply, the two rendered
                                     videos copied beside it)
       -> web copy                   (PlayCanvas splat-transform:
-                                    web/scene.spz, the default web copy
-                                    in the splat2world delivery rule;
+                                    web/scene.distribution.spz, a lossy
+                                    distribution copy only; the lossless
+                                    visuals/scene.ply is the judged
+                                    default and is never replaced by SPZ;
                                     scenes over 2,000,000 Gaussians also
                                     need a streamed RAD copy for the
                                     viewer, which this adapter does not
@@ -151,14 +153,14 @@ def build_metadata(
         },
         "inputs": {"input_dir": str(input_dir), "num_images": len(images)},
         "outputs": {
-            "visuals/scene.ply": {"bytes": ply_bytes, "role": "master PLY"},
+            "visuals/scene.ply": {"bytes": ply_bytes, "role": "lossless master PLY, judged default", "lossless": True, "judged_default": True},
             **(
-                {"web/scene.spz": {"bytes": spz_bytes, "role": "default web copy"}}
+                {"web/scene.distribution.spz": {"bytes": spz_bytes, "role": "lossy SPZ distribution copy, not the master", "lossless": False, "judged_default": False, "derived_from": "visuals/scene.ply"}}
                 if spz_bytes is not None
                 else {}
             ),
             **(
-                {"web/scene.rad": {"bytes": rad_bytes, "role": "streamed RAD copy"}}
+                {"web/scene.distribution.rad": {"bytes": rad_bytes, "role": "lossy streamed RAD distribution copy, not the master", "lossless": False, "judged_default": False, "derived_from": "visuals/scene.ply"}}
                 if rad_bytes is not None
                 else {}
             ),
@@ -213,19 +215,19 @@ def run(
     if gaussians > RAD_GAUSSIAN_THRESHOLD:
         # Over the threshold the delivery rule needs BOTH web copies.
         # Supplying only --splat-transform used to satisfy this check
-        # while the RAD copy was never built, shipping SPZ alone.
+        # while the RAD copy was never built, shipping a lossy distribution copy alone.
         missing = []
         if splat_transform is None:
-            missing.append("--splat-transform (for web/scene.spz)")
+            missing.append("--splat-transform (for web/scene.distribution.spz)")
         if rad_builder is None:
-            missing.append("--rad-builder (for web/scene.rad)")
+            missing.append("--rad-builder (for web/scene.distribution.rad)")
         if missing:
             raise RuntimeError(
                 f"scene has {gaussians} Gaussians "
                 f"(> {RAD_GAUSSIAN_THRESHOLD}): the viewer delivery "
                 "rule requires a streamed RAD copy in addition to "
                 "SPZ; supply " + " and ".join(missing) +
-                " rather than shipping SPZ alone"
+                " rather than shipping a lossy distribution copy alone"
             )
 
     visuals = output_dir / "visuals"
@@ -241,14 +243,14 @@ def run(
     rad_bytes: int | None = None
     if splat_transform is not None:
         web.mkdir(parents=True, exist_ok=True)
-        spz = web / "scene.spz"
+        spz = web / "scene.distribution.spz"
         _run([str(splat_transform), "-w", str(scene_ply), str(spz)],
              "splat-transform SPZ")
-        spz_bytes = _require_file(spz, "scene.spz").stat().st_size
+        spz_bytes = _require_file(spz, "scene.distribution.spz").stat().st_size
         if gaussians > RAD_GAUSSIAN_THRESHOLD:
-            rad = web / "scene.rad"
+            rad = web / "scene.distribution.rad"
             _run([str(rad_builder), str(spz), str(rad)], "RAD build")
-            rad_bytes = _require_file(rad, "scene.rad").stat().st_size
+            rad_bytes = _require_file(rad, "scene.distribution.rad").stat().st_size
 
     metadata = build_metadata(
         scene_name=scene_name,
@@ -280,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--python", required=True, type=Path,
                         help="Python of the 4K4World conda environment")
     parser.add_argument("--splat-transform", type=Path, default=None,
-                        help="splat-transform executable for web/scene.spz")
+                        help="splat-transform executable for web/scene.distribution.spz")
     parser.add_argument("--rad-builder", type=Path, default=None,
                         help="RAD builder executable (takes the SPZ path "
                              "then the RAD path); required for scenes "
