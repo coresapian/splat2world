@@ -120,14 +120,14 @@ function applyTheme(next: ThemeName) {
 
 // --- three setup (glue only; rendering is three + Spark)
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setSize(innerWidth, innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setPixelRatio(devicePixelRatio); renderer.setSize(innerWidth, innerHeight);
 $('app').appendChild(renderer.domElement);
 const scene = new THREE.Scene(); scene.background = new THREE.Color(THEME_BG[theme]); sceneRef = scene; applyTheme(theme);
 const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.1, 2000);
 camera.position.set(0, 1.6, 5); camera.up.set(0, 1, 0);
 scene.add(new THREE.AmbientLight(0xffffff, 1.2));
 const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(20, 40, 10); scene.add(sun);
-addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setPixelRatio(devicePixelRatio); renderer.setSize(innerWidth, innerHeight); });
 
 // --- Spark splat rendering: SparkRenderer + SplatMesh are real three.js objects in the same scene as the GLB meshes
 const spark = new SparkRenderer({ renderer });
