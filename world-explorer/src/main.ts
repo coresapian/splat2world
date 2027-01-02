@@ -72,7 +72,15 @@ $('h-scene').textContent = cfg.label;
 if (cfg.sourceUrl) {
   const link = $('h-source') as HTMLAnchorElement;
   link.href = cfg.sourceUrl;
-  link.textContent = cfg.sourceUrl.replace(/^https?:\/\//, '');
+  // Break opportunities after each slash, so the link wraps at
+  // path boundaries instead of mid-word.
+  link.innerHTML = cfg.sourceUrl
+    .replace(/^https?:\/\//, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/\//g, '/<wbr>');
   $('h-source-row').hidden = false;
 }
 
@@ -100,6 +108,12 @@ function applyTheme(next: ThemeName) {
   try { localStorage.setItem('splat2world-theme', next); } catch { /* storage unavailable */ }
   if (sceneRef) sceneRef.background = new THREE.Color(THEME_BG[next]);
 }
+($('t-hide') as HTMLButtonElement).onclick = () => {
+  const hud = $('hud');
+  const collapsed = hud.classList.toggle('collapsed');
+  $('t-hide').textContent = collapsed ? '[ Show ]' : '[ Hide ]';
+  $('t-hide').setAttribute('aria-expanded', String(!collapsed));
+};
 ($('t-paper') as HTMLButtonElement).onclick = () => applyTheme('light');
 ($('t-screen') as HTMLButtonElement).onclick = () => applyTheme('dark');
 
