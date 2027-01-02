@@ -119,7 +119,7 @@ function applyTheme(next: ThemeName) {
 ($('t-screen') as HTMLButtonElement).onclick = () => applyTheme('dark');
 
 // --- three setup (glue only; rendering is three + Spark)
-const renderer = new THREE.WebGLRenderer({ antialias: false });
+const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(innerWidth, innerHeight); renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 $('app').appendChild(renderer.domElement);
 const scene = new THREE.Scene(); scene.background = new THREE.Color(THEME_BG[theme]); sceneRef = scene; applyTheme(theme);
