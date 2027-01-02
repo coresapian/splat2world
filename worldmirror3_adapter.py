@@ -10,7 +10,7 @@ the rest of the pipeline consumes:
     <output>/images/<frame>.png
     <output>/sparse/0/cameras.txt    PINHOLE, one camera per frame
     <output>/sparse/0/images.txt     world-to-camera poses, no tracks
-    <output>/sparse/0/points3D.txt   subsampled dense points, no tracks
+    <output>/sparse/0/points3D.txt   dense points (all of them), no tracks
     <output>/front_end.json          counts, camera and depth statistics
     <output>/renders/camera-{first,mid,last}.png
 
@@ -36,7 +36,11 @@ from pathlib import Path
 
 import numpy as np
 
-DEFAULT_MAX_POINTS = 200_000
+# No point cap by default: every dense point is written to
+# points3D.txt (100 percent quality, lossless). An explicit
+# max_points is an opt-in diagnostic thinning only, and the
+# front-end record labels it as such with the counts.
+DEFAULT_MAX_POINTS = None
 RENDER_INDICES = ("first", "mid", "last")
 
 
@@ -360,15 +364,19 @@ def render_still(
 def convert(
     input_dir: Path,
     output_dir: Path,
-    max_points: int = DEFAULT_MAX_POINTS,
+    max_points: int | None = DEFAULT_MAX_POINTS,
     reference_cameras: Path | None = None,
     render: bool = True,
 ) -> dict:
     """Convert one model output directory to a COLMAP scene.
 
     Returns the front-end record also written to front_end.json.
+    max_points=None (the default) writes every point. An explicit
+    max_points is a diagnostic-only thinning: it is labelled in
+    the record with the total and kept counts, and must never be
+    used for a deliverable scene.
     """
-    if max_points <= 0:
+    if max_points is not None and max_points <= 0:
         raise ValueError(f"max_points must be positive, got {max_points}")
     data = load_output_dir(Path(input_dir))
     output_dir = Path(output_dir)
@@ -423,9 +431,14 @@ def convert(
     )
 
     total_points = len(data["xyz"])
-    kept = min(total_points, max_points)
-    indices = np.linspace(0, total_points - 1, kept).astype(np.int64)
-    indices = np.unique(indices)
+    if max_points is None:
+        indices = np.arange(total_points, dtype=np.int64)
+    else:
+        # Diagnostic thinning only (explicit opt-in, labelled in
+        # the record below); never the deliverable default.
+        kept = min(total_points, max_points)
+        indices = np.linspace(0, total_points - 1, kept).astype(np.int64)
+        indices = np.unique(indices)
     point_lines = [
         "# 3D point list with one line of data per point:",
         "#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[]",
@@ -474,6 +487,16 @@ def convert(
         "image_size_wh": [width, height],
         "points_total": int(total_points),
         "points_kept": int(len(indices)),
+        "points_cap_diagnostic": (
+            None if max_points is None else {
+                "label": "diagnostic thinning only, not a "
+                         "deliverable scene",
+                "max_points": int(max_points),
+                "points_total": int(total_points),
+                "points_kept": int(len(indices)),
+                "points_dropped": int(total_points - len(indices)),
+            }
+        ),
         "intrinsics_median": {
             "fx": float(np.median(data["intrinsics"][:, 0, 0])),
             "fy": float(np.median(data["intrinsics"][:, 1, 1])),
@@ -514,7 +537,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", required=True, type=Path,
                         help="new scene directory to write")
     parser.add_argument("--max-points", type=int, default=DEFAULT_MAX_POINTS,
-                        help="points3D cap, deterministic stride sample")
+                        help="diagnostic only: thin points3D to at most "
+                             "this many points (default: no cap, every "
+                             "point is written)")
     parser.add_argument("--reference-cameras", type=Path, default=None,
                         help="cameras.npz with c2w poses for residual scoring")
     parser.add_argument("--no-render", action="store_true",
