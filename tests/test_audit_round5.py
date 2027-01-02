@@ -89,7 +89,7 @@ def test_upload_endpoint_end_to_end(tmp_path, monkeypatch):
     assert server.CLIPS[cid]["n"] == 3
     # The upload's registration hold was released when it finished.
     assert server.CLIPS[cid]["uses"] == 0
-    assert (tmp_path / f"clip-{cid}" / "frames" / "0000.jpg").exists()
+    assert (tmp_path / f"clip-{cid}" / "frames" / "0000.png").exists()
 
 
 # ------------------------------------------------------------------- U2
@@ -123,7 +123,7 @@ def test_download_release_on_missing_file(tmp_path):
     server = _load_server_module()
     server.CLIPS.clear()
     d = tmp_path / "gone"
-    (d / "frames").mkdir(parents=True)  # no 0000.jpg inside
+    (d / "frames").mkdir(parents=True)  # no 0000.png inside
     assert server._register_clip("gone", {"dir": d, "n": 1})
     server._release_clip("gone")
     # Round 7 minor: clip_first checks for the frame up front and
@@ -141,7 +141,7 @@ def test_download_release_exactly_once(tmp_path):
     server.CLIPS.clear()
     d = tmp_path / "ok"
     (d / "frames").mkdir(parents=True)
-    (d / "frames" / "0000.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (d / "frames" / "0000.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     assert server._register_clip("ok", {"dir": d, "n": 1})
     server._release_clip("ok")
     response = server.clip_first("ok")

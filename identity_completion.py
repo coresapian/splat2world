@@ -347,8 +347,8 @@ def complete_identities(
 ):
     """Fill identity 0 Gaussians by training the completion classifier.
 
-    Arguments are numpy arrays: ``xyz`` (N, 3), ``dc`` (N, 3) degree-0
-    colour coefficients, ``instance_id`` (N,) with 0 for unlabelled,
+    Arguments are numpy arrays: ``xyz`` (N, 3), ``dc`` (N, K) harmonic
+    colour coefficients (f_dc plus every f_rest present), ``instance_id`` (N,) with 0 for unlabelled,
     and the optional ``semantic_id`` (N,). The vote statistic arguments
     are optional (N,) arrays; either all three are given or none.
     Returns (new_instance_id int64 array, summary dict). The input
@@ -629,7 +629,13 @@ def main(argv=None):
               "counts as foreground")
 
     xyz = np.stack([arrays["x"], arrays["y"], arrays["z"]], axis=1)
-    dc = np.stack([arrays["f_dc_0"], arrays["f_dc_1"], arrays["f_dc_2"]], axis=1)
+    # Full harmonics as classifier features: f_dc plus every f_rest
+    # coefficient present, in file order. Dropping view-dependent
+    # colour here would discard source detail; save_gaussians already
+    # carries every original property through untouched.
+    harmonic_names = ["f_dc_0", "f_dc_1", "f_dc_2"] + [
+        name for name in scene["names"] if name.startswith("f_rest_")]
+    dc = np.stack([arrays[name] for name in harmonic_names], axis=1)
     instance_id = arrays["instance_id"].astype(np.int64)
     semantic_id = (
         arrays["semantic_id"].astype(np.int64)

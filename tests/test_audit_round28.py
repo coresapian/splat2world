@@ -44,7 +44,7 @@ def test_every_api_fetch_goes_through_the_wrapper():
 
 
 def test_first_frame_loads_through_the_wrapper():
-    assert "apiFetch(`/api/clips/${data.clip_id}/first.jpg`)" in PAGE
+    assert "apiFetch(`/api/clips/${data.clip_id}/first.png`)" in PAGE
     assert "URL.createObjectURL(await firstRes.blob())" in PAGE
 
 

@@ -455,7 +455,7 @@ $('up-file').addEventListener('change', async ev => {
   const data = await res.json();
   if (!res.ok) { $('up-info').textContent = 'Upload failed: ' + (data.error || res.status); return; }
   state.clip = data; state.upBoxes = [];
-  const firstRes = await apiFetch(`/api/clips/${data.clip_id}/first.jpg`);
+  const firstRes = await apiFetch(`/api/clips/${data.clip_id}/first.png`);
   if (firstRes.ok) $('up-first').src = URL.createObjectURL(await firstRes.blob());
   $('up-wrap').style.display = '';
   $('up-first').onload = () => upRedraw();
