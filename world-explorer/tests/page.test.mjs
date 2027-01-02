@@ -19,6 +19,7 @@ test('both bible faces are present with their tokens', () => {
   assert.match(page, /--text:#39220f/);
   assert.match(page, /--accent:#bd4b0b/);
   assert.match(page, /IBM Plex Mono/);
+  assert.match(page, /id="t-hide"/);
   assert.match(page, /id="t-paper"/);
   assert.match(page, /id="t-screen"/);
 });
@@ -38,7 +39,10 @@ test('controls help names orbit, zoom and pan', () => {
 
 test('source link is a real link that wraps in full', () => {
   assert.match(page, /<a id="h-source"/);
-  assert.match(page, /#h-source\{[^}]*word-break:break-all/);
+  // No forced mid-word breaking: main.ts puts break
+  // opportunities after each slash in the link text.
+  assert.doesNotMatch(page, /word-break\s*:\s*break-all/);
+  assert.doesNotMatch(page, /overflow-wrap\s*:\s*anywhere/);
   assert.doesNotMatch(page, /text-overflow\s*:\s*ellipsis/);
 });
 
@@ -46,4 +50,6 @@ test('lockup and tagline are present', () => {
   assert.match(page, /coresapian inc/);
   assert.match(page, /\/\/ splat2world/);
   assert.match(page, /Walk a room with a phone/);
+  // The tagline stays on mobile; the panel compacts around it.
+  assert.doesNotMatch(page, /\.tagline\{display:none\}/);
 });

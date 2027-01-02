@@ -40,9 +40,13 @@
   #hud button:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
   #hud button.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
   #hud button:disabled{opacity:.45;cursor:default}
-  .theme-row{margin:0 0 8px}
-  .counts{margin:0 0 6px;overflow-wrap:anywhere}
-  #h-source{color:var(--accent);word-break:break-all}
+  .lockup-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:2px 8px}
+  .theme-row{margin:0}
+  .stat-line{display:flex;flex-wrap:wrap;gap:0 12px}
+  .stat{white-space:nowrap}
+  #hud.collapsed .tagline,#hud.collapsed .counts,#hud.collapsed .hud-buttons,#hud.collapsed .help{display:none}
+  .counts{margin:0 0 6px}
+  #h-source{color:var(--accent)}
   .help{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);color:var(--text)}
   kbd{background:var(--surface-2);border:1px solid var(--line);padding:0 4px;font:inherit;font-size:12px}
   #loading{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;
@@ -51,12 +55,12 @@
   #bar{height:100%;width:0%;background:var(--accent);transition:width .15s}
   #clickToPlay{font-size:15px;color:var(--accent)}
   @media (max-width:480px){
-    #hud{top:8px;left:8px;padding:8px 10px;font-size:11.5px;line-height:1.45;
+    #hud{top:8px;left:8px;padding:8px 10px;font-size:11.5px;line-height:1.35;
       width:calc(100vw - 16px);max-height:58vh}
     .lockup{font-size:12.5px}
-    .tagline{display:none}
-    .theme-row{margin-bottom:4px}
-    .help{margin-top:6px;padding-top:6px}
+    .tagline{font-size:11px;margin:1px 0 5px}
+    #hud button{padding:3px 7px}
+    .help{margin-top:5px;padding-top:5px}
     .cam-line{display:none}
   }
   @media (pointer:coarse){
@@ -67,19 +71,19 @@
 <body>
 <div id="app"></div>
 <div id="hud">
-  <div class="lockup"><span class="rune">ᛉ</span> coresapian inc <span class="muted">// splat2world</span></div>
-  <div class="tagline">Walk a room with a phone. Get back a world you can collide with.</div>
-  <div class="theme-row" role="group" aria-label="Theme">
-    <button id="t-paper" type="button" aria-pressed="false">[ Paper ]</button><button id="t-screen" type="button" class="on" aria-pressed="true">[ Screen ]</button>
+  <div class="lockup-row">
+    <div class="lockup"><span class="rune">ᛉ</span> coresapian inc <span class="muted">// splat2world</span></div>
+    <div class="theme-row" role="group" aria-label="Theme">
+      <button id="t-paper" type="button" aria-pressed="false">[ Paper ]</button><button id="t-screen" type="button" class="on" aria-pressed="true">[ Screen ]</button><button id="t-hide" type="button" aria-expanded="true">[ Hide ]</button>
+    </div>
   </div>
+  <div class="tagline">Walk a room with a phone. Get back a world you can collide with.</div>
   <div class="counts">
     <div><span class="muted">Scene</span> <span id="h-scene">—</span></div>
     <div id="h-source-row" hidden><span class="muted">Source</span> <a id="h-source" href="#" target="_blank" rel="noopener"></a></div>
-    <div><span class="muted">Splats</span> <span id="h-splats">—</span> <span class="muted">FPS</span> <span id="h-fps">—</span></div>
-    <div class="cam-line"><span class="muted">Camera</span> <span id="h-cam">—</span></div>
-    <div><span class="muted">Mode</span> <span id="h-mode">fly</span> <span class="muted">Speed</span> <span id="h-speed">—</span></div>
+    <div class="stat-line"><span class="stat"><span class="muted">Splats</span> <span id="h-splats">—</span></span><span class="stat"><span class="muted">FPS</span> <span id="h-fps">—</span></span><span class="stat cam-line"><span class="muted">Camera</span> <span id="h-cam">—</span></span><span class="stat"><span class="muted">Mode</span> <span id="h-mode">fly</span></span><span class="stat"><span class="muted">Speed</span> <span id="h-speed">—</span></span></div>
   </div>
-  <div>
+  <div class="hud-buttons">
     <button id="b-mode" type="button">Fly / Walk (F)</button>
     <button id="b-mesh" type="button" class="on">Mesh (M)</button>
     <button id="b-wire" type="button">Wireframe (N)</button>
