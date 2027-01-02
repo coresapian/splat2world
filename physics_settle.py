@@ -51,9 +51,20 @@ sun.data.energy = 3.0
 sun.rotation_euler = (math.radians(50), 0, math.radians(30))
 scene.collection.objects.link(sun)
 scene.render.engine = "CYCLES"
-scene.cycles.samples = 32
+# Deliverable still at maximum quality: no reduced sample count.
+# Adaptive sampling is off so every pixel takes the full sample
+# count; the denoiser only cleans the converged result. PNG is
+# written 16-bit lossless.
+scene.cycles.samples = 4096
+scene.cycles.use_adaptive_sampling = False
+scene.cycles.use_denoising = True
+scene.cycles.denoiser = "OPENIMAGEDENOISE"
 scene.cycles.device = "CPU"
 scene.render.resolution_x, scene.render.resolution_y = 800, 600
+scene.render.resolution_percentage = 100
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_depth = "16"
+scene.render.image_settings.compression = 0
 scene.render.filepath = png
 bpy.ops.render.render(write_still=True)
 print("SETTLE_RENDER_DONE", png)

@@ -58,6 +58,11 @@ def test_convert_writes_colmap_scene(tmp_path: Path) -> None:
     assert record["frames"] == 3
     assert record["points_total"] == 3000
     assert record["points_kept"] == 1000
+    # An explicit cap is labelled diagnostic with the counts.
+    diag = record["points_cap_diagnostic"]
+    assert diag["max_points"] == 1000
+    assert diag["points_dropped"] == 2000
+    assert "diagnostic" in diag["label"]
     assert record["front_end"]["scale"].startswith("monocular")
     # Identity reference: residuals at float precision, scale one.
     alignment = record["reference_alignment"]
@@ -150,3 +155,23 @@ def test_alignment_rejects_frame_mismatch(tmp_path: Path) -> None:
     data = adapter.load_output_dir(_input_dir(tmp_path))
     with pytest.raises(ValueError, match="reference has 2 cameras"):
         adapter.align_centres(data["c2w"], data["c2w"][:2])
+
+
+def test_convert_default_keeps_every_point(tmp_path: Path) -> None:
+    # No cap by default (100 percent quality): all 3,000 fixture
+    # points land in points3D.txt and no diagnostic thinning is
+    # recorded.
+    assert adapter.DEFAULT_MAX_POINTS is None
+    source = _input_dir(tmp_path)
+    output = tmp_path / "scene"
+    record = adapter.convert(source, output, render=False)
+    assert record["points_total"] == 3000
+    assert record["points_kept"] == 3000
+    assert record["points_cap_diagnostic"] is None
+    points = [
+        line for line in
+        (output / "sparse" / "0" / "points3D.txt")
+        .read_text().splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert len(points) == 3000
